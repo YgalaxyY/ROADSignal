@@ -1,8 +1,9 @@
-"""Permission-gated Yandex Maps UI adapter. No private data interfaces."""
+"""Yandex Maps UI adapter with separate page checks and event access."""
 
 import math
 import time
 from dataclasses import asdict, replace
+from email.utils import parsedate_to_datetime
 from itertools import cycle
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -14,7 +15,7 @@ from experiments.traffic_canvas.coverage import coverage_plan
 from experiments.traffic_canvas.probe import BALLOON, FIELD, decode_image, parse_card, trfev_from_url
 
 from .browser import Measurements, click_point
-from .live_profile import HOST, ROUTES, Camera, LivePermit
+from .live_profile import Camera, LivePermit, is_krasnodar_traffic_page
 
 
 CARD_ERROR = {"status": "card_error", "trfev": None, "card": None}
@@ -98,19 +99,23 @@ class YandexMapAdapter:
         self.permit = None
         self.blocked = False
         self.halt_reason = None
+        self.http_restriction = None
         self.last_action = None
         self.target = profile.camera
         self.card_reader = FreshCardReader(profile.close_selector, self.check_access, self.perform_action)
 
     def validate_permit(self, permit):
-        if not isinstance(permit, LivePermit) or permit.url != self.profile.url or not permit.basis.strip():
+        if not isinstance(permit, LivePermit) or permit.url != self.profile.url:
             raise SourceHalted("Профиль не разрешён для автоматизированного доступа.")
+        if permit.view_only:
+            self.profile.view_permit()
+        elif not permit.basis.strip():
+            raise SourceHalted("Чтение ДТП требует действующего основания доступа.")
         self.permit = permit
 
     @staticmethod
     def allowed_page(url):
-        parts = urlsplit(url)
-        return parts.scheme == "https" and parts.netloc == HOST and parts.path.rstrip("/") in ROUTES
+        return is_krasnodar_traffic_page(urlsplit(url))
 
     def halt(self, reason):
         if not self.blocked:
@@ -120,6 +125,29 @@ class YandexMapAdapter:
     def check_halted(self):
         if self.blocked:
             raise SourceHalted(self.halt_reason or "Автоматический доступ остановлен после ограничения.")
+
+    def observe_http_restriction(self, response):
+        status = response.status
+        if status not in ACCESS_STATUSES or self.blocked:
+            return
+        self.halt(f"Ограничение доступа HTTP {status}. Повторы остановлены.")
+        request = response.request
+        main_document = False
+        if request.is_navigation_request():
+            try:
+                main_document = request.frame.parent_frame is None
+            except PlaywrightError:
+                main_document = None
+        retry_after = response.headers.get("retry-after", "").strip()
+        if retry_after and not (retry_after.isascii() and retry_after.isdecimal() and len(retry_after) <= 10):
+            try:
+                retry_after = parsedate_to_datetime(retry_after).isoformat()
+            except (TypeError, ValueError, OverflowError):
+                retry_after = ""
+        self.http_restriction = {
+            "status": status, "host": urlsplit(response.url).hostname, "resource_type": request.resource_type,
+            "main_document": main_document, "retry_after": retry_after or None,
+        }
 
     def configure_context(self, context):
         def guard(route):
@@ -140,12 +168,8 @@ class YandexMapAdapter:
             else:
                 route.fallback()
 
-        def on_response(response):
-            if response.status in ACCESS_STATUSES:
-                self.halt(f"Ограничение доступа HTTP {response.status}. Повторы остановлены.")
-
         context.route("**/*", guard)
-        context.on("response", on_response)
+        context.on("response", self.observe_http_restriction)
 
     def check_access(self, page):
         self.check_halted()
@@ -180,10 +204,24 @@ class YandexMapAdapter:
             self.check_halted()
             raise
 
-    def set_view(self, page, camera):
+    def require_event_access(self):
         self.check_halted()
-        if self.permit is None:
-            raise SourceHalted("Автоматизированный доступ не разрешён.")
+        if self.permit is None or self.permit.view_only:
+            raise SourceHalted("Захват кадра и чтение ДТП требуют действующего основания доступа.")
+
+    def open_public_view(self, page):
+        self.check_halted()
+        if self.permit is None or not self.permit.view_only:
+            raise SourceHalted("Для локальной проверки страницы нужен диагностический режим.")
+        if self.last_action is not None or page.url != "about:blank":
+            raise SourceHalted("Диагностический режим допускает один переход к карте.")
+        return self._set_view(page, self.profile.camera)
+
+    def set_view(self, page, camera):
+        self.require_event_access()
+        return self._set_view(page, camera)
+
+    def _set_view(self, page, camera):
         self.target = camera
         if page.url != "about:blank":
             self.check_access(page)
@@ -193,11 +231,12 @@ class YandexMapAdapter:
         else:
             query = urlencode({"ll": f"{camera.longitude:.8f},{camera.latitude:.8f}", "z": camera.zoom})
             response = self.navigate(page, page.goto, f"{self.profile.url}?{query}")
-        if response and response.status in ACCESS_STATUSES:
-            self.halt(f"Ограничение доступа HTTP {response.status}. Повторы остановлены.")
+        if response is not None:
+            self.observe_http_restriction(response)
         self.check_access(page)
         if response and response.status >= 400:
             raise PlaywrightError(f"Карта недоступна. HTTP {response.status}.")
+        return response
 
     @staticmethod
     def visible_once(page, selector):
@@ -213,10 +252,9 @@ class YandexMapAdapter:
     def ready(self, page):
         return self.application_ready(page) and all(self.view_controls(page))
 
-    def wait_ready(self, page, timeout_ms):
+    def wait_layer_enabled(self, page, timeout_ms):
         self.check_access(page)
         try:
-            page.locator(self.profile.ready_selector).wait_for(state="visible", timeout=timeout_ms)
             enabled = page.locator(self.profile.layer_enabled_selector).filter(visible=True)
             if self.profile.layer_disabled_selector and not enabled.count():
                 disabled = page.locator(self.profile.layer_disabled_selector).filter(visible=True)
@@ -224,6 +262,15 @@ class YandexMapAdapter:
                 if not enabled.count() and disabled.count() == 1:
                     self.perform_action(page, disabled.click, timeout=timeout_ms)
             enabled.wait_for(state="visible", timeout=timeout_ms)
+        finally:
+            self.check_access(page)
+
+    def wait_ready(self, page, timeout_ms):
+        self.require_event_access()
+        self.check_access(page)
+        try:
+            page.locator(self.profile.ready_selector).wait_for(state="visible", timeout=timeout_ms)
+            self.wait_layer_enabled(page, timeout_ms)
             page.locator(self.profile.flat_selector).wait_for(state="visible", timeout=timeout_ms)
         finally:
             self.check_access(page)
@@ -248,6 +295,8 @@ class YandexMapAdapter:
         return available, camera, current
 
     def read_card(self, page, region, x, y, timeout_ms):
+        self.require_event_access()
+
         def click():
             box = region.bounding_box(timeout=timeout_ms)
             if box is None:

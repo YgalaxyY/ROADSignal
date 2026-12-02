@@ -6,6 +6,7 @@ import logging
 from urllib.parse import urlencode, urlsplit
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+from telegram.constants import ParseMode
 from telegram.error import TelegramError
 
 from experiments.traffic_canvas.core import CycleConfig, DetectorConfig
@@ -14,17 +15,14 @@ from experiments.traffic_canvas.monitor import DEFAULT_MANIFEST
 from experiments.traffic_canvas.probe import trfev_from_url
 from experiments.traffic_canvas.replay import ReplaySource
 from traffic_parser.__main__ import run
-from traffic_parser.live_profile import HOST, ROUTES
+from traffic_parser.live_profile import is_krasnodar_traffic_page
 from traffic_parser.sources import RecordedSource
 
-from .storage import TelegramStore
+from .storage import TelegramStore, is_live_alert
+from .ui import EVENT_TITLES, display_time, field, short_text
 
 
 LOG = logging.getLogger(__name__)
-CLIENT_DEMO_POINTS = (
-    ("krasnaya", "Краснодар, район Красной улицы, 122", 45.0349, 38.9752),
-    ("vostochno-kruglikovskaya", "Краснодар, район Восточно-Кругликовской улицы, 18", 45.0468, 39.0274),
-)
 
 
 def run_engineering_replay(store: TelegramStore) -> dict:
@@ -41,18 +39,6 @@ def run_engineering_replay(store: TelegramStore) -> dict:
     return result
 
 
-def enqueue_client_demo(store: TelegramStore) -> int:
-    queued = 0
-    for identifier, address, latitude, longitude in CLIENT_DEMO_POINTS:
-        queued += store.enqueue(f"demo:{identifier}", {
-            "source": "client_demo",
-            "origin": "synthetic",
-            "location": {"address": address, "accuracy": "approximate",
-                         "coordinates": {"latitude": latitude, "longitude": longitude}},
-        })
-    return queued
-
-
 def event_coordinates(event: dict) -> dict | None:
     location = event.get("location") or {}
     card = event.get("card") or {}
@@ -67,49 +53,66 @@ def event_coordinates(event: dict) -> dict | None:
 def live_event_url(event: dict) -> str | None:
     url = event.get("event_url")
     identifier = event.get("trfev")
-    if not identifier or not isinstance(url, str):
+    if not identifier or not isinstance(url, str) or any(char.isspace() for char in url):
         return None
     try:
-        parts = urlsplit(url)
-        if (parts.scheme == "https" and parts.netloc == HOST and parts.path.rstrip("/") in ROUTES
-                and trfev_from_url(url) == identifier):
+        if is_krasnodar_traffic_page(urlsplit(url)) and trfev_from_url(url) == identifier:
             return url
     except ValueError:
         return None
     return None
 
 
-def notification(event: dict) -> tuple[str, InlineKeyboardMarkup | None]:
+def event_place(event: dict) -> str:
     card = event.get("card") or {}
     location = event.get("location") or {}
-    address = location.get("address") or card.get("address")
-    label = None
-    source = event.get("source")
-    url = live_event_url(event) if source == "yandex_live" else None
-    if point := event_coordinates(event):
-        latitude, longitude = point["latitude"], point["longitude"]
-        label = f"{latitude:.6f}, {longitude:.6f}"
-        lon_lat = f"{longitude:.6f},{latitude:.6f}"
-        if url is None:
-            url = 'https://yandex.ru/maps/?' + urlencode({'ll': lon_lat, 'pt': lon_lat, 'z': 16})
-    markup = InlineKeyboardMarkup([[InlineKeyboardButton("Открыть на карте", url=url)]]) if url else None
-
-    place = address[:500] if address else label
+    address = short_text(location.get("address"), 300) or short_text(card.get("address"), 300)
+    place = address
+    if not address and (point := event_coordinates(event)):
+        place = f"{point['latitude']:.6f}, {point['longitude']:.6f}"
+        if location.get("accuracy") == "unknown":
+            place += " (точность неизвестна)"
     if place and location.get("accuracy") == "approximate":
         place += " (приблизительно)"
-    if source == "client_demo":
-        title, footer = "🧪 ДЕМО — пример уведомления о ДТП", "Вымышленный сценарий ROADSignal"
-    elif source == "yandex_live":
-        title, footer = "🚨 ДТП — Краснодар", "Источник · Яндекс Карты"
+    return place
+
+
+def notification(event: dict) -> tuple[str, InlineKeyboardMarkup | None]:
+    card = event.get("card") or {}
+    source = event.get("source")
+    url = live_event_url(event) if source == "yandex_live" else None
+    if url is None and (point := event_coordinates(event)):
+        lon_lat = f"{point['longitude']:.6f},{point['latitude']:.6f}"
+        url = "https://yandex.ru/maps/?" + urlencode({"ll": lon_lat, "pt": lon_lat, "z": 16})
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("📍 Открыть на карте", url=url)]]) if url else None
+
+    if source == "yandex_live":
+        title, footer = EVENT_TITLES.get(event.get("status"), EVENT_TITLES["new"]), "Источник: Яндекс Карты"
     else:
-        title, footer = "🧪 ДЕМО — проверка доставки", "Тестовое сообщение ROADSignal"
-    lines = [title, "", f"📍 {place or 'Местоположение не указано'}"]
-    if shown_time := card.get("shown_time"):
-        lines.append(f"🕒 Время в карточке · {shown_time[:200]}")
-    if description := card.get("description"):
-        lines.append(f"📝 {description[:1500]}")
-    lines.extend(("", footer))
-    return "\n".join(lines), markup
+        title, footer = "🧪 Проверка доставки", "Тестовое сообщение ROADSignal."
+    sections = [f"<b>{title}</b>"]
+    if place := field(event_place(event), 340):
+        sections.append(f"📍 <b>{place}</b>")
+    shown_time = card.get("shown_time")
+    card_time = display_time(shown_time, require_offset=True) or field(shown_time, 120)
+    description = field(card.get("description"), 1200)
+    lines = []
+    if card_time:
+        lines.append(f"🕒 Время в карточке: {card_time}")
+    if description:
+        lines.append(f"📝 {description}")
+    if lines:
+        sections.append("\n".join(lines))
+    sections.append(footer)
+    return "\n\n".join(sections), markup
+
+
+async def send_notification(bot, chat_id, event):
+    text, keyboard = notification(event)
+    await bot.send_message(
+        chat_id=chat_id, text=text, reply_markup=keyboard, parse_mode=ParseMode.HTML,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
 
 
 class Delivery:
@@ -120,15 +123,8 @@ class Delivery:
         self.lock = asyncio.Lock()
 
     def rejection_reason(self, event_key: str, event: dict) -> str | None:
-        source = event.get("source")
-        if event_key.startswith("replay:") or source == "replay":
-            return "engineering_replay"
-        if source == "client_demo" and event_key.startswith("demo:"):
-            return None
-        if source is None and event_key.startswith("test:"):
-            return None
-        if source != "yandex_live" or event.get("origin") != "live" or event.get("confirmed") is not True:
-            return "unsupported_source"
+        if not is_live_alert(event_key, event):
+            return "non_live_event"
         if self.live_bounds is None:
             return "live_bounds_missing"
         point = event_coordinates(event)
@@ -139,24 +135,18 @@ class Delivery:
     async def send(self, bot, include_failed=False) -> tuple[int, int]:
         sent = failed = 0
         async with self.lock:
-            if not self.store.sending_enabled():
+            if not self.live_enabled or not self.store.sending_enabled():
                 return 0, 0
             for event_key, chat_id, payload in self.store.outstanding(include_failed):
                 event = json.loads(payload)
-                if event.get("source") == "yandex_live" and not self.live_enabled:
-                    continue
                 if reason := self.rejection_reason(event_key, event):
                     self.store.finish_attempt(event_key, chat_id, reason, cancelled=True)
                     LOG.info("telegram_delivery_cancelled reason=%s", reason)
                     continue
                 if not self.store.begin_attempt(event_key, chat_id):
                     continue
-                text, keyboard = notification(event)
                 try:
-                    await bot.send_message(
-                        chat_id=chat_id, text=text, reply_markup=keyboard,
-                        link_preview_options=LinkPreviewOptions(is_disabled=True),
-                    )
+                    await send_notification(bot, chat_id, event)
                 except TelegramError as error:
                     kind = type(error).__name__
                     self.store.finish_attempt(event_key, chat_id, kind)

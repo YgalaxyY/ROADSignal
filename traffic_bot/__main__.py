@@ -88,7 +88,7 @@ def main():
             parser.error(str(error))
     if args.check_config:
         print("Профиль LIVE и настройки Telegram прочитаны. Сетевых запросов не было."
-              if live_args else "Настройки Telegram-демо прочитаны. Сетевых запросов не было.")
+              if live_args else "Настройки Telegram прочитаны. Сетевых запросов не было.")
         return 0
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
@@ -111,7 +111,7 @@ def main():
         else:
             handlers.register(app)
         logging.getLogger(__name__).info("telegram_polling mode=%s",
-                                         "identify" if args.identify else "live" if live_args else "demo")
+                                         "identify" if args.identify else "live" if live_args else "offline")
         app.run_polling(allowed_updates=(Update.MESSAGE, Update.CALLBACK_QUERY), bootstrap_retries=0)
     except (TelegramError, sqlite3.Error, OSError) as error:
         logging.getLogger(__name__).error("telegram_start_failed error=%s", type(error).__name__)

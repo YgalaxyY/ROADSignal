@@ -4,29 +4,28 @@ import asyncio
 import logging
 import sqlite3
 from functools import partial
-from uuid import uuid4
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.constants import ChatType
+from telegram import Update
+from telegram.constants import ChatType, ParseMode
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import CallbackQueryHandler, CommandHandler, filters
 
 from experiments.traffic_canvas.coverage import Bounds
 
-from .delivery import Delivery, enqueue_client_demo, run_engineering_replay
+from .delivery import Delivery, run_engineering_replay, send_notification
+from .panel import RECIPIENT_GROUPS, SYSTEM_VIEWS, history_view, recipient_view, recipients_view, source_is_ready, system_view
 from .storage import TelegramStore
+from .ui import back, keyboard, recipient_view as subscription_view, short_text
 
 
 LOG = logging.getLogger(__name__)
-MENU = InlineKeyboardMarkup([
-    [InlineKeyboardButton("Состояние", callback_data="admin:status")],
-    [InlineKeyboardButton("Клиентское демо", callback_data="admin:demo")],
-    [InlineKeyboardButton("Инженерный Replay", callback_data="admin:replay")],
-    [InlineKeyboardButton("Тестовое уведомление", callback_data="admin:test")],
-    [InlineKeyboardButton("Повторить доставку", callback_data="admin:retry")],
-    [InlineKeyboardButton("Пауза", callback_data="admin:pause"),
-     InlineKeyboardButton("Возобновить", callback_data="admin:resume")],
-])
-MANAGEMENT = "Получатели · /add ID и /remove ID"
+DENIED = "Доступ только для администратора."
+LEGACY_DIAGNOSTIC_ACTIONS = {"tools", "demo", "demo_confirm", "test", "replay"}
+TEST_NOTIFICATION = {
+    "origin": "delivery_test",
+    "location": {"address": "Контрольная точка в Краснодаре",
+                 "coordinates": {"latitude": 45.03547, "longitude": 38.975313}},
+}
 
 
 def telegram_id(value: str) -> int:
@@ -50,19 +49,63 @@ async def show_id(update, context):
         await context.bot.send_message(user_id, f"Ваш Telegram ID · {user_id}")
 
 
+async def show(bot, chat_id, text, markup=None, *, query=None):
+    options = {"chat_id": chat_id, "text": text, "reply_markup": markup, "parse_mode": ParseMode.HTML}
+    if query is not None and query.message is not None:
+        try:
+            await bot.edit_message_text(message_id=query.message.message_id, **options)
+            return
+        except BadRequest as error:
+            reason = str(error).casefold()
+            if "message is not modified" in reason:
+                return
+            if not any(value in reason for value in ("message to edit not found", "message can't be edited",
+                                                     "there is no text in the message to edit")):
+                raise
+    await bot.send_message(**options)
+
+
+def page_args(args, groups, default):
+    if not args:
+        return default, 0
+    if (len(args) == 2 and args[0] in groups and len(args[1]) <= 7
+            and args[1].isascii() and args[1].isdecimal()):
+        return args[0], int(args[1])
+    raise ValueError("Неверная страница.")
+
+
 class TelegramHandlers:
     def __init__(self, admin_id: int, store: TelegramStore, live_bounds: Bounds | None = None, *, live_enabled=True):
         self.admin_id = admin_id
         self.store = store
         self.delivery = Delivery(store, live_bounds, live_enabled=live_enabled)
-        self.live_mode = live_enabled and live_bounds is not None
+        self.live_configured = live_enabled and live_bounds is not None
+        self.monitor_phase = "off"
+        self.latest_cycle = {}
+
+    @property
+    def mode(self):
+        if self.live_configured and self.monitor_phase in ("starting", "running"):
+            return "LIVE"
+        return "OFFLINE"
+
+    def subscription_screen(self, action, status):
+        available = self.live_configured and source_is_ready(self.monitor_phase, self.latest_cycle)
+        return subscription_view(action, status, available, self.store.sending_enabled())
+
+    def set_monitor_status(self, phase, cycle=None):
+        self.monitor_phase = phase
+        if phase == "starting":
+            self.latest_cycle = {}
+        elif cycle is not None:
+            self.latest_cycle = cycle
 
     def register(self, application):
         application.add_handler(CommandHandler("start", self.start, filters=filters.UpdateType.MESSAGE))
         for action in ("admin", "status", "add", "disable", "remove", "demo", "replay", "test", "retry", "pause", "resume"):
             handler = partial(self.command, action)
             application.add_handler(CommandHandler(action, handler, filters=filters.UpdateType.MESSAGE))
-        application.add_handler(CallbackQueryHandler(self.callback, pattern=r"\Aadmin:"))
+        application.add_handler(CallbackQueryHandler(self.callback, pattern=r"\A(?:admin|user):"))
 
     async def recover_pending(self, application):
         sent, failed = await self.delivery.send(application.bot)
@@ -72,123 +115,177 @@ class TelegramHandlers:
         user_id = private_user_id(update)
         if user_id is None:
             return
+        bot = context.bot
         if user_id == self.admin_id:
-            await self.menu(context.bot)
-        else:
-            state = ("Рассылка активна для вашего чата." if self.store.is_active(user_id)
-                     else "Передайте ваш ID администратору для подключения уведомлений.")
-            mode = "ДТП в Краснодаре" if self.live_mode else "демонстрационный режим"
-            await context.bot.send_message(user_id, f"ROADSignal · {mode}\n{state}\nВаш Telegram ID · {user_id}")
-
-    async def menu(self, bot):
-        await bot.send_message(self.admin_id, f"Меню администратора\n{MANAGEMENT}", reply_markup=MENU)
+            await show(bot, user_id, *self.view("home"))
+            return
+        name = short_text(" ".join(update.effective_user.full_name.split()), 100) or None
+        record = self.store.register_start(user_id, name)
+        if record.status == "pending" and not record.request_notified_at:
+            try:
+                await show(bot, self.admin_id, *recipient_view(record, request=True))
+            except TelegramError as error:
+                LOG.warning("subscription_request_notice_failed error=%s", type(error).__name__)
+            else:
+                self.store.mark_request_notified(user_id)
+        await show(bot, user_id, *self.subscription_screen("home", record.status))
 
     async def command(self, action, update, context):
         user_id = private_user_id(update)
         if user_id != self.admin_id:
             if user_id is not None:
-                await context.bot.send_message(user_id, "Доступ только для администратора.")
+                await context.bot.send_message(user_id, DENIED)
             return
-        await self.admin_action(action, context.bot, context.args)
+        if action == "disable":
+            action = "remove"
+        respond = partial(show, context.bot, self.admin_id)
+        await self.admin_action("home" if action == "admin" else action, context.bot, context.args, respond)
 
     async def callback(self, update, context):
         query = update.callback_query
-        if private_user_id(update) != self.admin_id:
-            await query.answer("Доступ только для администратора.", show_alert=True)
+        user_id = private_user_id(update)
+        section, _, payload = query.data.partition(":")
+        if user_id is None or (section == "admin" and user_id != self.admin_id):
+            await query.answer(DENIED, show_alert=True)
             return
         await query.answer()
-        action = query.data.removeprefix("admin:")
-        if action in ("status", "demo", "replay", "test", "retry", "pause", "resume"):
-            await self.admin_action(action, context.bot, ())
+        respond = partial(show, context.bot, user_id, query=query)
+        if section == "admin":
+            action, *args = payload.split(":")
+            await self.admin_action(action, context.bot, args, respond)
+        elif payload in ("home", "status", "about"):
+            record = self.store.recipient(user_id)
+            status = record.status if record else "unknown"
+            await respond(*self.subscription_screen(payload, status))
 
-    async def admin_action(self, action, bot, args):
-        if action == "admin":
-            await self.menu(bot)
-        elif action == "status":
-            counts = self.store.counts()
-            sending = "включена" if self.store.sending_enabled() else "приостановлена"
-            lines = [
-                "Режим · LIVE Яндекс Карт" if self.live_mode else "Режим · клиентское демо",
-                f"Рассылка · {sending}",
-                f"Активных получателей · {self.store.active_count()}",
-                f"Доставлено · {counts.get('sent', 0)}",
-                f"В очереди · {counts.get('pending', 0)}",
-                f"Ошибок доставки · {counts.get('failed', 0)}",
-                f"Отменено · {counts.get('cancelled', 0)}",
-            ]
-            if replay := self.store.last_replay():
-                lines.extend((
-                    f"Последний Replay · кадров {replay['cycles']}, недоступно {replay['unavailable']}",
-                    f"Ошибок карточек · {replay['read_errors']}",
-                ))
-                if replay["stop_reason"]:
-                    lines.append(f"Причина остановки · {replay['stop_reason']}")
-            await bot.send_message(self.admin_id, "\n".join(lines))
-        elif action in ("add", "disable", "remove"):
+    def view(self, name, *, note=None):
+        return system_view(name, self.store, self.mode, self.monitor_phase, self.latest_cycle, note=note)
+
+    async def admin_action(self, action, bot, args, respond):
+        if action in LEGACY_DIAGNOSTIC_ACTIONS:
+            action = "diagnostics"
+        if action in SYSTEM_VIEWS and not args:
+            await respond(*self.view(action))
+        elif action in ("recipients", "history"):
             try:
-                if len(args) != 1:
-                    raise ValueError
-                chat_id = telegram_id(args[0])
+                if action == "recipients":
+                    group, page = page_args(args, RECIPIENT_GROUPS, "active")
+                    screen = recipients_view(self.store, group, page)
+                else:
+                    period, page = page_args(args, ("recent", "today"), "recent")
+                    cycle = self.latest_cycle
+                    fresh_cycle = (cycle.get("observed_at") if self.monitor_phase == "running"
+                                   and cycle.get("status") in ("empty", "events")
+                                   and cycle.get("data_freshness") == "confirmed" else None)
+                    screen = history_view(self.store, period, page, fresh_cycle)
             except ValueError:
-                await bot.send_message(self.admin_id, f"Формат команды · /{action} ID")
+                await respond("Не удалось открыть эту страницу.", keyboard([back()]))
                 return
-            if action == "add":
-                self.store.add(chat_id)
-                text = f"Получатель {chat_id} активен."
-            else:
-                disabled = self.store.disable(chat_id)
-                text = f"Получатель {chat_id} отключён." if disabled else "Получатель уже неактивен или не найден."
-            await bot.send_message(self.admin_id, text)
+            await respond(*screen)
+        elif action in ("add", "remove", "recipient", "approve", "decline", "enable", "disable", "disable_confirm"):
+            await self.recipient_action(action, bot, args, respond)
+        elif args:
+            await respond("Действие недоступно.", keyboard([back()]))
         elif action == "pause":
             self.store.set_sending(False)
-            await bot.send_message(self.admin_id, "Рассылка приостановлена. Очередь сохранена.")
-        elif action == "replay":
-            await self.replay_report(bot)
+            await respond(*self.view("home", note="Рассылка приостановлена. Очередь сохранена."))
+        elif action == "diagnostic_replay":
+            await self.replay_report(respond)
+        elif action == "diagnostic_test":
+            await self.test_notification(bot, respond)
+        elif action in ("retry", "resume"):
+            await self.delivery_action(action, bot, respond)
         else:
-            if action == "resume":
-                self.store.set_sending(True)
-            await self.run_delivery(action, bot)
+            await respond("Действие недоступно.", keyboard([back()]))
 
-    async def replay_report(self, bot):
+    async def subscription_confirmation(self, bot, chat_id):
+        try:
+            await show(bot, chat_id, *self.subscription_screen("approved", "active"))
+        except TelegramError as error:
+            LOG.warning("subscription_confirmation_failed error=%s", type(error).__name__)
+            return "Подписка активна. Telegram не принял сообщение о подключении."
+        return "Получатель подключён."
+
+    async def recipient_action(self, action, bot, args, respond):
+        try:
+            if len(args) != 1:
+                raise ValueError
+            chat_id = telegram_id(args[0])
+        except ValueError:
+            text = f"Формат команды · /{action} ID" if action in ("add", "remove") else "Не удалось найти получателя."
+            await respond(text, keyboard([back("recipients")]))
+            return
+
+        record = self.store.recipient(chat_id)
+        note = None
+        if action == "add":
+            self.store.add(chat_id)
+            note = (await self.subscription_confirmation(bot, chat_id) if record and record.status == "pending"
+                    else "Получатель подключён.")
+        elif action in ("approve", "decline"):
+            if not self.store.decide_request(chat_id, approve=action == "approve"):
+                note = "Запрос уже обработан."
+            elif action == "approve":
+                note = await self.subscription_confirmation(bot, chat_id)
+            else:
+                note = "Запрос отклонён."
+        elif action == "enable":
+            note = "Подписка включена." if self.store.enable(chat_id) else "Состояние подписки уже изменилось."
+        elif action == "disable_confirm":
+            note = "Получатель отключён." if self.store.disable(chat_id) else "Получатель уже отключён."
+        if action in ("recipient", "disable", "remove"):
+            await respond(*recipient_view(record, confirm=action != "recipient"))
+        else:
+            await respond(*recipient_view(self.store.recipient(chat_id), note=note))
+
+    async def replay_report(self, respond):
         try:
             replay = await asyncio.to_thread(run_engineering_replay, self.store)
         except (OSError, ValueError, sqlite3.Error) as error:
             LOG.error("replay_failed error=%s", type(error).__name__)
-            await bot.send_message(self.admin_id, f"Replay прерван · {type(error).__name__}")
+            await respond("<b>Инженерный Replay</b>\n\nНе удалось выполнить проверку. Подробности в журнале.",
+                          keyboard([back("diagnostics")]))
             return
         lines = [
-            f"Инженерный Replay · кадров {replay['cycles']}",
+            "<b>Инженерный Replay</b>", "", f"Обработано кадров {replay['cycles']}",
             f"Новых записей · {replay['new']} · повторов {replay['duplicates']}",
             f"Недоступных кадров · {replay['unavailable']} · ошибок карточек {replay['read_errors']}",
             "Рассылка получателям · 0",
         ]
         if replay["stop_reason"]:
-            lines.append(f"Причина остановки · {replay['stop_reason']}")
-        await bot.send_message(self.admin_id, "\n".join(lines))
+            lines.append("Проверка остановлена после ошибок. Подробности в журнале.")
+        await respond("\n".join(lines), keyboard([back("diagnostics")]))
 
-    async def run_delivery(self, action, bot):
-        if action in ("test", "demo") and not self.store.active_count():
-            await bot.send_message(self.admin_id, "Сначала добавьте тестового получателя через /add ID.")
-            return
-        summary = ""
-        if action == "demo":
-            queued = enqueue_client_demo(self.store)
-            summary = f"Клиентское демо · новых примеров {queued}\n"
-        elif action == "test":
-            self.store.enqueue(f"test:{uuid4().hex}", {
-                "origin": "delivery_test",
-                "location": {"address": "Краснодар, демонстрационная точка",
-                             "coordinates": {"latitude": 45.03547, "longitude": 38.975313}},
-            })
-        elif action == "resume":
-            summary = "Рассылка возобновлена.\n"
+    async def test_notification(self, bot, respond):
+        try:
+            await send_notification(bot, self.admin_id, TEST_NOTIFICATION)
+        except TelegramError as error:
+            LOG.warning("telegram_test_failed error=%s", type(error).__name__)
+            note = "Telegram не принял тестовое уведомление. Подробности в журнале."
+        else:
+            note = "Проверка доставки прошла. Сообщение отправлено в ваш чат."
+        await respond(*self.view("diagnostics", note=note))
+
+    async def delivery_action(self, action, bot, respond):
+        heading = ""
+        if action == "resume":
+            self.store.set_sending(True)
+            heading = "Рассылка возобновлена.\n"
         if not self.store.sending_enabled():
-            await bot.send_message(self.admin_id, f"{summary}Рассылка приостановлена. В очереди · "
-                                                  f"{self.store.counts().get('pending', 0)}")
-            return
-        sent, failed = await self.delivery.send(bot, include_failed=action == "retry")
-        await bot.send_message(self.admin_id, f"{summary}Доставлено · {sent}\nОшибок · {failed}")
+            result = f"Рассылка приостановлена. В очереди · {self.store.counts().get('pending', 0)}"
+        elif self.live_configured:
+            sent, failed = await self.delivery.send(bot, include_failed=action == "retry")
+            result = f"Доставлено · {sent}\nОшибок · {failed}"
+        else:
+            result = "Мониторинг сейчас отключён. Очередь сохранена."
+        page = "home" if action == "resume" else "diagnostics"
+        await respond(*self.view(page, note=heading + result))
 
 
-async def log_update_error(_, context):
+async def log_update_error(update, context):
     LOG.error("telegram_update_failed error=%s", type(context.error).__name__)
+    if isinstance(update, Update) and (chat_id := private_user_id(update)) is not None:
+        try:
+            await context.bot.send_message(chat_id, "Не удалось выполнить действие. Попробуйте ещё раз.")
+        except TelegramError as error:
+            LOG.warning("update_error_notice_failed error=%s", type(error).__name__)

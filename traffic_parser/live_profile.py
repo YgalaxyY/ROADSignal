@@ -4,7 +4,7 @@ import math
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from experiments.traffic_canvas.core import DetectorConfig
 from experiments.traffic_canvas.coverage import Bounds, MAX_LATITUDE
@@ -14,6 +14,13 @@ from .geo import Calibration
 
 ROUTES = {"/maps/35/krasnodar/probki", "/maps/35/krasnodar/traffic"}
 HOST = "yandex.ru"
+PUBLIC_MAP_HOSTS = {HOST, "yandex.com"}
+# Local pacing for a one-page browser check. It is not a service limit.
+VIEW_MIN_INTERVAL_MS = 15_000
+
+
+def is_krasnodar_traffic_page(parts: SplitResult) -> bool:
+    return parts.scheme == "https" and parts.netloc in PUBLIC_MAP_HOSTS and parts.path.rstrip("/") in ROUTES
 
 
 @dataclass(frozen=True)
@@ -31,7 +38,11 @@ class Camera:
 @dataclass(frozen=True)
 class LivePermit:
     url: str
-    basis: str
+    basis: str | None
+
+    @property
+    def view_only(self):
+        return self.basis is None
 
 
 @dataclass(frozen=True)
@@ -55,14 +66,13 @@ class LiveProfile:
     layer_disabled_selector: str | None = None
 
     @classmethod
-    def load(cls, path):
+    def load(cls, path, *, view_interval_ms=None):
         with path.open("rb") as file:
             raw = tomllib.load(file)
         url = raw["url"]
         parts = urlsplit(url)
-        if (parts.scheme != "https" or parts.netloc != HOST or parts.path.rstrip("/") not in ROUTES
-                or parts.query or parts.fragment):
-            raise ValueError("Профиль принимает только базовый HTTPS URL дорожного слоя Краснодара без параметров.")
+        if not is_krasnodar_traffic_page(parts) or parts.query or parts.fragment:
+            raise ValueError("Укажите базовый HTTPS URL дорожного слоя Краснодара на yandex.ru или yandex.com без параметров.")
         selectors = raw["selectors"]
         if not isinstance(selectors, dict):
             raise ValueError("Селекторы должны быть таблицей TOML.")
@@ -87,8 +97,12 @@ class LiveProfile:
         if not isinstance(raw.get("template"), str) or not raw["template"].strip():
             raise ValueError("Укажите реальный шаблон профиля.")
         interval = raw.get("min_interval_ms")
-        if type(interval) is not int or interval <= 0:
+        if type(interval) is not int or interval < 0 or (interval == 0 and view_interval_ms is None):
             raise ValueError("Укажите положительный min_interval_ms из условий разрешённого режима.")
+        if view_interval_ms is not None:
+            if type(view_interval_ms) is not int or view_interval_ms < VIEW_MIN_INTERVAL_MS:
+                raise ValueError(f"Локальная пауза диагностики должна быть не менее {VIEW_MIN_INTERVAL_MS} мс.")
+            interval = max(interval, view_interval_ms)
         detector = raw.get("detector", {})
         if not isinstance(detector, dict) or detector.keys() - {"threshold", "scales"}:
             raise ValueError("Таблица detector принимает поля threshold и scales.")
@@ -108,3 +122,8 @@ class LiveProfile:
         if not basis or not basis.strip() or self.min_interval_ms <= 0:
             raise ValueError("LIVE отключён. Для запуска нужно подтверждение допустимого режима доступа.")
         return LivePermit(self.url, basis.strip())
+
+    def view_permit(self):
+        if self.grid is not None or self.refresh != "in_place" or self.min_interval_ms < VIEW_MIN_INTERVAL_MS:
+            raise ValueError("Проверка страницы требует одного вида и явно заданной локальной паузы.")
+        return LivePermit(self.url, None)

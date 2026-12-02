@@ -1,5 +1,5 @@
-# Черновик зоны для согласования. Первый пилот использует отдельный профиль одного вида без [grid].
-# Предлагаемый TELEGRAM_LIVE_BOUNDS=38.76,44.96,39.16,45.19
+# Предварительная зона согласована. Первый пилот использует отдельный профиль одного вида без [grid].
+# TELEGRAM_LIVE_BOUNDS=38.76,44.96,39.16,45.19
 # Источники координат и обоснование границ приведены в docs/PROJECT_STATE.md.
 url = "https://yandex.ru/maps/35/krasnodar/probki/"
 template = "../captures/poc-004-detection/overview-template-1.png"
@@ -19,8 +19,8 @@ zoom = 12.84
 [selectors]
 map = ".map-container"
 ready = "body._app_ready._vector_ready._map_ready"
-layer_enabled = '[role="checkbox"][aria-checked="true"]:has-text("Дорожные события")'
-layer_disabled = '[role="checkbox"][aria-checked="false"]:has-text("Дорожные события")'
+layer_enabled = '[role="checkbox"][aria-checked="true"]:text-matches("^(Дорожные события|Road events)$", "i")'
+layer_disabled = '[role="checkbox"][aria-checked="false"]:text-matches("^(Дорожные события|Road events)$", "i")'
 close = ".traffic-road-event-balloon__close button"
 flat = ".map-tilt-rotate-control__tilt:not(._tilted)"
 blocked = ""

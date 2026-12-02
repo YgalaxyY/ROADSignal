@@ -1,0 +1,230 @@
+diff --git a/mapkit-samples/map-routing/src/main/kotlin/com/yandex/mapkitdemo/routing/Activity.kt b/mapkit-samples/map-routing/src/main/kotlin/com/yandex/mapkitdemo/routing/Activity.kt
+index 151036f..c3c2f66 100644
+--- a/mapkit-samples/map-routing/src/main/kotlin/com/yandex/mapkitdemo/routing/Activity.kt
++++ b/mapkit-samples/map-routing/src/main/kotlin/com/yandex/mapkitdemo/routing/Activity.kt
+@@ -1,7 +1,6 @@
+ package com.yandex.mapkitdemo.routing
+ 
+ import android.os.Bundle
+-import android.widget.Button
+ import android.widget.LinearLayout
+ import android.widget.TextView
+ import androidx.appcompat.app.AppCompatActivity
+@@ -10,6 +9,7 @@ import com.yandex.mapkit.MapKitFactory
+ import com.yandex.mapkit.RequestPoint
+ import com.yandex.mapkit.RequestPointType
+ import com.yandex.mapkit.directions.DirectionsFactory
++import com.yandex.mapkit.directions.driving.ConditionsListener
+ import com.yandex.mapkit.directions.driving.DrivingOptions
+ import com.yandex.mapkit.directions.driving.DrivingRoute
+ import com.yandex.mapkit.directions.driving.DrivingRouter
+@@ -20,41 +20,56 @@ import com.yandex.mapkit.directions.driving.VehicleOptions
+ import com.yandex.mapkit.geometry.Point
+ import com.yandex.mapkit.map.CameraPosition
+ import com.yandex.mapkit.map.IconStyle
+-import com.yandex.mapkit.map.InputListener
+ import com.yandex.mapkit.map.LineStyle
+ import com.yandex.mapkit.map.Map
+ import com.yandex.mapkit.map.MapObjectCollection
+ import com.yandex.mapkit.map.PolylineMapObject
+ import com.yandex.mapkit.mapview.MapView
++import com.yandex.mapkit.road_events.EventTag
+ import com.yandex.mapkitdemo.common.CommonColors
+ import com.yandex.mapkitdemo.common.CommonId
+-import com.yandex.mapkitdemo.common.showToast
+ import com.yandex.runtime.Error
+ import com.yandex.runtime.image.ImageProvider
+ import com.yandex.runtime.network.NetworkError
+-import java.lang.ref.WeakReference;
++import java.lang.ref.WeakReference
++import java.time.Instant
+ 
+ class Activity : AppCompatActivity() {
+     private lateinit var mapView: MapView
+     private lateinit var map: Map
+ 
+-    private val inputListener = object : InputListener {
+-        override fun onMapTap(map: Map, point: Point) = Unit
++    private lateinit var resultView: TextView
++    private var observedRoute: DrivingRoute? = null
+ 
+-        override fun onMapLongTap(map: Map, point: Point) {
+-            routePoints = routePoints + point
++    private val conditionsListener = object : ConditionsListener {
++        override fun onConditionsUpdated() {
++            observedRoute?.let(::showAccident)
++        }
++
++        override fun onConditionsOutdated() {
++            resultView.text = "Условия маршрута устарели"
+         }
+     }
++    private val conditionsReference = WeakReference<ConditionsListener>(conditionsListener)
+ 
+     private val drivingRouteListener = object : DrivingRouteListener {
+         override fun onDrivingRoutes(drivingRoutes: MutableList<DrivingRoute>) {
+-            routes = drivingRoutes
++            val route = drivingRoutes.firstOrNull()
++            routes = listOfNotNull(route)
++            if (route == null) {
++                resultView.text = "Маршрут не получен"
++                return
++            }
++            observedRoute = route
++            route.addConditionsListener(conditionsReference)
++            showAccident(route)
+         }
+ 
+         override fun onDrivingRoutesError(error: Error) {
+-            when (error) {
+-                is NetworkError -> showToast("Routes request error due network issues")
+-                else -> showToast("Routes request unknown error")
++            resultView.text = if (error is NetworkError) {
++                "Сетевая ошибка при построении маршрута"
++            } else {
++                "Ошибка при построении маршрута (см. доступ MapKit)"
+             }
+         }
+     }
+@@ -83,7 +98,8 @@ class Activity : AppCompatActivity() {
+         setContentView(R.layout.activity_layout)
+         mapView = findViewById(R.id.mapview)
+         map = mapView.mapWindow.map
+-        map.addInputListener(WeakReference(inputListener))
++        resultView = findViewById(R.id.probe_result)
++        resultView.text = "Запрашиваем маршрут по Краснодару"
+ 
+         val mapkitVersionView = findViewById<LinearLayout>(R.id.mapkit_version)
+         val mapkitVersionTextView =
+@@ -93,25 +109,24 @@ class Activity : AppCompatActivity() {
+         placemarksCollection = map.mapObjects.addCollection()
+         routesCollection = map.mapObjects.addCollection()
+ 
+-        drivingRouter = DirectionsFactory.getInstance().createDrivingRouter(DrivingRouterType.COMBINED)
+-
+-        findViewById<Button>(R.id.button_clear_route).setOnClickListener {
+-            routePoints = emptyList()
+-        }
+-
+-        val map = mapView.mapWindow.map
++        drivingRouter = DirectionsFactory.getInstance().createDrivingRouter(DrivingRouterType.ONLINE)
+         map.move(START_POSITION)
+-
+-        routePoints = DEFAULT_POINTS
+     }
+ 
+     override fun onStart() {
+         super.onStart()
+         MapKitFactory.getInstance().onStart()
+         mapView.onStart()
++        if (routePoints.isEmpty()) {
++            routePoints = DEFAULT_POINTS
++        }
+     }
+ 
+     override fun onStop() {
++        drivingSession?.cancel()
++        observedRoute?.removeConditionsListener(conditionsReference)
++        observedRoute = null
++        resultView.text = "Наблюдение остановлено"
+         mapView.onStop()
+         MapKitFactory.getInstance().onStop()
+         super.onStop()
+@@ -147,7 +162,7 @@ class Activity : AppCompatActivity() {
+             add(RequestPoint(routePoints.last(), RequestPointType.WAYPOINT, null, null, null))
+         }
+ 
+-        val drivingOptions = DrivingOptions()
++        val drivingOptions = DrivingOptions().apply { routesCount = 1 }
+         val vehicleOptions = VehicleOptions()
+ 
+         drivingSession = drivingRouter.requestRoutes(
+@@ -158,6 +173,29 @@ class Activity : AppCompatActivity() {
+         )
+     }
+ 
++    private fun showAccident(route: DrivingRoute) {
++        if (route.isAreConditionsOutdated()) {
++            resultView.text = "Условия маршрута устарели"
++            return
++        }
++        val accident = route.events.firstOrNull { event ->
++            val point = event.location
++            EventTag.ACCIDENT in event.tags &&
++                point.longitude in 38.76..39.16 && point.latitude in 44.96..45.19
++        }
++        resultView.text = if (accident == null) {
++            "В ответе для этого маршрута нет отметок ДТП в границах зоны"
++        } else {
++            buildString {
++                appendLine("ДТП на маршруте")
++                appendLine("ID: " + accident.eventId)
++                appendLine("Широта, долгота: " + accident.location.latitude + ", " + accident.location.longitude)
++                accident.descriptionText?.takeIf(String::isNotBlank)?.let { appendLine(it) }
++                append("Прочитано: " + Instant.now())
++            }
++        }
++    }
++
+     private fun onRoutesUpdated() {
+         routesCollection.clear()
+         if (routes.isEmpty()) return
+@@ -191,11 +229,11 @@ class Activity : AppCompatActivity() {
+ 
+     companion object {
+ 
+-        private val START_POSITION = CameraPosition(Point(59.941282, 30.308046), 13.0f, 0f, 0f)
++        private val START_POSITION = CameraPosition(Point(45.060, 39.035), 11.0f, 0f, 0f)
+ 
+         private val DEFAULT_POINTS = listOf(
+-            Point(59.929576, 30.291737),
+-            Point(59.954093, 30.305770),
++            Point(45.127, 39.015),
++            Point(45.012, 39.100),
+         )
+     }
+ }
+diff --git a/mapkit-samples/map-routing/src/main/res/layout/activity_layout.xml b/mapkit-samples/map-routing/src/main/res/layout/activity_layout.xml
+index d724266..24c4928 100644
+--- a/mapkit-samples/map-routing/src/main/res/layout/activity_layout.xml
++++ b/mapkit-samples/map-routing/src/main/res/layout/activity_layout.xml
+@@ -1,27 +1,28 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+-    xmlns:app="http://schemas.android.com/apk/res-auto"
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+     xmlns:tools="http://schemas.android.com/tools"
+     android:layout_width="match_parent"
+     android:layout_height="match_parent"
++    android:orientation="vertical"
+     tools:context="com.yandex.mapkitdemo.routing.Activity">
+ 
+     <com.yandex.mapkit.mapview.MapView
+         android:id="@+id/mapview"
+         android:layout_width="match_parent"
+-        android:layout_height="match_parent" />
++        android:layout_height="0dp"
++        android:layout_weight="1" />
+ 
+-    <Button
+-        android:id="@+id/button_clear_route"
+-        android:layout_width="wrap_content"
++    <TextView
++        android:id="@+id/probe_result"
++        android:layout_width="match_parent"
+         android:layout_height="wrap_content"
+-        android:layout_gravity="bottom|start"
+-        android:layout_margin="12dp"
+-        android:text="Clear routes"
+-        app:layout_constraintBottom_toBottomOf="parent" />
++        android:maxLines="10"
++        android:ellipsize="end"
++        android:padding="12dp"
++        android:textIsSelectable="true" />
+ 
+     <include
+         android:id="@+id/mapkit_version"
+         layout="@layout/mapkit_version_layout"/>
+ 
+-</FrameLayout>
++</LinearLayout>

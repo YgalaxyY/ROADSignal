@@ -3,7 +3,34 @@
 import json
 import sqlite3
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+
+from traffic_parser.history import utc_now
+
+
+@dataclass(frozen=True)
+class Recipient:
+    chat_id: int
+    status: str
+    display_name: str | None
+    requested_at: str | None
+    request_notified_at: str | None
+
+
+RECIPIENT_FIELDS = """
+    chat_id, CASE WHEN active = 1 THEN 'active' ELSE COALESCE(request_status, 'disabled') END AS status,
+    display_name, requested_at, request_notified_at
+"""
+
+
+def is_live_alert(event_key: str, event: dict) -> bool:
+    if not isinstance(event, dict):
+        return False
+    identifier = event.get("trfev")
+    return (isinstance(identifier, str) and bool(identifier.strip()) and event_key == f"live:{identifier}"
+            and event.get("source") == "yandex_live" and event.get("origin") == "live"
+            and event.get("confirmed") is True)
 
 
 class TelegramStore:
@@ -34,9 +61,21 @@ class TelegramStore:
                 );
                 INSERT OR IGNORE INTO telegram_settings (slot) VALUES (1);
             """)
+            db.execute("BEGIN IMMEDIATE")
+            for table, fields in (
+                ("telegram_recipients", (
+                    ("display_name", "TEXT"), ("requested_at", "TEXT"), ("request_notified_at", "TEXT"),
+                    ("request_status", "TEXT CHECK (request_status IN ('pending', 'declined'))"),
+                )),
+                ("telegram_deliveries", (("sent_at", "TEXT"),)),
+            ):
+                columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+                for name, definition in fields:
+                    if name not in columns:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
             db.execute("""
-                UPDATE telegram_deliveries SET status = 'cancelled', last_error = 'engineering_replay'
-                WHERE event_key GLOB 'replay:*' AND status IN ('pending', 'failed')
+                UPDATE telegram_deliveries SET status = 'cancelled', last_error = 'non_live_event'
+                WHERE event_key NOT GLOB 'live:*' AND status IN ('pending', 'failed')
             """)
 
     @contextmanager
@@ -49,8 +88,54 @@ class TelegramStore:
         with self.connection() as db:
             db.execute("""
                 INSERT INTO telegram_recipients (chat_id, active) VALUES (?, 1)
-                ON CONFLICT (chat_id) DO UPDATE SET active = 1
+                ON CONFLICT (chat_id) DO UPDATE SET active = 1, request_status = NULL
             """, (chat_id,))
+
+    def register_start(self, chat_id: int, display_name: str | None) -> Recipient:
+        with self.connection() as db:
+            db.execute("""
+                INSERT INTO telegram_recipients (chat_id, active, display_name, requested_at, request_status)
+                VALUES (?, 0, ?, ?, 'pending')
+                ON CONFLICT (chat_id) DO UPDATE SET display_name = COALESCE(excluded.display_name, display_name)
+            """, (chat_id, display_name, utc_now()))
+            row = db.execute(f"SELECT {RECIPIENT_FIELDS} FROM telegram_recipients WHERE chat_id = ?",
+                             (chat_id,)).fetchone()
+        return Recipient(*row)
+
+    def mark_request_notified(self, chat_id: int):
+        with self.connection() as db:
+            db.execute("""
+                UPDATE telegram_recipients SET request_notified_at = ?
+                WHERE chat_id = ? AND request_status = 'pending'
+            """, (utc_now(), chat_id))
+
+    def decide_request(self, chat_id: int, *, approve: bool) -> bool:
+        with self.connection() as db:
+            return db.execute("""
+                UPDATE telegram_recipients SET active = ?, request_status = ?
+                WHERE chat_id = ? AND active = 0 AND request_status = 'pending'
+            """, (int(approve), None if approve else "declined", chat_id)).rowcount == 1
+
+    def enable(self, chat_id: int) -> bool:
+        with self.connection() as db:
+            return db.execute("""
+                UPDATE telegram_recipients SET active = 1
+                WHERE chat_id = ? AND active = 0 AND request_status IS NULL
+            """, (chat_id,)).rowcount == 1
+
+    def recipient(self, chat_id: int) -> Recipient | None:
+        with self.connection() as db:
+            row = db.execute(f"SELECT {RECIPIENT_FIELDS} FROM telegram_recipients WHERE chat_id = ?",
+                             (chat_id,)).fetchone()
+        return Recipient(*row) if row else None
+
+    def recipients(self, status: str, offset: int, limit: int) -> list[Recipient]:
+        with self.connection() as db:
+            rows = db.execute(f"""
+                SELECT {RECIPIENT_FIELDS} FROM telegram_recipients WHERE status = ?
+                ORDER BY requested_at DESC, chat_id DESC LIMIT ? OFFSET ?
+            """, (status, limit, offset)).fetchall()
+        return [Recipient(*row) for row in rows]
 
     def disable(self, chat_id: int) -> bool:
         with self.connection() as db:
@@ -77,6 +162,14 @@ class TelegramStore:
         with self.connection() as db:
             return dict(db.execute("SELECT status, count(*) FROM telegram_deliveries GROUP BY status"))
 
+    def sent_dates(self, day_start: str, day_end: str) -> tuple[int, int]:
+        with self.connection() as db:
+            return db.execute("""
+                SELECT count(CASE WHEN sent_at >= ? AND sent_at < ? THEN 1 END),
+                       count(CASE WHEN sent_at IS NULL THEN 1 END)
+                FROM telegram_deliveries WHERE status = 'sent'
+            """, (day_start, day_end)).fetchone()
+
     def sending_enabled(self) -> bool:
         with self.connection() as db:
             return bool(db.execute("SELECT sending_enabled FROM telegram_settings WHERE slot = 1").fetchone()[0])
@@ -94,7 +187,44 @@ class TelegramStore:
             summary, = db.execute("SELECT last_replay FROM telegram_settings WHERE slot = 1").fetchone()
         return json.loads(summary) if summary is not None else None
 
+    @property
+    def live_parser_path(self) -> Path:
+        return self.path.with_name(f"{self.path.stem}-live-parser.db")
+
+    @contextmanager
+    def _live_history(self):
+        path = self.live_parser_path
+        if not path.is_file():
+            yield None
+            return
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as db:
+            metadata = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'parser_source'")
+            is_live = metadata.fetchone() and db.execute("SELECT name FROM parser_source").fetchone() == ("yandex_live",)
+            yield db if is_live else None
+
+    def last_live_success(self) -> str | None:
+        with self._live_history() as db:
+            if db is not None:
+                return db.execute("SELECT max(last_success_at) FROM parser_areas").fetchone()[0]
+        return None
+
+    def incidents(self, offset: int, limit: int, day: tuple[str, str] | None = None):
+        with self._live_history() as db:
+            if db is None:
+                return None
+            start, end = day or (None, None)
+            rows = db.execute("""
+                SELECT payload, COALESCE(first_seen_at, registered_at) AS first_seen, last_seen_at, status
+                FROM parser_events
+                WHERE ? IS NULL OR (julianday(first_seen) >= julianday(?) AND julianday(first_seen) < julianday(?))
+                ORDER BY julianday(first_seen) DESC, rowid DESC LIMIT ? OFFSET ?
+            """, (start, start, end, limit, offset)).fetchall()
+        return [dict(json.loads(payload), first_seen_at=first, last_seen_at=last, status=status)
+                for payload, first, last, status in rows]
+
     def enqueue(self, event_key: str, event: dict) -> bool:
+        if not is_live_alert(event_key, event):
+            return False
         payload = json.dumps(event, ensure_ascii=False)
         with self.connection() as db:
             inserted = db.execute("""
@@ -133,6 +263,6 @@ class TelegramStore:
         status = "cancelled" if cancelled else "failed" if error else "sent"
         with self.connection() as db:
             db.execute("""
-                UPDATE telegram_deliveries SET status = ?, last_error = ?
+                UPDATE telegram_deliveries SET status = ?, last_error = ?, sent_at = ?
                 WHERE event_key = ? AND chat_id = ? AND status IN ('pending', 'failed')
-            """, (status, error, event_key, chat_id))
+            """, (status, error, utc_now() if status == "sent" else None, event_key, chat_id))

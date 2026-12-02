@@ -25,6 +25,7 @@ else:
 ROOT = Path(__file__).resolve().parent
 BALLOON = ".traffic-road-event-balloon:visible"
 FIELD = ".traffic-road-event-content-view__"
+ACCIDENT_TITLES = {"дтп", "accident"}
 COORDINATE_PAIR = re.compile(r"\(\s*([+-]?\d{1,3}\.\d+)\s*,\s*([+-]?\d{1,3}\.\d+)\s*\)")
 MULTI_SCALES = (0.75, 0.875, 1.0, 1.125, 1.25, 1.5)
 
@@ -84,7 +85,7 @@ def parse_card_fields(fields):
         return " ".join(value.split()) or None
 
     title = field("title")
-    if title is None or title.casefold() != "дтп":
+    if title is None or title.casefold() not in ACCIDENT_TITLES:
         return None
     description = field("description")
     return Accident(
@@ -105,7 +106,7 @@ def parse_card(balloon, timeout_ms=None, *, include_source=True):
     title = field("title")
     if title is None or not title.strip():
         raise ValueError("В открытой карточке отсутствует заголовок.")
-    if " ".join(title.split()).casefold() != "дтп":
+    if " ".join(title.split()).casefold() not in ACCIDENT_TITLES:
         return None
     fields = {
         "title": title, "description": field("description"),

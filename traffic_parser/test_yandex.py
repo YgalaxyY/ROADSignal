@@ -19,7 +19,7 @@ from experiments.traffic_canvas.coverage import Bounds
 from experiments.traffic_canvas.probe import Coordinates, Detection, Location, decode_image, scaled_templates, trfev_from_url
 from experiments.traffic_canvas.state import event_store
 
-from .__main__ import main, run
+from .__main__ import main, run, run_browser_check
 from .browser import Measurements, ViewSnapshot, click_point, open_controller
 from .geo import Calibration
 from .live_profile import Camera, LiveProfile
@@ -137,16 +137,16 @@ def pilot_fixture(directory):
     return config, image
 
 
-def intercept(controller, adapter, status=200, *, document=LOCAL_DOM):
+def intercept(controller, adapter, status=200, *, document=LOCAL_DOM, headers=None):
     requests = []
 
     def offline_response(route):
         requests.append(route.request.url)
         code = status(len(requests)) if callable(status) else status
-        route.fulfill(status=code, content_type="text/html", body=document)
+        route.fulfill(status=code, headers=headers, content_type="text/html", body=document)
 
     # More-specific route is fulfilled locally. The context denies any other HTTP or WebSocket request.
-    controller.context.route("https://yandex.ru/maps/35/krasnodar/**", offline_response)
+    controller.context.route(adapter.profile.url.rstrip("/") + "/**", offline_response)
     adapter.configure_context(controller.context)
     adapter.validate_permit(adapter.profile.authorize("локальная подмена транспорта"))
     return requests
@@ -170,6 +170,8 @@ class YandexAdapterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             config, _ = pilot_fixture(directory)
+            config.write_text(config.read_text(encoding="utf-8").replace("min_interval_ms = 1", "min_interval_ms = 0"),
+                              encoding="utf-8")
             state = directory / "existing.db"
             state.write_bytes(b"existing state")
             base = ["traffic_parser", "--source", "live", "--live-profile", str(config), "--diagnostic-pilot"]
@@ -177,20 +179,53 @@ class YandexAdapterTests(unittest.TestCase):
                   patch("traffic_parser.__main__.emit") as emit, patch("sys.stderr")):
                 with patch.object(sys, "argv", base):
                     self.assertEqual(main(), 1)
+                base += ["--interval-ms", "15000"]
                 with patch.object(sys, "argv", base + ["--check-config", "--continuous"]):
                     self.assertEqual(main(), 1)
                 with patch.object(sys, "argv", base + ["--check-config", "--state", str(state)]):
+                    self.assertEqual(main(), 1)
+                with patch.object(sys, "argv", base + ["--check-config", "--diagnostics", str(directory / "frames")]):
+                    self.assertEqual(main(), 1)
+                with patch.object(sys, "argv", base + ["--confirm-live-access", "локальная фикстура"]):
                     self.assertEqual(main(), 1)
                 with patch.object(sys, "argv", base + ["--check-config"]):
                     self.assertEqual(main(), 0)
             browser.assert_not_called()
             self.assertEqual(state.read_bytes(), b"existing state")
             record = emit.call_args.args[0]
-            self.assertEqual((record["source"], record["cycles"], record["state"]),
-                             ("yandex_diagnostic", 2, ":memory:"))
+            self.assertEqual((record["source"], record["cycles"], record["state"], record["local_interval_ms"]),
+                             ("yandex_browser_check", 1, None, 15_000))
             self.assertFalse(record["network_used"])
 
-    def test_diagnostic_pilot_reads_one_candidate_per_cycle_without_exporting_card(self):
+    def test_browser_check_opens_one_view_and_cannot_capture_or_read_cards(self):
+        setup = replace(profile(), min_interval_ms=15_000, layer_enabled_selector='#traffic-switch[aria-checked="true"]',
+                        layer_disabled_selector='#traffic-switch[aria-checked="false"]')
+        document = LOCAL_DOM + (
+            '<button id="traffic-switch" aria-checked="false" '
+            'onclick="this.setAttribute(\'aria-checked\', \'true\')">Дорожные события</button>'
+        )
+        adapter = YandexMapAdapter(setup)
+        with self.open_browser(adapter) as browser:
+            requests = intercept(browser, adapter, document=document)
+            adapter.validate_permit(setup.view_permit())
+            result = Mock()
+            with patch("playwright.sync_api.Page.wait_for_timeout", autospec=True) as pause:
+                self.assertEqual(run_browser_check(browser, result, 0), 0)
+            pause.assert_called_once()
+            self.assertLessEqual(pause.call_args.args[-1], 15_000)
+            status = result.call_args.args[0]
+            self.assertEqual((status["http_status"], status["frames_captured"], status["cards_read"]), (200, 0, 0))
+            self.assertTrue(status["application_ready"] and status["layer_enabled"] and status["flat"])
+            stats = Measurements()
+            stats.reset()
+            with self.assertRaises(SourceHalted):
+                browser.capture(setup.camera, stats)
+            with self.assertRaises(SourceHalted):
+                browser.read_card(80, 65, 200)
+            self.assertEqual(run_browser_check(browser, result, 0), 1)
+            self.assertEqual(len(requests), 1)
+
+    def test_diagnostic_pilot_reads_all_candidates_without_exporting_card(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             config, image = pilot_fixture(directory)
@@ -218,12 +253,15 @@ class YandexAdapterTests(unittest.TestCase):
                 store.assert_called_once_with(":memory:")
                 self.assertEqual(len(requests), 1)
                 self.assertEqual([entry[0] for entry in browser.page.evaluate("window.cardTrace")],
-                                 ["click", "close", "click", "close"])
-            event = next(row for row in records if row["kind"] == "diagnostic_event")
+                                 ["click", "close"] * 4)
+            events = [row for row in records if row["kind"] == "diagnostic_event"]
+            self.assertEqual(len(events), 2)
+            event = events[0]
             self.assertTrue(event["card_confirmed"] and event["trfev_read"] and event["event_url_read"])
             self.assertNotIn("trfev", event)
             self.assertNotIn("event_url", event)
             self.assertNotIn("fixture-id", str(records))
+            self.assertEqual([row["reobserved"] for row in records if row["kind"] == "cycle"], [0, 2])
             self.assertTrue(records[-1]["repeat_verified"])
             self.assertFalse(records[-1]["state_on_disk"])
 
@@ -255,14 +293,26 @@ class YandexAdapterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             config, image = pilot_fixture(directory)
+            config.write_text(config.read_text(encoding="utf-8").replace(
+                "https://yandex.ru/maps/35/krasnodar/probki/", "https://yandex.com/maps/35/krasnodar/traffic/",
+            ), encoding="utf-8")
             setup = LiveProfile.load(config)
             adapter = YandexMapAdapter(setup)
+            document = OBSERVED_DOM.replace(
+                'aria-checked="true">Дорожные события',
+                'aria-checked="false" onclick="this.setAttribute(\'aria-checked\', \'true\')">Road events',
+            ).replace(
+                '<div class="traffic-road-event-content-view__title"></div>',
+                '<div class="traffic-road-event-content-view__title"></div>'
+                '<div class="traffic-road-event-content-view__description">Right lane</div>'
+                '<div class="traffic-road-event-content-view__time">8:15 AM</div>',
+            )
             detector = setup.detector_config.detector([decode_image(setup.template.read_bytes())])
             marks = []
             for x, y, scale, title, identifier in (
                 (60, 40, .75, "ДТП", "accident-a"),
-                (130, 110, 1.0, "Дорожные работы", "works"),
-                (210, 70, 1.5, "ДТП", "accident-b"),
+                (130, 110, 1.0, "Road work", "works"),
+                (210, 70, 1.5, "Accident", "accident-b"),
             ):
                 pixels, = scaled_templates([image], (scale,))
                 height, width = pixels.shape
@@ -271,7 +321,7 @@ class YandexAdapterTests(unittest.TestCase):
                               "rgba": cv.cvtColor(pixels, cv.COLOR_GRAY2RGBA).ravel().tolist()})
             with open_controller(os.environ.get("PARSER_TEST_CHANNEL"), 700, 420, 1300,
                                  adapter=adapter, theme="light", device_pixel_ratio=1) as browser:
-                requests = intercept(browser, adapter, document=OBSERVED_DOM)
+                requests = intercept(browser, adapter, document=document)
                 stats = Measurements()
                 stats.reset()
                 self.assertTrue(browser.capture(setup.camera, stats).available)
@@ -282,6 +332,10 @@ class YandexAdapterTests(unittest.TestCase):
                 summary = run(source, detector, CycleConfig(2), db, output=records.append)
                 self.assertEqual((summary["candidates"], summary["new"], summary["duplicates"]), (6, 2, 2))
                 self.assertEqual(summary["read_errors"], 0)
+                event = next(row for row in records if row["kind"] == "new_event" and row["trfev"] == "accident-b")
+                self.assertEqual((event["card"]["title"], event["card"]["description"], event["card"]["shown_time"]),
+                                 ("Accident", "Right lane", "8:15 AM"))
+                self.assertTrue(event["event_url"].startswith(setup.url))
                 for cycle in (row for row in records if row["kind"] == "cycle"):
                     self.assertEqual(cycle["rejected"], 1)
                     self.assertEqual(cycle["camera"]["device_pixel_ratio"], 1)
@@ -412,11 +466,15 @@ class YandexAdapterTests(unittest.TestCase):
         stats = Measurements()
         stats.reset()
         with self.open_browser(adapter) as browser:
-            requests = intercept(browser, adapter, status=429)
+            requests = intercept(browser, adapter, status=429, headers={"Retry-After": "120"})
             for _ in range(2):
                 with self.assertRaises(SourceHalted):
                     browser.capture(adapter.profile.camera, stats)
             self.assertEqual(len(requests), 1)
+            self.assertEqual(adapter.http_restriction, {
+                "status": 429, "host": "yandex.ru", "resource_type": "document",
+                "main_document": True, "retry_after": "120",
+            })
 
     def test_blocked_navigation_is_not_reported_as_temporary_error(self):
         adapter = YandexMapAdapter(profile())
@@ -445,6 +503,8 @@ class YandexAdapterTests(unittest.TestCase):
                     with self.assertRaisesRegex(SourceHalted, f"HTTP {status}"):
                         browser.capture(adapter.profile.camera, stats, reset=True)
                     self.assertEqual(len(requests), 1)
+                    self.assertEqual(adapter.http_restriction["resource_type"], "fetch")
+                    self.assertFalse(adapter.http_restriction["main_document"])
 
     def test_captcha_on_map_page_or_child_frame_halts_without_retry(self):
         for inline in (True, False):
