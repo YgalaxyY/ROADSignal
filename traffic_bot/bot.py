@@ -77,7 +77,8 @@ class TelegramHandlers:
         else:
             state = ("Рассылка активна для вашего чата." if self.store.is_active(user_id)
                      else "Передайте ваш ID администратору для подключения уведомлений.")
-            await context.bot.send_message(user_id, f"ROADSignal · демонстрационный режим\n{state}\nВаш Telegram ID · {user_id}")
+            mode = "ДТП в Краснодаре" if self.live_mode else "демонстрационный режим"
+            await context.bot.send_message(user_id, f"ROADSignal · {mode}\n{state}\nВаш Telegram ID · {user_id}")
 
     async def menu(self, bot):
         await bot.send_message(self.admin_id, f"Меню администратора\n{MANAGEMENT}", reply_markup=MENU)

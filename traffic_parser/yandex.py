@@ -272,6 +272,7 @@ class YandexMapsSource:
         self.timings = Measurements()
         self.areas = None
         self.grid_size = None
+        self.coverage_ids = set()
 
     def locate(self, snapshot, x, y):
         for calibration in self.profile.calibrations:
@@ -300,11 +301,18 @@ class YandexMapsSource:
         if image is not None and self.areas is not None and image.shape[::-1] != self.grid_size:
             image = None
             self.areas = None
+            self.coverage_ids.clear()
             self.snapshot = replace(overview, available=False, source_state="error", error="GridGeometryChanged")
-        if image is not None and self.areas is None and self.profile.grid is not None:
-            self.grid_size = image.shape[::-1]
-            grid = coverage_plan(self.profile.grid, camera.zoom, self.profile.overlap, image.shape[::-1])
-            self.areas = cycle((cell["area_id"], Camera(**cell["center"], zoom=camera.zoom)) for cell in grid)
+        if image is not None and self.areas is None:
+            if self.profile.grid is None:
+                height, width = image.shape
+                self.area_id = f"pilot:{camera.latitude:.8f}:{camera.longitude:.8f}:z{camera.zoom:g}:{width}x{height}"
+                self.coverage_ids = {self.area_id}
+            else:
+                self.grid_size = image.shape[::-1]
+                grid = coverage_plan(self.profile.grid, camera.zoom, self.profile.overlap, self.grid_size)
+                self.coverage_ids = {cell["area_id"] for cell in grid}
+                self.areas = cycle((cell["area_id"], Camera(**cell["center"], zoom=camera.zoom)) for cell in grid)
 
         def read_card(x, y):
             try:

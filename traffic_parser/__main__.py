@@ -72,7 +72,7 @@ def diagnostics(directory, sequence, snapshot, candidates):
 
 
 def run(source, detector, cycle_config, state_path, output_directory=None, output=emit, *, bounds=None,
-        max_errors=5, diagnostic_limit=40, startup_ms=None, stop_event=None):
+        max_errors=5, diagnostic_limit=40, startup_ms=None, stop_event=None, quiet_first_pass=False):
     if output_directory is not None:
         output_directory.mkdir(parents=True, exist_ok=True)
     timings = source.timings
@@ -89,8 +89,11 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
 
     with event_store(state_path) as db:
         state = ParserState(db, timings, source.name)
+        covered = state.successful_areas() if quiet_first_pass else None
 
         def publish(event):
+            if covered is not None and (not source.coverage_ids or not source.coverage_ids <= covered):
+                return
             timings.measure("terminal", output, {"kind": "new_event", "source": source.name, **event})
 
         retry_delay = 0.0
@@ -116,6 +119,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             else:
                 status = "events" if result["events"] else "empty"
             timings.measure("sqlite", state.record_area, source.area_id, status)
+            if covered is not None and status in ("empty", "events"):
+                covered.add(source.area_id)
             if output_directory is not None and cycle <= diagnostic_limit:
                 timings.measure("diagnostics", diagnostics, output_directory, cycle, source.snapshot, source.candidates)
             ms = timings.report()

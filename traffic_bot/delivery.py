@@ -100,14 +100,12 @@ def notification(event: dict) -> tuple[str, InlineKeyboardMarkup | None]:
     if source == "client_demo":
         title, footer = "🧪 ДЕМО — пример уведомления о ДТП", "Вымышленный сценарий ROADSignal"
     elif source == "yandex_live":
-        title, footer = "🚨 Отметка ДТП", "Источник · Яндекс Карты"
+        title, footer = "🚨 ДТП — Краснодар", "Источник · Яндекс Карты"
     else:
         title, footer = "🧪 ДЕМО — проверка доставки", "Тестовое сообщение ROADSignal"
     lines = [title, "", f"📍 {place or 'Местоположение не указано'}"]
     if shown_time := card.get("shown_time"):
         lines.append(f"🕒 Время в карточке · {shown_time[:200]}")
-    if source == "yandex_live" and (first_seen := event.get("first_seen_at")):
-        lines.append(f"Впервые обнаружено · {first_seen.replace('T', ' ', 1)}")
     if description := card.get("description"):
         lines.append(f"📝 {description[:1500]}")
     lines.extend(("", footer))

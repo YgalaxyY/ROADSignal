@@ -70,7 +70,9 @@ $env:TELEGRAM_LIVE_BOUNDS = '38.76,44.96,39.16,45.19'
 
 ### Политика первого запуска
 
-Первый проход сохраняет каждую подтверждённую отметку с неизвестным `trfev` как `ACTIVE` и ставит её в очередь с последующей проверкой территории. Это относится и к отметкам, уже видимым при запуске. Повторный `trfev` обновляет `last_seen_at`, данные карточки и статус `ACTIVE`. История ID и `first_seen_at` сохраняются при перезапуске, а рассылку создают только новые ID.
+По умолчанию первый проход сохраняет и ставит в очередь все подтверждённые отметки с ранее неизвестным `trfev`. Для тихого запуска добавьте `--quiet-first-pass`. В этом режиме первый полный обход сохраняет ID как `ACTIVE`. Рассылка начинается со следующей новой отметки после успешных наблюдений всех областей текущей сетки. В SQLite сохраняется прогресс по областям, включая перезапуск во время первого обхода. При ошибке чтения или недоступном кадре область ждёт следующего успешного наблюдения.
+
+Повторный `trfev` обновляет `last_seen_at`, данные карточки и статус `ACTIVE`. Время `first_seen_at` доступно в SQLite. Получатель видит время, указанное в карточке, и кнопку карты. Сообщения о сбоях источника поступают в личный чат администратора. Одна серия ошибок даёт одно сообщение о чтении, при остановке мониторинга администратор получает итоговое сообщение.
 
 Обработка снятых отметок следует за сквозной проверкой действующей карты. Статус `REMOVED` и время снятия можно фиксировать после настраиваемого числа последовательных полных и доказанно свежих наблюдений той же области. Начальный порог — три. При `data_freshness = unverified` оснований для этого перехода пока нет.
 
@@ -109,11 +111,30 @@ $env:PARSER_TEST_CHANNEL = 'chrome'
 .\.venv\Scripts\python.exe -m unittest traffic_bot.test_bot traffic_parser.test_parser traffic_parser.test_yandex experiments.traffic_canvas.test_stand experiments.traffic_canvas.test_core experiments.traffic_canvas.test_capture
 ```
 
-## Telegram-демо на Ubuntu VPS
+## Запуск на Ubuntu VPS
 
-Для Ubuntu 24.04 скопируйте исходники в `/opt/roadsignal`, сохранив каталог `experiments/traffic_canvas/artifacts/stand/recording`. Разместите секреты отдельно и остановите локального бота перед запуском на сервере.
+Из корня проекта в PowerShell подготовьте копию файлов Git и утверждённого шаблона. Подставьте адрес VPS в `$Vps`. Команда выводит имя отдельной папки для переноса. Действующий `.env`, рабочие базы и диагностические кадры остаются в исходной рабочей копии.
+
+```powershell
+$Vps = 'ubuntu@YOUR_SERVER_IP'
+$stageName = 'roadsignal-' + [Guid]::NewGuid().ToString('N')
+$stagePath = Join-Path ([IO.Path]::GetTempPath()) $stageName
+git checkout-index --all ('--prefix=' + $stagePath.Replace('\', '/') + '/')
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось подготовить файлы Git.' }
+$assetPath = Join-Path $stagePath 'captures/poc-004-detection'
+New-Item -ItemType Directory -Path $assetPath -Force | Out-Null
+Copy-Item -LiteralPath 'captures/poc-004-detection/overview-template-1.png' -Destination $assetPath -ErrorAction Stop
+scp -r $stagePath "${Vps}:~/"
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось перенести файлы на VPS.' }
+Write-Output $stageName
+```
+
+На Ubuntu 24.04 подставьте выведенное имя в `upload_dir`. Остановите локальную копию бота перед серверным запуском с тем же токеном.
 
 ```bash
+upload_dir="$HOME/ИМЯ_ПАПКИ_ИЗ_POWERSHELL"
+sudo install -d -m 0755 /opt/roadsignal
+sudo cp -a "$upload_dir/." /opt/roadsignal/
 sudo apt-get update
 sudo apt-get install -y python3-venv libgl1 libglib2.0-0t64
 id -u roadsignal >/dev/null 2>&1 || sudo useradd --system --user-group --shell /usr/sbin/nologin roadsignal
@@ -126,7 +147,7 @@ sudo chmod 0600 /etc/roadsignal/roadsignal.env
 sudoedit /etc/roadsignal/roadsignal.env
 ```
 
-В `roadsignal.env` задайте `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_ID` и `TELEGRAM_DB_PATH=/var/lib/roadsignal/state.db`. После этого установите службу и проверьте запуск.
+В `roadsignal.env` задайте `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_ID` и `TELEGRAM_DB_PATH=/var/lib/roadsignal/state.db`. Базовая служба запускает Telegram-демо. Для LIVE используется настройка ниже.
 
 ```bash
 sudo install -m 0644 deploy/roadsignal.service /etc/systemd/system/roadsignal.service
@@ -137,3 +158,44 @@ sudo journalctl -u roadsignal -n 30 --no-pager
 ```
 
 При падении systemd перезапускает бот. После повторных неудачных запусков исправьте причину, затем выполните `sudo systemctl reset-failed roadsignal` и `sudo systemctl restart roadsignal`. Для обновления остановите службу, сделайте резервную копию `/var/lib/roadsignal`, замените код и обновите зависимости в `.venv`. Настройки в `/etc/roadsignal` и файлы состояния в `/var/lib/roadsignal` хранятся отдельно от кода.
+
+### Включение LIVE в systemd
+
+После подтверждённого пилота подготовьте рабочий файл `traffic_parser/yandex-live.krasnodar.toml` на основе черновика. Внесите согласованные границы и `min_interval_ms`. В `/etc/roadsignal/roadsignal.env` запишите те же границы в `TELEGRAM_LIVE_BOUNDS` и действующее основание в `ROADSIGNAL_LIVE_BASIS`.
+
+```bash
+cd /opt/roadsignal
+sudo cp -n traffic_parser/yandex-live.krasnodar-proposed.toml traffic_parser/yandex-live.krasnodar.toml
+sudoedit /opt/roadsignal/traffic_parser/yandex-live.krasnodar.toml
+sudoedit /etc/roadsignal/roadsignal.env
+sudo env PLAYWRIGHT_BROWSERS_PATH=/opt/roadsignal/chromium .venv/bin/python -m playwright install --with-deps chromium
+sudo install -d -m 0755 /etc/systemd/system/roadsignal.service.d
+sudoedit /etc/systemd/system/roadsignal.service.d/live.conf
+```
+
+Содержимое `live.conf`. Для тихого запуска добавьте `--quiet-first-pass` в конец `ExecStart`.
+
+```ini
+[Service]
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/roadsignal/chromium
+RestartPreventExitStatus=2
+CPUAccounting=yes
+MemoryAccounting=yes
+KillMode=mixed
+ExecStart=
+ExecStart=/opt/roadsignal/.venv/bin/python -m traffic_bot --live-profile traffic_parser/yandex-live.krasnodar.toml --confirm-live-access ${ROADSIGNAL_LIVE_BASIS}
+```
+
+```bash
+sudo systemd-analyze verify /etc/systemd/system/roadsignal.service
+sudo systemctl daemon-reload
+sudo systemctl enable roadsignal
+sudo systemctl restart roadsignal
+sudo journalctl -u roadsignal -n 50 --no-pager
+sudo systemctl show roadsignal -p MemoryCurrent -p MemoryPeak -p CPUUsageNSec
+sudo du -sh /opt/roadsignal /var/lib/roadsignal
+```
+
+Остановить службу можно командой `sudo systemctl stop roadsignal`. Для следующих запусков используйте `sudo systemctl start roadsignal`.
+
+[Установка Chromium](https://playwright.dev/python/docs/browsers) · [Настройки запуска systemd](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html) · [Постоянный каталог состояния](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#StateDirectory=)

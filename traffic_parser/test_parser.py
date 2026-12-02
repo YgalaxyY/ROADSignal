@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from experiments.traffic_canvas.core import CycleConfig, DetectorConfig, normalize_event
+from experiments.traffic_canvas.core import CycleConfig, DetectorConfig, Frame, normalize_event
 from experiments.traffic_canvas.coverage import pixel_from_point, point_from_pixel
 from experiments.traffic_canvas.probe import Coordinates, Detection, Location, decode_image, trfev_from_url
 from experiments.traffic_canvas.stand import seeded_scenario
@@ -220,6 +220,38 @@ class BrowserParserTests(unittest.TestCase):
                 state.record_area(steps[0]["area_id"], "events")
                 state.record_area(steps[1]["area_id"], "unavailable")
             self.assertEqual(prepare_pilot(path, steps, True), steps[1:])
+
+    def test_quiet_first_pass_waits_for_coverage_and_remembers_it_on_restart(self):
+        def observe(path, area, identifier):
+            source = Mock()
+            source.name = "yandex_live"
+            source.area_id = area
+            source.coverage_ids = {"west", "east"}
+            source.timings = Measurements()
+            source.timings.reset()
+            source.rejected = 0
+            source.candidates = []
+            source.detail_checks = 0
+            image = None if identifier is None else np.zeros((4, 4), dtype=np.uint8)
+            source.snapshot = ViewSnapshot(available=image is not None)
+            frame = Frame(area, source.name, image, lambda *_: {
+                "status": "ok", "trfev": identifier, "card": {"title": "ДТП"},
+            })
+            source.frames.return_value = iter([frame])
+            records = []
+            run(source, lambda _: [Detection(1, 1, .9)], CycleConfig(), path, output=records.append,
+                quiet_first_pass=True)
+            return [record["trfev"] for record in records if record["kind"] == "new_event"]
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "quiet.db"
+            self.assertEqual(observe(path, "west", "baseline-west"), [])
+            self.assertEqual(observe(path, "east", None), [])
+            self.assertEqual(observe(path, "west", "during-incomplete-pass"), [])
+            self.assertEqual(observe(path, "east", "baseline-east"), [])
+            self.assertEqual(observe(path, "west", "baseline-west"), [])
+            self.assertEqual(observe(path, "east", "new-after-pass"), ["new-after-pass"])
+            self.assertEqual(observe(path, "east", "new-after-pass"), [])
 
     def test_continuous_run_has_bounded_backoff_and_stops_when_source_fails(self):
         controller = Mock()

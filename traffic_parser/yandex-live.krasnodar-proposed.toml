@@ -14,7 +14,7 @@ scales = [0.75, 0.875, 1.0, 1.125, 1.25, 1.5]
 [camera]
 latitude = 45.03547
 longitude = 38.975313
-zoom = 13
+zoom = 12.84
 
 [selectors]
 map = ".map-container"

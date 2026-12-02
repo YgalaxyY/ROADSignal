@@ -45,10 +45,12 @@ def main():
     parser.add_argument("--confirm-live-access", metavar="BASIS", help="Действующее основание для доступа и рассылки.")
     parser.add_argument("--channel", choices=("chrome", "msedge"))
     parser.add_argument("--cycles", type=int, help="Число циклов мониторинга для конечной проверки.")
+    parser.add_argument("--quiet-first-pass", action="store_true", help="Сохранить первый полный проход без рассылки.")
     args = parser.parse_args()
     if args.live_profile and args.identify:
         parser.error("--identify предназначен для настройки Telegram.")
-    if not args.live_profile and (args.confirm_live_access is not None or args.channel or args.cycles is not None):
+    if not args.live_profile and (args.confirm_live_access is not None or args.channel or args.cycles is not None
+                                  or args.quiet_first_pass):
         parser.error("Укажите --live-profile для параметров мониторинга.")
     try:
         config = settings(Path(".env"))
@@ -98,7 +100,7 @@ def main():
             db_path.parent.mkdir(parents=True, exist_ok=True)
             handlers = TelegramHandlers(admin_id, TelegramStore(db_path), live_bounds, live_enabled=live_args is not None)
             if live_args:
-                monitor = LiveMonitor(*live_args, handlers, channel=args.channel)
+                monitor = LiveMonitor(*live_args, handlers, channel=args.channel, quiet_first_pass=args.quiet_first_pass)
                 builder.post_init(monitor.start).post_stop(monitor.stop).post_shutdown(monitor.stop)
             else:
                 builder.post_init(handlers.recover_pending)

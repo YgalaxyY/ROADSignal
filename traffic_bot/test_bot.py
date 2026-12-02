@@ -253,12 +253,15 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         self.store.enqueue("live:swapped", {
             **live, "location": {"coordinates": {"latitude": 38.9752, "longitude": 45.0349}},
         })
-        self.store.enqueue("live:center-only", {**live, "event_url": "https://yandex.ru/maps/?ll=38.975200,45.034900"})
+        self.store.enqueue("live:link-with-center-only", {
+            **live, "trfev": "fixture-with-link",
+            "event_url": "https://yandex.ru/maps/35/krasnodar/probki/?ll=38.975200,45.034900&trfev=fixture-with-link",
+        })
         self.store.enqueue("live:saved", {**inside, "source": "real_capture", "origin": "real"})
         await self.restart(Bounds(38.9, 45, 39.1, 45.1))
         received, = self.api.messages
         self.assertEqual(received["chat_id"], RECIPIENT)
-        self.assertTrue(received["text"].startswith("🚨 Отметка ДТП"))
+        self.assertTrue(received["text"].startswith("🚨 ДТП — Краснодар"))
         self.assertEqual(self.store.counts(), {"cancelled": 5, "sent": 1})
 
     async def test_one_run_connects_local_chromium_cards_to_telegram_and_persists_ids(self):
@@ -278,7 +281,7 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
             marks.append({"id": identifier, "title": title, "x": x, "y": y, "width": width, "height": height,
                           "rgba": cv.cvtColor(pixels, cv.COLOR_GRAY2RGBA).ravel().tolist()})
 
-        async def run_monitor():
+        async def run_monitor(response_status=200):
             document = OBSERVED_DOM.replace(
                 'aria-checked="true">Дорожные события',
                 'aria-checked="false" onclick="this.setAttribute(\'aria-checked\', \'true\')">Дорожные события',
@@ -297,7 +300,7 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
             def browser(_, width, height, wait_ms, *, adapter, live_permit):
                 channel = os.environ.get("PARSER_TEST_CHANNEL")
                 with open_controller(channel, width, height, wait_ms, adapter=adapter) as controller:
-                    intercept(controller, adapter, document=document)
+                    intercept(controller, adapter, status=response_status, document=document)
                     yield controller
 
             handlers = TelegramHandlers(ADMIN, self.store, scope)
@@ -315,8 +318,9 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         parsed_ids = set()
         for message in self.api.messages:
             self.assertEqual(message["chat_id"], RECIPIENT)
+            self.assertTrue(message["text"].startswith("🚨 ДТП — Краснодар"))
             self.assertIn("Время в карточке · 1 января, 08:15", message["text"])
-            self.assertIn("Впервые обнаружено", message["text"])
+            self.assertNotIn("Впервые обнаружено", message["text"])
             self.assertNotIn("Тестовый автор", message["text"])
             link = message["reply_markup"]["inline_keyboard"][0][0]["url"]
             parsed_ids.add(parse_qs(urlsplit(link).query)["trfev"][0])
@@ -334,7 +338,16 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
             """).fetchall()
         self.assertEqual([(identifier, status, count) for identifier, _, status, count in saved],
                          [("fixture-a", "ACTIVE", 4), ("fixture-b", "ACTIVE", 2), ("fixture-c", "ACTIVE", 2)])
-        self.assertTrue(all(json.loads(payload)["card"]["source"] is None for _, payload, _, _ in saved))
+        for _, payload, _, _ in saved:
+            event = json.loads(payload)
+            self.assertIsNone(event["card"]["source"])
+            self.assertLessEqual(event["first_seen_at"], event["last_seen_at"])
+
+        await self.restart(scope)
+        await run_monitor(response_status=503)
+        diagnostic, = self.api.messages
+        self.assertEqual(diagnostic["chat_id"], ADMIN)
+        self.assertIn("Ошибка чтения Яндекс Карт", diagnostic["text"])
 
     async def test_pause_and_pending_recovery_after_restarts(self):
         self.store.add(RECIPIENT)

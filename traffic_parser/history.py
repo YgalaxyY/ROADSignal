@@ -91,6 +91,11 @@ class ParserState(SQLiteState):
                 observations = excluded.observations, status = excluded.status
         """, (identifier, json.dumps(latest, ensure_ascii=False), first, now, count))
 
+    def successful_areas(self):
+        return {area_id for (area_id,) in self.database.execute(
+            "SELECT area_id FROM parser_areas WHERE last_success_at IS NOT NULL"
+        )}
+
     def record_area(self, area_id, status):
         now = utc_now()
         successful = now if status in ("empty", "events") else None
