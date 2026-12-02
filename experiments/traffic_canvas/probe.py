@@ -59,6 +59,8 @@ class Detection:
     x: int
     y: int
     score: float
+    width: int | None = None
+    height: int | None = None
 
 
 def coordinates_from_description(description):
@@ -95,13 +97,15 @@ def parse_card_fields(fields):
     )
 
 
-def parse_card(balloon):
+def parse_card(balloon, timeout_ms=None):
     def field(suffix):
         element = balloon.locator(FIELD + suffix)
-        return element.inner_text() if element.count() else None
+        return element.inner_text(timeout=timeout_ms) if element.count() else None
 
     title = field("title")
-    if title is None or " ".join(title.split()).casefold() != "дтп":
+    if title is None or not title.strip():
+        raise ValueError("В открытой карточке отсутствует заголовок.")
+    if " ".join(title.split()).casefold() != "дтп":
         return None
     return parse_card_fields({
         "title": title, "description": field("description"),
@@ -126,6 +130,8 @@ def decode_image(data):
 def scaled_templates(templates, scales):
     variants = []
     for template in templates:
+        if template.ndim != 2 or not template.size:
+            raise ValueError("Шаблон должен быть непустым полутоновым изображением.")
         height, width = template.shape
         sizes = {(round(width * scale), round(height * scale)) for scale in scales}
         for size in sorted(sizes):
@@ -151,7 +157,7 @@ def find_markers(image, templates, threshold):
         peaks = (scores >= threshold) & (scores == cv.dilate(scores, np.ones((3, 3), np.uint8)))
         rows, columns = np.nonzero(peaks)
         for y, x in zip(rows, columns):
-            point = Detection(int(x) + width // 2, int(y) + height // 2, float(scores[y, x]))
+            point = Detection(int(x) + width // 2, int(y) + height // 2, float(scores[y, x]), width, height)
             candidates.append((point, min(width, height) / 2))
     selected = []
     for point, radius in sorted(candidates, key=lambda item: item[0].score, reverse=True):
@@ -186,16 +192,19 @@ def estimate_local_coordinates(point, width, height):
 def read_card_at(page, canvas, x, y, timeout_ms=900):
     from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
-    canvas.click(position={"x": x, "y": y})
     balloon = page.locator(BALLOON)
     try:
-        balloon.wait_for(timeout=timeout_ms)
-    except PlaywrightTimeout:
         page.evaluate("closeCard()")
+        canvas.click(position={"x": x, "y": y}, timeout=timeout_ms)
+        balloon.wait_for(timeout=timeout_ms)
+        accident = parse_card(balloon, timeout_ms)
+        trfev = trfev_from_url(page.url)
+    except (PlaywrightTimeout, ValueError):
         return {"status": "card_error", "trfev": None, "card": None}
-    accident = parse_card(balloon)
-    trfev = trfev_from_url(page.url)
-    page.locator("#close-card").click()
+    finally:
+        if not page.is_closed():
+            # Invalidate delayed replies as well as closing any visible fixture card.
+            page.evaluate("closeCard()")
     return {
         "status": "ok" if accident is not None else "not_accident",
         "trfev": trfev,
@@ -240,7 +249,7 @@ def scan_scene(page, canvas, template, database):
     return {"detected": len(points), "unconfirmed": unconfirmed, "events": events}
 
 
-def open_scene(browser):
+def load_scene(page, timeout_ms=None):
     fixtures = [
         (ROOT / "fixtures" / name).read_text(encoding="utf-8")
         for name in (
@@ -248,11 +257,15 @@ def open_scene(browser):
             "accident_user_without_details.html",
         )
     ]
+    page.goto((ROOT / "scene.html").as_uri(), timeout=timeout_ms)
+    page.evaluate("html => loadFixtures(html)", fixtures)
+    return page.locator("#map")
+
+
+def open_scene(browser):
     page = browser.new_page(viewport={"width": 900, "height": 720})
     page.route(re.compile(r"^https?://"), lambda route: route.abort())
-    page.goto((ROOT / "scene.html").as_uri())
-    page.evaluate("html => loadFixtures(html)", fixtures)
-    return page, page.locator("#map")
+    return page, load_scene(page)
 
 
 def run_demo(executable=None, channel=None):

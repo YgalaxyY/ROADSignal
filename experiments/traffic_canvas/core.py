@@ -5,7 +5,8 @@ import math
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
-from typing import Literal, Protocol, TypedDict
+from itertools import count
+from typing import Literal, NotRequired, Protocol, TypedDict
 
 import numpy as np
 
@@ -17,10 +18,15 @@ LOG = logging.getLogger(__name__)
 LOG.addHandler(logging.NullHandler())
 
 
+class SourceHalted(ValueError):
+    """Stop the full run when the source reports an access restriction."""
+
+
 class CardReply(TypedDict):
     status: Literal["ok", "card_error", "not_accident"]
     trfev: str | None
     card: dict | None
+    event_url: NotRequired[str | None]
 
 
 CardReader = Callable[[int, int], CardReply]
@@ -37,6 +43,7 @@ class Frame:
     read_card: CardReader
     locate_pixel: PixelLocator | None = None
     delay_ms: float = 0
+    observation: dict | None = None
 
 
 class FrameSource(Protocol):
@@ -66,6 +73,8 @@ class DetectorConfig:
         variants = scaled_templates(templates, self.scales)
         if not variants:
             raise ValueError("Для детектора нужен хотя бы один шаблон.")
+        if any(np.ptp(variant) == 0 for variant in variants):
+            raise ValueError("Шаблон детектора должен иметь ненулевой контраст на каждом масштабе.")
 
         def detect(image):
             return find_markers(image, variants, self.threshold)
@@ -75,14 +84,16 @@ class DetectorConfig:
 
 @dataclass(frozen=True)
 class CycleConfig:
-    cycles: int = 1
+    cycles: int | None = 1
     interval_ms: float = 0
 
     def __post_init__(self):
-        if self.cycles < 1:
+        if self.cycles is not None and self.cycles < 1:
             raise ValueError("Нужен хотя бы один цикл.")
         if not math.isfinite(self.interval_ms) or self.interval_ms < 0:
             raise ValueError("Пауза между циклами должна быть конечной и неотрицательной.")
+        if self.cycles is None and self.interval_ms == 0:
+            raise ValueError("Для непрерывного режима нужна положительная пауза.")
 
 
 def identify_event(value):
@@ -111,11 +122,13 @@ def normalize_event(response: CardReply, estimate: Callable[[], Location | None]
 
 
 class Processor:
-    def __init__(self, detector: Detector, state: State, notify: NotificationSink, bounds: Bounds | None = None):
+    def __init__(self, detector: Detector, state: State, notify: NotificationSink, bounds: Bounds | None = None,
+                 *, measure=None):
         self.detector = detector
         self.state = state
         self.notify = notify
         self.bounds = bounds
+        self.measure = measure or (lambda _, operation, *args: operation(*args))
 
     def process(self, frame: Frame):
         started = time.perf_counter()
@@ -134,10 +147,12 @@ class Processor:
                     raise ValueError("Карточка недоступна.")
                 if response["status"] != "ok":
                     continue
-                event = normalize_event(
-                    response,
+                event = self.measure(
+                    "normalize", normalize_event, response,
                     lambda: frame.locate_pixel(hit.x, hit.y) if frame.locate_pixel else None,
                 )
+            except SourceHalted:
+                raise
             except Exception as error:
                 result["read_errors"] += 1
                 LOG.warning("card_read_failed", extra={"fields": {
@@ -147,6 +162,9 @@ class Processor:
             location = event["location"]
             if self.bounds is not None and (location is None or not self.bounds.contains(location["coordinates"])):
                 continue
+            if frame.observation is not None:
+                event.update(frame.observation, confirmed=True, source=frame.source,
+                             event_url=response.get("event_url"))
             new = self.state.register(event)
             result["events"].append({**event, "new": new})
             if new is False:
@@ -181,7 +199,8 @@ class Processor:
 
 
 def monitor(source: FrameSource, processor: Processor, config=CycleConfig(), sleep=time.sleep):
-    for cycle in range(1, config.cycles + 1):
+    cycles = count(1) if config.cycles is None else range(1, config.cycles + 1)
+    for cycle in cycles:
         if cycle > 1 and config.interval_ms:
             sleep(config.interval_ms / 1000)
         LOG.info("cycle_started", extra={"fields": {"cycle": cycle}})

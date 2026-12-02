@@ -1,0 +1,107 @@
+"""Local configuration and explicit access gate for the Yandex web pilot."""
+
+import math
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from experiments.traffic_canvas.core import DetectorConfig
+from experiments.traffic_canvas.coverage import Bounds, MAX_LATITUDE
+
+from .geo import Calibration
+
+
+ROUTES = {"/maps/35/krasnodar/probki", "/maps/35/krasnodar/traffic"}
+HOST = "yandex.ru"
+
+
+@dataclass(frozen=True)
+class Camera:
+    latitude: float
+    longitude: float
+    zoom: float
+
+    def __post_init__(self):
+        if not (-MAX_LATITUDE <= self.latitude <= MAX_LATITUDE and -180 <= self.longitude <= 180
+                and 0 <= self.zoom <= 24):
+            raise ValueError("Некорректный центр или масштаб карты.")
+
+
+@dataclass(frozen=True)
+class LivePermit:
+    url: str
+    basis: str
+
+
+@dataclass(frozen=True)
+class LiveProfile:
+    url: str
+    camera: Camera
+    template: Path
+    map_selector: str
+    ready_selector: str
+    layer_enabled_selector: str
+    close_selector: str
+    flat_selector: str
+    blocked_selector: str | None = None
+    refresh: str = "in_place"
+    grid: Bounds | None = None
+    overlap: float = 0.25
+    detail_zoom: float | None = None
+    calibrations: tuple[Calibration, ...] = ()
+    min_interval_ms: int = 0
+    detector_config: DetectorConfig = DetectorConfig()
+
+    @classmethod
+    def load(cls, path):
+        with path.open("rb") as file:
+            raw = tomllib.load(file)
+        url = raw["url"]
+        parts = urlsplit(url)
+        if (parts.scheme != "https" or parts.netloc != HOST or parts.path.rstrip("/") not in ROUTES
+                or parts.query or parts.fragment):
+            raise ValueError("Профиль принимает только базовый HTTPS URL дорожного слоя Краснодара без параметров.")
+        selectors = raw["selectors"]
+        if not isinstance(selectors, dict):
+            raise ValueError("Селекторы должны быть таблицей TOML.")
+        required = ("map", "ready", "layer_enabled", "close", "flat")
+        missing = [field for field in required if not isinstance(selectors.get(field), str) or not selectors[field].strip()]
+        if missing:
+            raise ValueError("Нужны проверенные селекторы профиля: " + ", ".join(missing))
+        if "blocked" in selectors and not isinstance(selectors["blocked"], str):
+            raise ValueError("Селектор ограничения должен быть строкой.")
+        camera = Camera(**raw["camera"])
+        refresh = raw.get("refresh", "in_place")
+        if refresh not in ("in_place", "reload"):
+            raise ValueError("refresh должен быть in_place или reload.")
+        grid = raw.get("grid")
+        overlap = grid.get("overlap", 0.25) if grid else 0.25
+        if not 0 <= overlap < 1:
+            raise ValueError("Перекрытие сетки должно быть от 0 до 1.")
+        detail = raw.get("detail_zoom")
+        if detail is not None and not (math.isfinite(detail) and camera.zoom < detail <= 24):
+            raise ValueError("Детальный масштаб должен быть больше обзорного.")
+        if not isinstance(raw.get("template"), str) or not raw["template"].strip():
+            raise ValueError("Укажите реальный шаблон профиля.")
+        interval = raw.get("min_interval_ms")
+        if type(interval) is not int or interval <= 0:
+            raise ValueError("Укажите положительный min_interval_ms из условий разрешённого режима.")
+        detector = raw.get("detector", {})
+        if not isinstance(detector, dict) or detector.keys() - {"threshold", "scales"}:
+            raise ValueError("Таблица detector принимает поля threshold и scales.")
+        threshold = detector.get("threshold", cls.detector_config.threshold)
+        scales = detector.get("scales", cls.detector_config.scales)
+        if (type(threshold) not in (int, float) or not isinstance(scales, (list, tuple))
+                or any(type(scale) not in (int, float) for scale in scales)):
+            raise ValueError("Для detector требуются числовой threshold и массив числовых scales.")
+        return cls(url, camera, (path.parent / raw["template"]).resolve(),
+                   *(selectors[key] for key in required), selectors.get("blocked") or None,
+                   refresh, Bounds(*grid["bounds"]) if grid else None, overlap, detail,
+                   tuple(Calibration.fit(**item) for item in raw.get("calibrations", ())), interval,
+                   DetectorConfig(threshold, tuple(scales)))
+
+    def authorize(self, basis):
+        if not basis or not basis.strip() or self.min_interval_ms <= 0:
+            raise ValueError("LIVE отключён. Для запуска нужно подтверждение допустимого режима доступа.")
+        return LivePermit(self.url, basis.strip())

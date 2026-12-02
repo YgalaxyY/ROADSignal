@@ -1,0 +1,146 @@
+"""Shared Chromium lifecycle, map capture and geometry."""
+
+import math
+import re
+import time
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from playwright.sync_api import Error as PlaywrightError, sync_playwright
+
+class Measurements:
+    def reset(self):
+        self.values = {}
+        self.started = time.perf_counter()
+
+    def measure(self, name, function, *args, **kwargs):
+        started = time.perf_counter()
+        try:
+            return function(*args, **kwargs)
+        finally:
+            elapsed = (time.perf_counter() - started) * 1000
+            self.values[name] = self.values.get(name, 0) + elapsed
+
+    def report(self):
+        return {name: round(value, 2) for name, value in self.values.items()} | {
+            "total": round((time.perf_counter() - self.started) * 1000, 2),
+        }
+
+
+@dataclass(frozen=True)
+class ViewSnapshot:
+    available: bool
+    camera: dict | None = None
+    view: dict | None = None
+    png: bytes | None = None
+    error: str | None = None
+    observed_at: str | None = None
+    source_state: str = "unavailable"
+
+
+class BrowserController:
+    def __init__(self, context, adapter, timeout_ms, diagnostics):
+        self.context = context
+        self.adapter = adapter
+        self.timeout_ms = timeout_ms
+        self.diagnostics = diagnostics
+        self.page = None
+        self.reload_required = True
+
+    def reset(self):
+        if self.page is not None and not self.page.is_closed():
+            self.page.close()
+        self.page = self.context.new_page()
+        self.region = self.adapter.open(self.page, self.timeout_ms)
+        self.reload_required = False
+
+    def capture(self, patch, timings, reset=False):
+        try:
+            if reset or self.reload_required or self.page is None or self.page.is_closed():
+                timings.measure("navigation", self.reset)
+            timings.measure("set_view", self.adapter.set_view, self.page, patch)
+            timings.measure("readiness", self.adapter.wait_ready, self.page, self.timeout_ms)
+            available, camera, view = timings.measure("camera", self.adapter.inspect, self.page)
+            camera["url"] = self.page.url
+            png = None
+            if available or self.diagnostics:
+                timings.measure("geometry", self.region.scroll_into_view_if_needed, timeout=self.timeout_ms)
+                box = timings.measure("geometry", self.region.bounding_box, timeout=self.timeout_ms)
+                if box is None:
+                    return ViewSnapshot(False, camera, view, error="MapRegionHidden", source_state="error")
+                camera["capture_box_css"] = box
+                png = timings.measure("capture", self.region.screenshot, scale="css", timeout=self.timeout_ms)
+            captured = datetime.now(timezone.utc).isoformat() if available else None
+            return ViewSnapshot(available, camera, view, png, observed_at=captured,
+                                source_state="ready" if available else "unavailable")
+        except PlaywrightError as error:
+            self.reload_required = True
+            png = None
+            if self.diagnostics and self.page is not None and not self.page.is_closed():
+                with suppress(PlaywrightError):
+                    png = timings.measure("capture_error", self.page.screenshot, scale="css", timeout=self.timeout_ms)
+            name = type(error).__name__
+            return ViewSnapshot(False, png=png, error=name,
+                                source_state="loading" if name == "TimeoutError" else "error")
+
+    def read_card(self, x, y, timeout_ms):
+        return self.adapter.read_card(self.page, self.region, x, y, timeout_ms)
+
+    def camera_matches(self, snapshot):
+        if self.reload_required or self.page is None or self.page.is_closed():
+            return False
+        available, camera, view = self.adapter.inspect(self.page)
+        if not (available and view == snapshot.view and camera["viewport"] == snapshot.camera["viewport"]):
+            return False
+        box = self.region.bounding_box(timeout=self.timeout_ms)
+        expected = snapshot.camera.get("capture_box_css")
+        return bool(box and expected and all(
+            math.isclose(box[key], expected[key], abs_tol=0.01) for key in ("width", "height")
+        ))
+
+
+@contextmanager
+def open_controller(channel, width, height, timeout_ms, diagnostics=False, *, headless=True, theme="light",
+                    device_pixel_ratio=1, adapter=None, live_permit=None):
+    if adapter is None:
+        from .canvas import SceneAdapter
+
+        adapter = SceneAdapter(theme)
+    if live_permit is not None:
+        adapter.validate_permit(live_permit)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel=channel, timeout=10_000, headless=headless)
+        try:
+            context = browser.new_context(
+                viewport={"width": width, "height": height}, device_scale_factor=device_pixel_ratio,
+                color_scheme=theme, service_workers="block",
+            )
+            try:
+                context.set_default_timeout(timeout_ms)
+                if live_permit is None:
+                    context.route(re.compile(r"^https?://"), lambda route: route.abort())
+                    context.route_web_socket("**/*", lambda socket: socket.close())
+                else:
+                    adapter.configure_context(context)
+                yield BrowserController(context, adapter, timeout_ms, diagnostics)
+            finally:
+                context.close()
+        finally:
+            browser.close()
+
+
+def resolve_location(x, y, *, verified=None, projected=None, estimate=None):
+    for provider in (verified, projected, estimate):
+        if provider is not None and (location := provider(x, y)) is not None:
+            return location
+    return None
+
+
+def click_point(box, viewport, x, y):
+    if not (0 <= x < box["width"] and 0 <= y < box["height"]):
+        raise ValueError("Точка вне снимка карты.")
+    client_x, client_y = box["x"] + x, box["y"] + y
+    if not (0 <= client_x < viewport["width"] and 0 <= client_y < viewport["height"]):
+        raise ValueError("Точка карты находится вне viewport.")
+    return client_x, client_y

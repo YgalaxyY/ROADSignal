@@ -38,6 +38,7 @@ class SQLiteState:
             return None
         with self.database:
             is_new = insert_id(self.database, identifier)
+            self.record_observation(event)
             if is_new:
                 payload = json.dumps({**event, "new": True}, ensure_ascii=False)
                 self.database.execute(
@@ -45,6 +46,9 @@ class SQLiteState:
                     (identifier, payload),
                 )
         return is_new
+
+    def record_observation(self, event):
+        """Optional history write within the same transaction as the ID and outbox."""
 
     def pending(self):
         rows = self.database.execute("SELECT payload FROM pending_notifications ORDER BY rowid")

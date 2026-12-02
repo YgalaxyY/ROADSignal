@@ -76,6 +76,18 @@ def point_from_pixel(view, x, y):
     return unproject(view["x"] + x / view["scale"], view["y"] + y / view["scale"])
 
 
+def coverage_plan(bounds, zoom, overlap, size):
+    return [{
+        "area_id": f"z{zoom:g}:{view['x']:.6f}:{view['y']:.6f}:{size[0]}x{size[1]}",
+        "view": view, "center": point_from_pixel(view, size[0] / 2, size[1] / 2),
+    } for view in viewports(bounds, zoom, overlap, *size)]
+
+
+def pixel_from_point(view, point):
+    x, y = project(point["longitude"], point["latitude"])
+    return (x - view["x"]) * view["scale"], (y - view["y"]) * view["scale"]
+
+
 def projected_location(view, x, y):
     return Location(None, Coordinates(**point_from_pixel(view, x, y)), "simulated_projection", "approximate")
 

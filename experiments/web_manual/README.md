@@ -16,3 +16,97 @@
 - Полный адрес вкладки после обновления состояния карты содержал параметр `trfev` с непрозрачным значением выбранной отметки. При однократном открытии того же полного адреса в новой вкладке к 23:40:25 МСК карта убрала параметр и не показала карточку. Проверили это по URL и видимому дереву. Причина и точное время исчезновения неизвестны. Параметр пригоден как наблюдаемый ссылочный признак, его стабильность и связь с идентификатором в API или DataLens неизвестны.
 
 Проверка использовала только штатные действия интерфейса. Автоматический сбор, пакетное извлечение и запросы к внутренним службам не выполнялись. [Анализ метода](../../docs/research/WEB_MONITORING.md)
+
+## DevTools для первого пилота
+
+Откройте дорожный вид Краснодара вручную. Сохранённый ориентир камеры `ll=38.975313,45.03547`, `z=13`. Если выбранная отметка лучше видна на `z=14`, запишите этот масштаб. Включите слой дорожных событий, плоский вид и светлую тему. Для сопоставления с пилотом используйте масштаб браузера 100%, desktop viewport 1280 × 720 и DPR 1. Если размер окна мешает, задайте эти значения через Responsive в Device Toolbar. [Параметры viewport в DevTools](https://developer.chrome.com/docs/devtools/device-mode/)
+
+Затем проверьте прямое открытие того же `yandex.ru` URL в чистом сеансе Chromium. Парсер открывает новый контекст и проверяет состояние слоя и плоского вида. Если режимы появляются только после ручного переключения, запишите, каких именно действий не хватает при запуске. После перезагрузки страницы выполните блок Console повторно.
+
+Один раз выполните этот блок в Console. Он читает видимый DOM и параметры адресной строки. `watchClick()` выводит координаты следующего ручного клика.
+
+```javascript
+var roadPilot = (() => {
+  const rect = el => el?.getBoundingClientRect().toJSON() ?? null;
+  const visible = el => {
+    const box = el.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && getComputedStyle(el).visibility === 'visible';
+  };
+  const matches = selector => [...document.querySelectorAll(selector)].filter(visible);
+  const describe = el => el ? {
+    tag: el.tagName,
+    attributes: Object.fromEntries(['id', 'class', 'role', 'aria-checked', 'aria-pressed',
+      'aria-expanded', 'data-state', 'data-testid'].map(key => [key, el.getAttribute(key)])),
+    checked: typeof el.checked === 'boolean' ? el.checked : null,
+    boxCss: rect(el)
+  } : null;
+  const unique = selector => {
+    const elements = matches(selector);
+    if (elements.length !== 1) throw new Error(`Ожидался один видимый элемент, найдено ${elements.length}`);
+    return elements[0];
+  };
+  const view = () => {
+    const query = new URL(location.href).searchParams;
+    const coords = (query.get('ll') ?? '').split(',');
+    const [longitude, latitude] = coords.map(Number);
+    const hasCenter = query.getAll('ll').length === 1 && coords.length === 2 &&
+      coords.every(value => value.trim()) && Math.abs(latitude) <= 85.051128 && Math.abs(longitude) <= 180;
+    const z = query.get('z');
+    const zoom = z?.trim() ? Number(z) : NaN;
+    return {
+      baseUrl: location.origin + location.pathname,
+      center: hasCenter ? { latitude, longitude } : null,
+      zoom: query.getAll('z').length === 1 && zoom >= 0 && zoom <= 24 ? zoom : null,
+      trfev: query.getAll('trfev'),
+      viewportCss: { width: innerWidth, height: innerHeight },
+      dpr: devicePixelRatio,
+      visualScale: visualViewport?.scale ?? null,
+      browserPrefersLight: matchMedia('(prefers-color-scheme: light)').matches
+    };
+  };
+  const card = () => {
+    const cards = matches('.traffic-road-event-balloon');
+    const el = cards.length === 1 ? cards[0] : null;
+    const field = suffix => el?.querySelector(`.traffic-road-event-content-view__${suffix}`)
+      ?.innerText?.trim() || null;
+    return { ...view(), visibleCards: cards.length, boxCss: rect(el), title: field('title'),
+      description: field('description'), shownTime: field('time'), source: field('source-link') };
+  };
+  return {
+    view,
+    node: describe,
+    check: selector => ({ css: selector, all: document.querySelectorAll(selector).length,
+      visible: matches(selector).map(describe) }),
+    card,
+    point: (selector, x, y) => {
+      const el = unique(selector);
+      const box = rect(el);
+      const clientX = box.left + x, clientY = box.top + y;
+      const top = document.elementFromPoint(clientX, clientY);
+      return { x, y, clientX, clientY, inRegion: x >= 0 && y >= 0 && x < box.width && y < box.height,
+        hitInsideMap: Boolean(top && el.contains(top)), top: describe(top) };
+    },
+    watchClick: selector => {
+      const el = unique(selector);
+      el.addEventListener('click', event => {
+        const box = rect(el);
+        console.log({ clientX: event.clientX, clientY: event.clientY,
+          x: event.clientX - box.left, y: event.clientY - box.top, mapBoxCss: box });
+      }, { once: true, passive: true, capture: true });
+    }
+  };
+})();
+```
+
+Выберите элемент в Elements через `Ctrl+Shift+C`, затем выполните `roadPilot.node($0)`. ПКМ по выбранному элементу → **Copy → Copy selector** даёт начальный CSS-селектор. Проверяйте его командами ниже. Для полезной области карты нужен один элемент в DOM и ненулевой CSS-прямоугольник. Для состояния слоя и плоского вида добавьте условие по реально наблюдаемому атрибуту. Такой селектор должен давать один видимый элемент в нужном состоянии и ноль в противоположном. Для `ready` требуется признак отрисовки дорожного слоя. Холст может быть видим во время загрузки. [Работа с выбранным узлом в Console](https://developer.chrome.com/docs/devtools/console/utilities)
+
+```javascript
+roadPilot.view()
+roadPilot.node($0)
+roadPilot.check('CSS_ИЗ_COPY_SELECTOR')
+roadPilot.watchClick('CSS_КАРТЫ') // затем вручную нажмите значок ДТП
+roadPilot.card()                  // до клика, с карточкой и после закрытия
+roadPilot.point('CSS_КАРТЫ', 100, 100) // подставьте реальные x и y кандидата
+```
+
+До клика и после закрытия ожидаются `visibleCards: 0` и `trfev: []`. При открытии ожидаются одна видимая карточка, заголовок «ДТП» и ровно один непустой `trfev`. Сравните `center`, `zoom` и `mapBoxCss` до и после. При появлении боковой панели повторно измерьте область. Для разрешённого снимка выделите узел карты и в `Ctrl+Shift+P` выберите **Capture node screenshot**. Размер PNG должен совпадать с CSS-областью при DPR 1. Исходный кадр сохраняйте с закрытой карточкой, снимок карточки отдельно. [Скриншот узла в DevTools](https://developer.chrome.com/blog/new-in-devtools-62#screenshots_of_specific_html_nodes)

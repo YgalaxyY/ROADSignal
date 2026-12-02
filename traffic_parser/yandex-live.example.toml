@@ -1,0 +1,31 @@
+# Selectors observed manually in Firefox. Verify them on the live map in Chromium.
+url = "https://yandex.ru/maps/35/krasnodar/probki/"
+# For the pilot use the approved POC-004 light crop (17 x 18 px).
+template = ""
+refresh = "in_place"
+# Fill in from the confirmed access conditions, in milliseconds.
+min_interval_ms = 0
+
+[detector]
+threshold = 0.70
+scales = [0.75, 0.875, 1.0, 1.125, 1.25, 1.5]
+
+[camera]
+latitude = 45.03547
+longitude = 38.975313
+# Candidate for the first fixed-view pilot. Visibility still needs to be measured.
+zoom = 13
+
+[selectors]
+map = ".map-container"
+# Application readiness only. This cannot establish traffic-layer freshness.
+ready = "body._app_ready._vector_ready._map_ready"
+layer_enabled = '[role="checkbox"][aria-checked="true"]'
+close = ".traffic-road-event-balloon__close button"
+flat = ".map-tilt-rotate-control__tilt:not(._tilted)"
+blocked = ""
+
+# Optional model traversal. The first test uses just the camera above.
+# [grid]
+# bounds = [39.012, 45.023, 39.048, 45.041]
+# overlap = 0.25
