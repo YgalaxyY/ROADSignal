@@ -329,9 +329,12 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.api.messages), 1)
         self.assertEqual(self.store.counts(), {"sent": 3})
         with closing(sqlite3.connect(self.path.with_name("state-live-parser.db"))) as db:
-            saved = db.execute("SELECT payload FROM parser_events").fetchall()
-        self.assertEqual(len(saved), 3)
-        self.assertTrue(all(json.loads(payload)["card"]["source"] is None for payload, in saved))
+            saved = db.execute("""
+                SELECT trfev, payload, status, observations FROM parser_events ORDER BY trfev
+            """).fetchall()
+        self.assertEqual([(identifier, status, count) for identifier, _, status, count in saved],
+                         [("fixture-a", "ACTIVE", 4), ("fixture-b", "ACTIVE", 2), ("fixture-c", "ACTIVE", 2)])
+        self.assertTrue(all(json.loads(payload)["card"]["source"] is None for _, payload, _, _ in saved))
 
     async def test_pause_and_pending_recovery_after_restarts(self):
         self.store.add(RECIPIENT)

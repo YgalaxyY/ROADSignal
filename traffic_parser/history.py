@@ -23,12 +23,14 @@ class ParserState(SQLiteState):
                     payload TEXT NOT NULL,
                     first_seen_at TEXT,
                     last_seen_at TEXT,
-                    observations INTEGER NOT NULL DEFAULT 1
+                    observations INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REMOVED'))
                 )
             """)
             columns = {row[1] for row in database.execute("PRAGMA table_info(parser_events)")}
             for column, definition in (("first_seen_at", "TEXT"), ("last_seen_at", "TEXT"),
-                                       ("observations", "INTEGER NOT NULL DEFAULT 1")):
+                                       ("observations", "INTEGER NOT NULL DEFAULT 1"),
+                                       ("status", "TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REMOVED'))")):
                 if column not in columns:
                     database.execute(f"ALTER TABLE parser_events ADD COLUMN {column} {definition}")
             database.execute("""
@@ -86,7 +88,7 @@ class ParserState(SQLiteState):
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT (trfev) DO UPDATE SET payload = excluded.payload,
                 first_seen_at = excluded.first_seen_at, last_seen_at = excluded.last_seen_at,
-                observations = excluded.observations
+                observations = excluded.observations, status = excluded.status
         """, (identifier, json.dumps(latest, ensure_ascii=False), first, now, count))
 
     def record_area(self, area_id, status):
