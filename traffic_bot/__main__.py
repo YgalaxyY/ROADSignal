@@ -10,11 +10,13 @@ from telegram import Update
 from telegram.error import TelegramError
 from telegram.ext import Application, CommandHandler, filters
 
+from experiments.traffic_canvas.coverage import Bounds
+
 from .bot import TelegramHandlers, log_update_error, show_id, telegram_id
 from .storage import TelegramStore
 
 
-SETTING_NAMES = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_ADMIN_ID", "TELEGRAM_DB_PATH")
+SETTING_NAMES = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_ADMIN_ID", "TELEGRAM_DB_PATH", "TELEGRAM_LIVE_BOUNDS")
 
 
 def settings(path: Path) -> dict[str, str]:
@@ -51,6 +53,12 @@ def main():
             admin_id = telegram_id(config["TELEGRAM_ADMIN_ID"])
         except ValueError:
             parser.error("Укажите положительный TELEGRAM_ADMIN_ID.")
+    live_bounds = None
+    if not args.identify and config["TELEGRAM_LIVE_BOUNDS"]:
+        try:
+            live_bounds = Bounds(*map(float, config["TELEGRAM_LIVE_BOUNDS"].split(",")))
+        except (TypeError, ValueError):
+            parser.error("TELEGRAM_LIVE_BOUNDS принимает границы west,south,east,north через запятую.")
     db_path = Path(config["TELEGRAM_DB_PATH"] or "telegram-demo.db")
     if args.check_config:
         print("Настройки Telegram-демо прочитаны. Сетевых запросов не было.")
@@ -63,7 +71,7 @@ def main():
         builder = Application.builder().token(token).concurrent_updates(False)
         if not args.identify:
             db_path.parent.mkdir(parents=True, exist_ok=True)
-            handlers = TelegramHandlers(admin_id, TelegramStore(db_path))
+            handlers = TelegramHandlers(admin_id, TelegramStore(db_path), live_bounds)
             builder.post_init(handlers.recover_pending)
         app = builder.build()
         app.add_error_handler(log_update_error)

@@ -34,6 +34,10 @@ class TelegramStore:
                 );
                 INSERT OR IGNORE INTO telegram_settings (slot) VALUES (1);
             """)
+            db.execute("""
+                UPDATE telegram_deliveries SET status = 'cancelled', last_error = 'engineering_replay'
+                WHERE event_key GLOB 'replay:*' AND status IN ('pending', 'failed')
+            """)
 
     @contextmanager
     def connection(self):
@@ -125,9 +129,10 @@ class TelegramStore:
             """, (event_key, chat_id, chat_id)).rowcount
         return changed == 1
 
-    def finish_attempt(self, event_key: str, chat_id: int, error: str | None):
+    def finish_attempt(self, event_key: str, chat_id: int, error: str | None, *, cancelled=False):
+        status = "cancelled" if cancelled else "failed" if error else "sent"
         with self.connection() as db:
             db.execute("""
                 UPDATE telegram_deliveries SET status = ?, last_error = ?
                 WHERE event_key = ? AND chat_id = ? AND status IN ('pending', 'failed')
-            """, ('failed' if error else 'sent', error, event_key, chat_id))
+            """, (status, error, event_key, chat_id))

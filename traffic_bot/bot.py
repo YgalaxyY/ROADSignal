@@ -10,14 +10,17 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ChatType
 from telegram.ext import CallbackQueryHandler, CommandHandler, filters
 
-from .delivery import Delivery, enqueue_replay
+from experiments.traffic_canvas.coverage import Bounds
+
+from .delivery import Delivery, enqueue_client_demo, run_engineering_replay
 from .storage import TelegramStore
 
 
 LOG = logging.getLogger(__name__)
 MENU = InlineKeyboardMarkup([
     [InlineKeyboardButton("Состояние", callback_data="admin:status")],
-    [InlineKeyboardButton("Запустить Replay", callback_data="admin:demo")],
+    [InlineKeyboardButton("Клиентское демо", callback_data="admin:demo")],
+    [InlineKeyboardButton("Инженерный Replay", callback_data="admin:replay")],
     [InlineKeyboardButton("Тестовое уведомление", callback_data="admin:test")],
     [InlineKeyboardButton("Повторить доставку", callback_data="admin:retry")],
     [InlineKeyboardButton("Пауза", callback_data="admin:pause"),
@@ -48,14 +51,14 @@ async def show_id(update, context):
 
 
 class TelegramHandlers:
-    def __init__(self, admin_id: int, store: TelegramStore):
+    def __init__(self, admin_id: int, store: TelegramStore, live_bounds: Bounds | None = None):
         self.admin_id = admin_id
         self.store = store
-        self.delivery = Delivery(store)
+        self.delivery = Delivery(store, live_bounds)
 
     def register(self, application):
         application.add_handler(CommandHandler("start", self.start, filters=filters.UpdateType.MESSAGE))
-        for action in ("admin", "status", "add", "disable", "remove", "demo", "test", "retry", "pause", "resume"):
+        for action in ("admin", "status", "add", "disable", "remove", "demo", "replay", "test", "retry", "pause", "resume"):
             handler = partial(self.command, action)
             application.add_handler(CommandHandler(action, handler, filters=filters.UpdateType.MESSAGE))
         application.add_handler(CallbackQueryHandler(self.callback, pattern=r"\Aadmin:"))
@@ -93,7 +96,7 @@ class TelegramHandlers:
             return
         await query.answer()
         action = query.data.removeprefix("admin:")
-        if action in ("status", "demo", "test", "retry", "pause", "resume"):
+        if action in ("status", "demo", "replay", "test", "retry", "pause", "resume"):
             await self.admin_action(action, context.bot, ())
 
     async def admin_action(self, action, bot, args):
@@ -103,7 +106,7 @@ class TelegramHandlers:
             counts = self.store.counts()
             sending = "включена" if self.store.sending_enabled() else "приостановлена"
             lines = [
-                "Режим · демонстрационный Replay",
+                "Режим · клиентское демо",
                 "LIVE Яндекс Карт · отключён",
                 f"Рассылка · {sending}",
                 f"Активных получателей · {self.store.active_count()}",
@@ -116,7 +119,6 @@ class TelegramHandlers:
                 lines.extend((
                     f"Последний Replay · кадров {replay['cycles']}, недоступно {replay['unavailable']}",
                     f"Ошибок карточек · {replay['read_errors']}",
-                    f"Ошибок постановки в очередь · {replay['delivery_errors']}",
                 ))
                 if replay["stop_reason"]:
                     lines.append(f"Причина остановки · {replay['stop_reason']}")
@@ -139,10 +141,29 @@ class TelegramHandlers:
         elif action == "pause":
             self.store.set_sending(False)
             await bot.send_message(self.admin_id, "Рассылка приостановлена. Очередь сохранена.")
+        elif action == "replay":
+            await self.replay_report(bot)
         else:
             if action == "resume":
                 self.store.set_sending(True)
             await self.run_delivery(action, bot)
+
+    async def replay_report(self, bot):
+        try:
+            replay = await asyncio.to_thread(run_engineering_replay, self.store)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            LOG.error("replay_failed error=%s", type(error).__name__)
+            await bot.send_message(self.admin_id, f"Replay прерван · {type(error).__name__}")
+            return
+        lines = [
+            f"Инженерный Replay · кадров {replay['cycles']}",
+            f"Новых записей · {replay['new']} · повторов {replay['duplicates']}",
+            f"Недоступных кадров · {replay['unavailable']} · ошибок карточек {replay['read_errors']}",
+            "Рассылка получателям · 0",
+        ]
+        if replay["stop_reason"]:
+            lines.append(f"Причина остановки · {replay['stop_reason']}")
+        await bot.send_message(self.admin_id, "\n".join(lines))
 
     async def run_delivery(self, action, bot):
         if action in ("test", "demo") and not self.store.active_count():
@@ -150,17 +171,8 @@ class TelegramHandlers:
             return
         summary = ""
         if action == "demo":
-            try:
-                replay = await asyncio.to_thread(enqueue_replay, self.store)
-            except (OSError, ValueError, sqlite3.Error) as error:
-                LOG.error("replay_failed error=%s", type(error).__name__)
-                await bot.send_message(self.admin_id, f"Replay прерван · {type(error).__name__}")
-                return
-            summary = (f"Replay · кадров {replay['cycles']}, событий передано в доставку {replay['queued']}.\n"
-                       f"Недоступных кадров · {replay['unavailable']}\nОшибок карточек · {replay['read_errors']}\n"
-                       f"Ошибок постановки в очередь · {replay['delivery_errors']}\n")
-            if replay["stop_reason"]:
-                summary += f"Причина остановки · {replay['stop_reason']}\n"
+            queued = enqueue_client_demo(self.store)
+            summary = f"Клиентское демо · новых примеров {queued}\n"
         elif action == "test":
             self.store.enqueue(f"test:{uuid4().hex}", {
                 "origin": "delivery_test",

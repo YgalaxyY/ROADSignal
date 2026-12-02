@@ -12,6 +12,8 @@ from telegram import Update
 from telegram.ext import Application
 from telegram.request import BaseRequest
 
+from experiments.traffic_canvas.coverage import Bounds
+
 from .bot import TelegramHandlers, log_update_error
 from .delivery import notification
 from .storage import TelegramStore
@@ -81,10 +83,10 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.app.shutdown()
 
-    async def open_app(self):
+    async def open_app(self, live_bounds=None):
         self.store = TelegramStore(self.path)
         self.api = MockTelegramAPI()
-        handlers = TelegramHandlers(ADMIN, self.store)
+        handlers = TelegramHandlers(ADMIN, self.store, live_bounds)
         self.app = (Application.builder().token("12345:offline-mock")
                     .request(self.api).get_updates_request(self.api).concurrent_updates(False)
                     .post_init(handlers.recover_pending).build())
@@ -93,9 +95,9 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         await self.app.initialize()
         await self.app.post_init(self.app)
 
-    async def restart(self):
+    async def restart(self, live_bounds=None):
         await self.app.shutdown()
-        await self.open_app()
+        await self.open_app(live_bounds)
 
     async def update(self, data):
         self.sequence += 1
@@ -132,10 +134,10 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Рассылка активна", self.api.messages[-1]["text"])
         self.assertNotIn("reply_markup", self.api.messages[-1])
         for cmd in ("/admin", "/status", f"/add {OTHER_RECIPIENT}", f"/remove {RECIPIENT}",
-                    f"/disable {RECIPIENT}", "/demo", "/test", "/retry", "/pause", "/resume"):
+                    f"/disable {RECIPIENT}", "/demo", "/replay", "/test", "/retry", "/pause", "/resume"):
             await self.command(RECIPIENT, cmd)
             self.assertIn("Доступ только", self.api.messages[-1]["text"])
-        for action in ("status", "demo", "test", "retry", "pause", "resume"):
+        for action in ("status", "demo", "replay", "test", "retry", "pause", "resume"):
             await self.callback(RECIPIENT, action)
             self.assertTrue(self.api.callbacks[-1]["show_alert"])
         before = len(self.api.messages)
@@ -164,29 +166,87 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         button = received["reply_markup"]["inline_keyboard"][0][0]
         self.assertEqual(urlsplit(button["url"]).hostname, "yandex.ru")
 
-    async def test_replay_fans_out_and_restart_does_not_resend(self):
+    async def test_engineering_replay_reports_only_to_admin(self):
+        self.store.add(RECIPIENT)
+        await self.callback(ADMIN, "replay")
+        report, = self.api.messages
+        self.assertEqual(report["chat_id"], ADMIN)
+        self.assertIn("кадров 12", report["text"])
+        self.assertIn("Новых записей · 4", report["text"])
+        self.assertEqual(self.store.counts(), {})
+        with closing(sqlite3.connect(self.path.with_name("state-parser.db"))) as db:
+            self.assertEqual(db.execute("SELECT name FROM parser_source").fetchone(), ("replay",))
+            events = {identifier: json.loads(payload) for identifier, payload
+                      in db.execute("SELECT trfev, payload FROM parser_events")}
+        self.assertEqual(set(events), {"A", "B", "D", "E"})
+        self.assertEqual(events["A"]["location"]["coordinates"], events["B"]["location"]["coordinates"])
+        self.assertEqual(events["D"]["location"]["method"], "simulated_projection")
+        await self.restart()
+        await self.command(ADMIN, "/status")
+        self.assertIn("Последний Replay · кадров 12", self.api.messages[-1]["text"])
+
+    async def test_client_demo_fans_out_and_restart_does_not_resend(self):
         await self.command(ADMIN, "/demo")
         self.assertIn("Сначала добавьте", self.api.messages[-1]["text"])
         await self.command(ADMIN, f"/add {RECIPIENT}")
         await self.command(ADMIN, f"/add {OTHER_RECIPIENT}")
         await self.callback(ADMIN, "demo")
-        self.assertIn("кадров 12", self.api.messages[-1]["text"])
+        self.assertIn("новых примеров 2", self.api.messages[-1]["text"])
         received = self.api.notifications()
-        self.assertEqual(len(received), 8)
+        self.assertEqual(len(received), 4)
         for chat_id in (RECIPIENT, OTHER_RECIPIENT):
-            self.assertEqual(len([m for m in received if m["chat_id"] == chat_id]), 4)
-        self.assertTrue(all("синтетическая запись Replay" in message["text"] for message in received))
-        with closing(sqlite3.connect(self.path.with_name("state-parser.db"))) as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM parser_events").fetchone(), (4,))
-            self.assertEqual(db.execute("SELECT name FROM parser_source").fetchone(), ("replay",))
-        self.assertEqual(self.store.counts(), {"sent": 8})
+            pairs = set()
+            for message in received:
+                if message["chat_id"] != chat_id:
+                    continue
+                self.assertIn("Краснодар", message["text"])
+                self.assertIn("Вымышленный сценарий", message["text"])
+                query = parse_qs(urlsplit(message["reply_markup"]["inline_keyboard"][0][0]["url"]).query)
+                self.assertEqual(query["pt"], query["ll"])
+                pairs.add(query["pt"][0])
+            self.assertEqual(pairs, {"38.975200,45.034900", "39.027400,45.046800"})
+        self.assertEqual(self.store.counts(), {"sent": 4})
         await self.restart()
-        await self.command(ADMIN, "/status")
-        self.assertIn("Последний Replay · кадров 12", self.api.messages[-1]["text"])
         await self.command(ADMIN, "/demo")
         await self.command(ADMIN, "/retry")
         self.assertEqual(self.api.notifications(), [])
-        self.assertEqual(self.store.counts(), {"sent": 8})
+        self.assertEqual(self.store.counts(), {"sent": 4})
+
+    async def test_legacy_replay_is_cancelled_on_restart_and_retry(self):
+        self.store.add(RECIPIENT)
+        arctic = {"source": "replay", "location": {"coordinates": {"latitude": 85.05, "longitude": -179.99}}}
+        for identifier in ("pending", "failed", "sent"):
+            self.store.enqueue(f"replay:{identifier}", arctic)
+        self.store.finish_attempt("replay:failed", RECIPIENT, "Forbidden")
+        self.store.finish_attempt("replay:sent", RECIPIENT, None)
+        await self.restart()
+        self.assertEqual(self.api.notifications(), [])
+        self.assertEqual(self.store.counts(), {"cancelled": 2, "sent": 1})
+        self.store.enqueue("replay:late", arctic)
+        await self.command(ADMIN, "/retry")
+        self.assertEqual(self.api.notifications(), [])
+        self.assertEqual(self.store.counts(), {"cancelled": 3, "sent": 1})
+
+    async def test_live_delivery_checks_bounds_and_requires_an_event_point(self):
+        self.store.add(RECIPIENT)
+        live = {"source": "yandex_live", "origin": "live", "confirmed": True}
+        inside = {**live, "location": {"coordinates": {"latitude": 45.0349, "longitude": 38.9752}}}
+        self.store.enqueue("live:no-bounds", inside)
+        await self.command(ADMIN, "/retry")
+        self.store.enqueue("live:inside", inside)
+        self.store.enqueue("live:outside", {
+            **live, "location": {"coordinates": {"latitude": 85.05, "longitude": -179.99}},
+        })
+        self.store.enqueue("live:swapped", {
+            **live, "location": {"coordinates": {"latitude": 38.9752, "longitude": 45.0349}},
+        })
+        self.store.enqueue("live:center-only", {**live, "event_url": "https://yandex.ru/maps/?ll=38.975200,45.034900"})
+        self.store.enqueue("live:saved", {**inside, "source": "real_capture", "origin": "real"})
+        await self.restart(Bounds(38.9, 45, 39.1, 45.1))
+        received, = self.api.messages
+        self.assertEqual(received["chat_id"], RECIPIENT)
+        self.assertTrue(received["text"].startswith("🚨 Отметка ДТП"))
+        self.assertEqual(self.store.counts(), {"cancelled": 5, "sent": 1})
 
     async def test_pause_and_pending_recovery_after_restarts(self):
         self.store.add(RECIPIENT)
@@ -221,9 +281,9 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_idempotent_enqueue_retains_initial_recipients(self):
         self.store.add(RECIPIENT)
-        self.store.enqueue("replay:one", {})
+        self.store.enqueue("test:one", {})
         self.store.add(OTHER_RECIPIENT)
-        self.store.enqueue("replay:one", {})
+        self.store.enqueue("test:one", {})
         await self.command(ADMIN, "/retry")
         self.assertEqual([m["chat_id"] for m in self.api.notifications()], [RECIPIENT])
 
@@ -247,4 +307,6 @@ class NotificationTests(unittest.TestCase):
         self.assertIn("📝 Средний ряд", text)
         button = markup.inline_keyboard[0][0]
         self.assertEqual(button.text, "Открыть на карте")
-        self.assertEqual(parse_qs(urlsplit(button.url).query)["ll"], ["39.030000,45.030000"])
+        query = parse_qs(urlsplit(button.url).query)
+        self.assertEqual(query["ll"], ["39.030000,45.030000"])
+        self.assertEqual(query["pt"], query["ll"])

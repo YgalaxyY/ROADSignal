@@ -1,4 +1,4 @@
-"""Bridge synchronous Replay notifications to the bot's asynchronous delivery."""
+"""Run offline scenarios and deliver Telegram notifications."""
 
 import asyncio
 import json
@@ -9,6 +9,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOpti
 from telegram.error import TelegramError
 
 from experiments.traffic_canvas.core import CycleConfig, DetectorConfig
+from experiments.traffic_canvas.coverage import Bounds
 from experiments.traffic_canvas.monitor import DEFAULT_MANIFEST
 from experiments.traffic_canvas.replay import ReplaySource
 from traffic_parser.__main__ import run
@@ -18,40 +19,57 @@ from .storage import TelegramStore
 
 
 LOG = logging.getLogger(__name__)
+CLIENT_DEMO_POINTS = (
+    ("krasnaya", "Краснодар, район Красной улицы, 122", 45.0349, 38.9752),
+    ("vostochno-kruglikovskaya", "Краснодар, район Восточно-Кругликовской улицы, 18", 45.0468, 39.0274),
+)
 
 
-def enqueue_replay(store: TelegramStore) -> dict:
+def run_engineering_replay(store: TelegramStore) -> dict:
     replay = ReplaySource(DEFAULT_MANIFEST, speed=0)
     state_path = store.path.with_name(f"{store.path.stem}-parser.db")
-    queued = 0
-
-    def publish(record):
-        nonlocal queued
-        if record["kind"] == "new_event":
-            event = {key: value for key, value in record.items() if key != "kind"}
-            queued += store.enqueue(f"replay:{event['trfev']}", event)
-
     summary = run(RecordedSource(replay), DetectorConfig().detector(replay.templates()),
-                  CycleConfig(len(replay.manifest["frames"])), state_path, output=publish)
-    result = {key: summary[key] for key in ("cycles", "unavailable", "read_errors", "delivery_errors")}
-    result.update(queued=queued, stop_reason=summary.get("stop_reason"))
+                  CycleConfig(len(replay.manifest["frames"])), state_path, output=lambda _: None)
+    result = {key: summary[key] for key in ("cycles", "new", "duplicates", "unavailable", "read_errors")}
+    result["stop_reason"] = summary.get("stop_reason")
     store.save_replay_summary(result)
-    LOG.info("replay_finished cycles=%d queued=%d unavailable=%d read_errors=%d delivery_errors=%d stop_reason=%s",
-             result["cycles"], queued, result["unavailable"], result["read_errors"],
-             result["delivery_errors"], result["stop_reason"])
+    LOG.info("engineering_replay_finished cycles=%d new=%d duplicates=%d unavailable=%d read_errors=%d stop_reason=%s",
+             result["cycles"], result["new"], result["duplicates"], result["unavailable"],
+             result["read_errors"], result["stop_reason"])
     return result
+
+
+def enqueue_client_demo(store: TelegramStore) -> int:
+    queued = 0
+    for identifier, address, latitude, longitude in CLIENT_DEMO_POINTS:
+        queued += store.enqueue(f"demo:{identifier}", {
+            "source": "client_demo",
+            "origin": "synthetic",
+            "location": {"address": address, "accuracy": "approximate",
+                         "coordinates": {"latitude": latitude, "longitude": longitude}},
+        })
+    return queued
+
+
+def event_coordinates(event: dict) -> dict | None:
+    location = event.get("location") or {}
+    card = event.get("card") or {}
+    point = location.get("coordinates") or card.get("coordinates") or {}
+    latitude, longitude = point.get("latitude"), point.get("longitude")
+    if (type(latitude) in (int, float) and type(longitude) in (int, float)
+            and -90 <= latitude <= 90 and -180 <= longitude <= 180):
+        return point
+    return None
 
 
 def notification(event: dict) -> tuple[str, InlineKeyboardMarkup | None]:
     card = event.get("card") or {}
     location = event.get("location") or {}
     address = location.get("address") or card.get("address")
-    point = location.get("coordinates") or card.get("coordinates") or {}
-    latitude, longitude = point.get("latitude"), point.get("longitude")
     label = None
     markup = None
-    if (type(latitude) in (int, float) and type(longitude) in (int, float)
-            and -90 <= latitude <= 90 and -180 <= longitude <= 180):
+    if point := event_coordinates(event):
+        latitude, longitude = point["latitude"], point["longitude"]
         label = f"{latitude:.6f}, {longitude:.6f}"
         lon_lat = f"{longitude:.6f},{latitude:.6f}"
         url = 'https://yandex.ru/maps/?' + urlencode({'ll': lon_lat, 'pt': lon_lat, 'z': 16})
@@ -60,21 +78,44 @@ def notification(event: dict) -> tuple[str, InlineKeyboardMarkup | None]:
     place = address[:500] if address else label
     if place and location.get("accuracy") == "approximate":
         place += " (приблизительно)"
-    replay = event.get("source") == "replay"
-    title = "🧪 ДЕМО — ДТП из Replay" if replay else "🧪 ДЕМО — проверка доставки"
+    source = event.get("source")
+    if source == "client_demo":
+        title, footer = "🧪 ДЕМО — пример уведомления о ДТП", "Вымышленный сценарий ROADSignal"
+    elif source == "yandex_live":
+        title, footer = "🚨 Отметка ДТП", "Источник · Яндекс Карты"
+    else:
+        title, footer = "🧪 ДЕМО — проверка доставки", "Тестовое сообщение ROADSignal"
     lines = [title, "", f"📍 {place or 'Местоположение не указано'}"]
     if shown_time := card.get("shown_time"):
         lines.append(f"🕒 Время в карточке · {shown_time[:200]}")
     if description := card.get("description"):
         lines.append(f"📝 {description[:1500]}")
-    lines.extend(("", "Источник · синтетическая запись Replay" if replay else "Тестовое сообщение ROADSignal"))
+    lines.extend(("", footer))
     return "\n".join(lines), markup
 
 
 class Delivery:
-    def __init__(self, store: TelegramStore):
+    def __init__(self, store: TelegramStore, live_bounds: Bounds | None = None):
         self.store = store
+        self.live_bounds = live_bounds
         self.lock = asyncio.Lock()
+
+    def rejection_reason(self, event_key: str, event: dict) -> str | None:
+        source = event.get("source")
+        if event_key.startswith("replay:") or source == "replay":
+            return "engineering_replay"
+        if source == "client_demo" and event_key.startswith("demo:"):
+            return None
+        if source is None and event_key.startswith("test:"):
+            return None
+        if source != "yandex_live" or event.get("origin") != "live" or event.get("confirmed") is not True:
+            return "unsupported_source"
+        if self.live_bounds is None:
+            return "live_bounds_missing"
+        point = event_coordinates(event)
+        if point is None:
+            return "live_coordinates_missing"
+        return None if self.live_bounds.contains(point) else "outside_live_bounds"
 
     async def send(self, bot, include_failed=False) -> tuple[int, int]:
         sent = failed = 0
@@ -82,9 +123,14 @@ class Delivery:
             if not self.store.sending_enabled():
                 return 0, 0
             for event_key, chat_id, payload in self.store.outstanding(include_failed):
-                text, keyboard = notification(json.loads(payload))
+                event = json.loads(payload)
+                if reason := self.rejection_reason(event_key, event):
+                    self.store.finish_attempt(event_key, chat_id, reason, cancelled=True)
+                    LOG.info("telegram_delivery_cancelled reason=%s", reason)
+                    continue
                 if not self.store.begin_attempt(event_key, chat_id):
                     continue
+                text, keyboard = notification(event)
                 try:
                     await bot.send_message(
                         chat_id=chat_id, text=text, reply_markup=keyboard,
