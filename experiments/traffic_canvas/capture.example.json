@@ -1,0 +1,32 @@
+{
+  "format": "capture-v1",
+  "origin": {"kind": "synthetic", "provider": "traffic_canvas", "method": "fixture"},
+  "templates": ["artifacts/stand/recording/template-light.png"],
+  "frames": [
+    {
+      "name": "synthetic-format-example",
+      "at_ms": 0,
+      "available": true,
+      "frame": "artifacts/stand/recording/00-first.png",
+      "sha256": "0cb6345285e02444c12b8393ba803a78970e290d637312cec9cb617c92ee892d",
+      "image_size": {"width": 640, "height": 360},
+      "view": {
+        "viewport": {"width": 640, "height": 360},
+        "center": null,
+        "zoom": null,
+        "theme": "light"
+      },
+      "observed_at": null,
+      "responses": [
+        {
+          "x": 145, "y": 107, "status": "ok", "trfev": "A",
+          "card": {
+            "title": "ДТП", "description": "(45.035470, 38.975313)", "shown_time": "2 декабря, 01:12"
+          },
+          "control_location": null
+        }
+      ],
+      "expected": {"available": true, "notified": ["A"], "duplicates": [], "unknown": 0, "read_errors": 0}
+    }
+  ]
+}

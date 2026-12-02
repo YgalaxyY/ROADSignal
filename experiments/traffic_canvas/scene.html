@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Локальный эксперимент Canvas</title>
+<style>
+  body { margin: 24px; font: 16px/24px system-ui, sans-serif; color: #172528; }
+  h1 { font-size: 32px; line-height: 40px; margin: 0 0 16px; }
+  canvas { display: block; }
+  #map { outline: 1px solid #87999a; }
+  .sample { display: flex; align-items: center; gap: 12px; margin: 12px 0; height: 32px; }
+  #card { max-width: 640px; }
+  #map-status { min-height: 24px; }
+</style>
+
+<h1>Локальный эксперимент Canvas</h1>
+<div class="sample">
+  <canvas id="template" width="32" height="32" aria-label="Образец значка ДТП"></canvas>
+  <button id="add-marker" type="button" disabled>Добавить две метки</button>
+</div>
+<canvas id="map" width="640" height="360" aria-label="Тестовая карта"></canvas>
+<div id="map-status" role="status"></div>
+<div id="card" hidden>
+  <div id="card-content"></div>
+  <button id="close-card" type="button">Закрыть карточку</button>
+</div>
+
+<script>
+  const map = document.querySelector("#map");
+  const mapContext = map.getContext("2d");
+  const template = document.querySelector("#template");
+  const templateContext = template.getContext("2d");
+  const card = document.querySelector("#card");
+  const cardContent = document.querySelector("#card-content");
+  const addMarker = document.querySelector("#add-marker");
+  const mapStatus = document.querySelector("#map-status");
+  const markers = new Map([
+    ["local-service-1", {x: 150, y: 120, fixture: 0, id: "local-service-1", kind: "accident"}]
+  ]);
+  const view = {x: 0, y: 0, scale: 1, theme: "light", background: "roads"};
+  const palettes = {
+    light: {base: "#dce9df", road: "#f7f8e9", blocks: "#cad9cb", unavailable: "#eceeec"},
+    dark: {base: "#314541", road: "#51655d", blocks: "#242f30", unavailable: "#232628"}
+  };
+  let occlusions = [];
+  let available = true;
+  let cardDelayMs = 0;
+  let cardRevision = 0;
+  let fixtures = [];
+
+  function drawIcon(context, x, y, kind, scale = 1) {
+    context.save();
+    context.translate(x, y);
+    context.scale(scale, scale);
+    context.fillStyle = kind === "closure" ? "#8f353a" : "#132b37";
+    context.beginPath();
+    context.arc(0, 0, 13, 0, Math.PI * 2);
+    context.fill();
+    context.strokeStyle = "#fff1bd";
+    context.lineWidth = 3;
+    context.beginPath();
+    if (kind === "accident") {
+      context.moveTo(-6, -6);
+      context.lineTo(6, 6);
+      context.moveTo(6, -6);
+      context.lineTo(-6, 6);
+    } else {
+      context.moveTo(-7, 0);
+      context.lineTo(7, 0);
+    }
+    context.stroke();
+    context.restore();
+  }
+
+  function visibleMarkers() {
+    if (!available) return [];
+    const groups = new Map();
+    for (const marker of markers.values()) {
+      const key = `${marker.x},${marker.y}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(marker);
+    }
+    return [...groups.values()].flatMap(group => group.map((marker, index) => ({
+      marker,
+      x: Math.round((marker.x - view.x) * view.scale + (index - (group.length - 1) / 2) * 29 * view.scale),
+      y: Math.round((marker.y - view.y) * view.scale),
+      radius: 13 * view.scale
+    }))).filter(({x, y, radius}) =>
+      x >= -radius && y >= -radius && x < map.width + radius && y < map.height + radius);
+  }
+
+  function drawMap() {
+    const palette = palettes[view.theme];
+    mapContext.fillStyle = available ? palette.base : palette.unavailable;
+    mapContext.fillRect(0, 0, map.width, map.height);
+    if (!available) return;
+    if (view.background === "blocks") {
+      mapContext.fillStyle = palette.blocks;
+      for (let x = 20; x < map.width; x += 67) {
+        for (let y = 16; y < map.height; y += 52) {
+          mapContext.fillRect(x, y, 49, 37);
+        }
+      }
+    }
+    mapContext.strokeStyle = palette.road;
+    mapContext.lineWidth = 19;
+    for (const y of [65, 169, 275]) {
+      mapContext.beginPath();
+      mapContext.moveTo(0, y);
+      mapContext.lineTo(map.width, y + 30);
+      mapContext.stroke();
+    }
+
+    for (const {marker, x, y} of visibleMarkers()) {
+      drawIcon(mapContext, x, y, marker.kind, view.scale);
+    }
+    mapContext.fillStyle = palette.road;
+    for (const [x, y, width, height] of occlusions) {
+      mapContext.fillRect(x, y, width, height);
+    }
+  }
+
+  function drawTemplate() {
+    templateContext.fillStyle = palettes[view.theme].base;
+    templateContext.fillRect(0, 0, template.width, template.height);
+    drawIcon(templateContext, 16, 16, "accident");
+  }
+
+  function loadFixtures(html) {
+    fixtures = html;
+    addMarker.disabled = false;
+  }
+
+  function closeCard() {
+    cardRevision++;
+    card.hidden = true;
+    cardContent.replaceChildren();
+    const url = new URL(location.href);
+    url.searchParams.delete("trfev");
+    history.replaceState(null, "", url);
+  }
+
+  async function applyFrame(patch) {
+    closeCard();
+    if (patch.replace) markers.clear();
+    for (const id of patch.remove ?? []) markers.delete(id);
+    for (const marker of patch.upsert ?? []) {
+      markers.set(marker.id, {...markers.get(marker.id), ...marker});
+    }
+    Object.assign(view, patch.view ?? {});
+    occlusions = patch.occlusions ?? [];
+    available = patch.available ?? true;
+    cardDelayMs = patch.cardDelayMs ?? 0;
+    if (patch.loadDelayMs) {
+      mapStatus.textContent = "Загрузка";
+      await new Promise(resolve => setTimeout(resolve, patch.loadDelayMs));
+    }
+    mapStatus.textContent = available ? "" : "Карта недоступна";
+    drawMap();
+    drawTemplate();
+  }
+
+  function groundTruth() {
+    return visibleMarkers()
+      .filter(({x, y}) => x >= 0 && y >= 0 && x < map.width && y < map.height)
+      .map(({marker, x, y}) => ({id: marker.id, kind: marker.kind, x, y}));
+  }
+
+  function showCard(marker) {
+    if (marker.fixture !== undefined) {
+      cardContent.innerHTML = fixtures[marker.fixture];
+    } else {
+      const content = document.createElement("article");
+      content.className = "traffic-road-event-balloon";
+      const fields = {
+        title: {accident: "ДТП", roadworks: "Дорожные работы", closure: "Перекрытие"}[marker.kind],
+        description: marker.description,
+        time: marker.time,
+        "source-link": marker.source
+      };
+      for (const [name, value] of Object.entries(fields)) {
+        if (value == null) continue;
+        const element = document.createElement("div");
+        element.className = `traffic-road-event-content-view__${name}`;
+        element.textContent = value;
+        content.append(element);
+      }
+      cardContent.replaceChildren(content);
+    }
+    const url = new URL(location.href);
+    if (!marker.missingId) url.searchParams.set("trfev", marker.id);
+    history.replaceState(null, "", url);
+    card.hidden = false;
+  }
+
+  addMarker.addEventListener("click", () => {
+    applyFrame({upsert: [
+      {x: 482, y: 233, fixture: 1, id: "local-service-2", kind: "accident"},
+      {x: 296, y: 269, fixture: 2, id: "local-user-1", kind: "accident"}
+    ]});
+    addMarker.disabled = true;
+  });
+  document.querySelector("#close-card").addEventListener("click", closeCard);
+  map.addEventListener("click", (event) => {
+    closeCard();
+    if (occlusions.some(([x, y, width, height]) =>
+      event.offsetX >= x && event.offsetX < x + width &&
+      event.offsetY >= y && event.offsetY < y + height)) return;
+    const hit = visibleMarkers().find(({x, y, radius}) =>
+      Math.hypot(event.offsetX - x, event.offsetY - y) <= radius);
+    if (!hit || hit.marker.cardError) return;
+    const revision = cardRevision;
+    setTimeout(() => {
+      if (revision === cardRevision) showCard(hit.marker);
+    }, cardDelayMs);
+  });
+
+  markers.set("local-roadworks", {x: 345, y: 90, id: "local-roadworks", kind: "roadworks"});
+  drawTemplate();
+  drawMap();
+</script>

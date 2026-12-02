@@ -1,0 +1,194 @@
+"""Source-independent frame processing and local monitoring schedule."""
+
+import logging
+import math
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import asdict, dataclass
+from typing import Literal, Protocol, TypedDict
+
+import numpy as np
+
+from .coverage import Bounds
+from .probe import MULTI_SCALES, Coordinates, Detection, Location, find_markers, scaled_templates
+
+
+LOG = logging.getLogger(__name__)
+LOG.addHandler(logging.NullHandler())
+
+
+class CardReply(TypedDict):
+    status: Literal["ok", "card_error", "not_accident"]
+    trfev: str | None
+    card: dict | None
+
+
+CardReader = Callable[[int, int], CardReply]
+PixelLocator = Callable[[int, int], Location | None]
+Detector = Callable[[np.ndarray], list[Detection]]
+NotificationSink = Callable[[dict], None]
+
+
+@dataclass(frozen=True)
+class Frame:
+    name: str
+    source: str
+    image: np.ndarray | None
+    read_card: CardReader
+    locate_pixel: PixelLocator | None = None
+    delay_ms: float = 0
+
+
+class FrameSource(Protocol):
+    def frames(self) -> Iterator[Frame]:
+        """Yield one scan cycle. Each frame owns readers for its viewport."""
+        ...
+
+
+class State(Protocol):
+    def register(self, event: dict) -> bool | None: ...
+    def pending(self) -> list[dict]: ...
+    def acknowledge(self, identifier: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class DetectorConfig:
+    threshold: float = 0.85
+    scales: tuple[float, ...] = MULTI_SCALES
+
+    def __post_init__(self):
+        if not 0 < self.threshold <= 1:
+            raise ValueError("Порог распознавания должен быть в диапазоне (0, 1].")
+        if not self.scales or any(not math.isfinite(scale) or scale <= 0 for scale in self.scales):
+            raise ValueError("Нужен хотя бы один положительный конечный масштаб шаблона.")
+
+    def detector(self, templates):
+        variants = scaled_templates(templates, self.scales)
+        if not variants:
+            raise ValueError("Для детектора нужен хотя бы один шаблон.")
+
+        def detect(image):
+            return find_markers(image, variants, self.threshold)
+
+        return detect
+
+
+@dataclass(frozen=True)
+class CycleConfig:
+    cycles: int = 1
+    interval_ms: float = 0
+
+    def __post_init__(self):
+        if self.cycles < 1:
+            raise ValueError("Нужен хотя бы один цикл.")
+        if not math.isfinite(self.interval_ms) or self.interval_ms < 0:
+            raise ValueError("Пауза между циклами должна быть конечной и неотрицательной.")
+
+
+def identify_event(value):
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def normalize_event(response: CardReply, estimate: Callable[[], Location | None]):
+    card = response["card"]
+    if card is None:
+        raise ValueError("Ответ не содержит карточку.")
+    coordinates = card.get("coordinates")
+    if coordinates is not None:
+        coords = Coordinates(**coordinates)
+        if not (-90 <= coords.latitude <= 90 and -180 <= coords.longitude <= 180):
+            raise ValueError("Координаты карточки вне диапазона.")
+        location = Location(card.get("address"), coords, "card_description", "unknown")
+    else:
+        location = estimate()
+    return {
+        "trfev": identify_event(response.get("trfev")),
+        "card": card,
+        "location": asdict(location) if location is not None else None,
+    }
+
+
+class Processor:
+    def __init__(self, detector: Detector, state: State, notify: NotificationSink, bounds: Bounds | None = None):
+        self.detector = detector
+        self.state = state
+        self.notify = notify
+        self.bounds = bounds
+
+    def process(self, frame: Frame):
+        started = time.perf_counter()
+        fields = {"source": frame.source, "frame": frame.name}
+        result = {
+            "available": frame.image is not None, "notified": [], "duplicates": [],
+            "unknown": 0, "read_errors": 0, "delivery_errors": 0, "events": [],
+        }
+        hits = self.detector(frame.image) if frame.image is not None else []
+        if frame.image is None:
+            LOG.warning("frame_unavailable", extra={"fields": fields})
+        for hit in hits:
+            try:
+                response = frame.read_card(hit.x, hit.y)
+                if response["status"] == "card_error":
+                    raise ValueError("Карточка недоступна.")
+                if response["status"] != "ok":
+                    continue
+                event = normalize_event(
+                    response,
+                    lambda: frame.locate_pixel(hit.x, hit.y) if frame.locate_pixel else None,
+                )
+            except Exception as error:
+                result["read_errors"] += 1
+                LOG.warning("card_read_failed", extra={"fields": {
+                    **fields, "x": hit.x, "y": hit.y, "error_type": type(error).__name__,
+                }})
+                continue
+            location = event["location"]
+            if self.bounds is not None and (location is None or not self.bounds.contains(location["coordinates"])):
+                continue
+            new = self.state.register(event)
+            result["events"].append({**event, "new": new})
+            if new is False:
+                result["duplicates"].append(event["trfev"])
+            elif new is None:
+                result["unknown"] += 1
+
+        for event in self.state.pending():
+            identifier = event["trfev"]
+            try:
+                self.notify(event)
+            except Exception as error:
+                result["delivery_errors"] += 1
+                LOG.error("notification_failed", extra={"fields": {
+                    **fields, "trfev": identifier, "error_type": type(error).__name__,
+                }})
+                continue
+            self.state.acknowledge(identifier)
+            result["notified"].append(identifier)
+
+        result["notified"].sort()
+        result["duplicates"].sort()
+        LOG.info("frame_processed", extra={"fields": {
+            **fields, "available": result["available"], "detections": len(hits),
+            "registered": sum(event["new"] is True for event in result["events"]),
+            "notified": len(result["notified"]), "duplicates": len(result["duplicates"]),
+            "unknown": result["unknown"], "read_errors": result["read_errors"],
+            "delivery_errors": result["delivery_errors"],
+            "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
+        }})
+        return result
+
+
+def monitor(source: FrameSource, processor: Processor, config=CycleConfig(), sleep=time.sleep):
+    for cycle in range(1, config.cycles + 1):
+        if cycle > 1 and config.interval_ms:
+            sleep(config.interval_ms / 1000)
+        LOG.info("cycle_started", extra={"fields": {"cycle": cycle}})
+        for frame in source.frames():
+            if not math.isfinite(frame.delay_ms) or frame.delay_ms < 0:
+                raise ValueError("Задержка кадра должна быть конечной и неотрицательной.")
+            if frame.delay_ms:
+                sleep(frame.delay_ms / 1000)
+            yield cycle, frame.name, processor.process(frame)
+        LOG.info("cycle_finished", extra={"fields": {"cycle": cycle}})

@@ -1,0 +1,539 @@
+{
+  "seed": 47,
+  "templates": [
+    "template-light.png",
+    "template-dark.png"
+  ],
+  "frames": [
+    {
+      "name": "first",
+      "at_ms": 0,
+      "available": true,
+      "view": {
+        "x": 0,
+        "y": 0,
+        "scale": 1
+      },
+      "expected": {
+        "available": true,
+        "notified": [
+          "A"
+        ],
+        "duplicates": [],
+        "unknown": 0,
+        "read_errors": 0
+      },
+      "frame": "00-first.png",
+      "responses": [
+        {
+          "x": 145,
+          "y": 107,
+          "status": "ok",
+          "trfev": "A",
+          "card": {
+            "title": "ДТП",
+            "description": "(45.035470, 38.975313)",
+            "shown_time": "2 декабря, 01:12",
+            "source": null,
+            "address": null,
+            "coordinates": {
+              "latitude": 45.03547,
+              "longitude": 38.975313
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "repeat",
+      "at_ms": 35,
+      "available": true,
+      "view": {
+        "x": 0,
+        "y": 0,
+        "scale": 1
+      },
+      "expected": {
+        "available": true,
+        "notified": [],
+        "duplicates": [
+          "A"
+        ],
+        "unknown": 0,
+        "read_errors": 0
+      },
+      "frame": "01-repeat.png",
+      "responses": [
+        {
+          "x": 145,
+          "y": 107,
+          "status": "ok",
+          "trfev": "A",
+          "card": {
+            "title": "ДТП",
+            "description": "(45.035470, 38.975313)",
+            "shown_time": "2 декабря, 01:12",
+            "source": null,
+            "address": null,
+            "coordinates": {
+              "latitude": 45.03547,
+              "longitude": 38.975313
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "same-coordinate",
+      "at_ms": 80,
+      "available": true,
+      "view": {
+        "x": 0,
+        "y": 0,
+        "scale": 1
+      },
+      "expected": {
+        "available": true,
+        "notified": [
+          "B"
+        ],
+        "duplicates": [
+          "A"
+        ],
+        "unknown": 0,
+        "read_errors": 0
+      },
+      "frame": "02-same-coordinate.png",
+      "responses": [
+        {
+          "x": 131,
+          "y": 107,
+          "status": "ok",
+          "trfev": "A",
+          "card": {
+            "title": "ДТП",
+            "description": "(45.035470, 38.975313)",
+            "shown_time": "2 декабря, 01:12",
+            "source": null,
+            "address": null,
+            "coordinates": {
+              "latitude": 45.03547,
+              "longitude": 38.975313
+            }
+          }
+        },
+        {
+          "x": 160,
+          "y": 107,
+          "status": "ok",
+          "trfev": "B",
+          "card": {
+            "title": "ДТП",
+            "description": "(45.035470, 38.975313)",
+            "shown_time": "2 декабря, 01:12",
+            "source": null,
+            "address": null,
+            "coordinates": {
+              "latitude": 45.03547,
+              "longitude": 38.975313
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "moved-and-edited",
+      "at_ms": 132,
+      "available": true,
+      "view": {
+        "x": 0,
+        "y": 0,
+        "scale": 1
+      },
+      "expected": {
+        "available": true,
+        "notified": [],
+        "duplicates": [
+          "A",
+          "B"
+        ],
+        "unknown": 0,
+        "read_errors": 0
+      },
+      "frame": "03-moved-and-edited.png",
+      "responses": [
+        {
+          "x": 192,
+          "y": 107,
+          "status": "ok",
+          "trfev": "A",
+          "card": {
+            "title": "ДТП",
+            "description": "Уточнение (45.036470, 38.976313).",
+            "shown_time": "2 декабря, 01:12",
+            "source": null,
+            "address": null,
+            "coordinates": {
+              "latitude": 45.03647,
+              "longitude": 38.976313
+            }
+          }
+        },
+        {
+          "x": 145,
+          "y": 107,
+          "status": "ok",
+          "trfev": "B",
+          "card": {
+            "title": "ДТП",
+            "description": "(45.035470, 38.975313)",
+            "shown_time": "2 декабря, 01:12",
+            "source": null,
+            "address": null,
+            "coordinates": {
+              "latitude": 45.03547,
+              "longitude": 38.975313
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "removed",
+      "at_ms": 181,
+      "available": true,
+      "view": {
+        "x": 0,
+        "y": 0,
+        "scale": 1
+      },
+      "expected": {
+        "available": true,
+        "notified": [],
+        "duplicates": [
+          "B"
+        ],
+        "unknown": 0,
+        "read_errors": 0
+      },
+      "frame": "04-removed.png",
+      "responses": [
+        {
+          "x": 145,
+          "y": 107,
+          "status": "ok",
+          "trfev": "B",
+          "card": {
+            "title": "ДТП",
+            "description": "(45.035470, 38.975313)",
+            "shown_time": "2 декабря, 01:12",
+            "source": null,
+            "address": null,
+            "coordinates": {
+              "latitude": 45.03547,
+              "longitude": 38.975313
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "returned",
+      "at_ms": 229,
+      "available": true,
+      "view": {
+        "x": 0,
+        "y": 0,
+        "scale": 1
+      },
+      "expected": {
+        "available": true,
+        "notified": [],
+        "duplicates": [
+          "A",
+          "B"
+        ],
+        "unknown": 0,
+        "read_errors": 0
+      },
+      "frame": "05-returned.png",
+      "responses": [
+        {
+          "x": 131,
+          "y": 107,
+          "status": "ok",
+          "trfev": "B",
+          "card": {
+            "title": "ДТП",
+            "description": "(45.035470, 38.975313)",
+            "shown_time": "2 декабря, 01:12",
+            "source": null,
+            "address": null,
+            "coordinates": {
+              "latitude": 45.03547,
+              "longitude": 38.975313
+            }
+          }
+        },
+        {
+          "x": 160,
+          "y": 107,
+          "status": "ok",
+          "trfev": "A",
+          "card": {
+            "title": "ДТП",
+            "description": "(45.035470, 38.975313)",
+            "shown_time": "2 декабря, 01:12",
+            "source": null,
+            "address": null,
+            "coordinates": {
+              "latitude": 45.03547,
+              "longitude": 38.975313
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "missing-id",
+      "at_ms": 270,
+      "available": true,
+      "view": {
+        "x": 0,
+        "y": 0,
+        "scale": 1
+      },
+      "expected": {
+        "available": true,
+        "notified": [],
+        "duplicates": [],
+        "unknown": 1,
+        "read_errors": 0
+      },
+      "frame": "06-missing-id.png",
+      "responses": [
+        {
+          "x": 276,
+          "y": 195,
+          "status": "ok",
+          "trfev": null,
+          "card": {
+            "title": "ДТП",
+            "description": null,
+            "shown_time": null,
+            "source": null,
+            "address": null,
+            "coordinates": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "card-error",
+      "at_ms": 318,
+      "available": true,
+      "view": {
+        "x": 0,
+        "y": 0,
+        "scale": 1
+      },
+      "expected": {
+        "available": true,
+        "notified": [],
+        "duplicates": [],
+        "unknown": 0,
+        "read_errors": 1
+      },
+      "frame": "07-card-error.png",
+      "responses": [
+        {
+          "x": 413,
+          "y": 219,
+          "status": "card_error",
+          "trfev": null,
+          "card": null
+        }
+      ]
+    },
+    {
+      "name": "recovered-and-batch",
+      "at_ms": 372,
+      "available": true,
+      "view": {
+        "x": 0,
+        "y": 0,
+        "scale": 1
+      },
+      "expected": {
+        "available": true,
+        "notified": [
+          "D",
+          "E"
+        ],
+        "duplicates": [],
+        "unknown": 0,
+        "read_errors": 0
+      },
+      "frame": "08-recovered-and-batch.png",
+      "responses": [
+        {
+          "x": 413,
+          "y": 219,
+          "status": "ok",
+          "trfev": "D",
+          "card": {
+            "title": "ДТП",
+            "description": null,
+            "shown_time": null,
+            "source": null,
+            "address": null,
+            "coordinates": null
+          }
+        },
+        {
+          "x": 186,
+          "y": 218,
+          "status": "ok",
+          "trfev": "E",
+          "card": {
+            "title": "ДТП",
+            "description": null,
+            "shown_time": null,
+            "source": null,
+            "address": null,
+            "coordinates": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "outage",
+      "at_ms": 427,
+      "available": false,
+      "view": {
+        "x": 0,
+        "y": 0,
+        "scale": 1
+      },
+      "expected": {
+        "available": false,
+        "notified": [],
+        "duplicates": [],
+        "unknown": 0,
+        "read_errors": 0
+      },
+      "frame": "09-outage.png",
+      "responses": []
+    },
+    {
+      "name": "pan-and-zoom",
+      "at_ms": 480,
+      "available": true,
+      "view": {
+        "x": 49,
+        "y": 45,
+        "scale": 1.25,
+        "theme": "dark",
+        "background": "blocks"
+      },
+      "expected": {
+        "available": true,
+        "notified": [],
+        "duplicates": [
+          "D",
+          "E"
+        ],
+        "unknown": 0,
+        "read_errors": 0
+      },
+      "frame": "10-pan-and-zoom.png",
+      "responses": [
+        {
+          "x": 455,
+          "y": 218,
+          "status": "ok",
+          "trfev": "D",
+          "card": {
+            "title": "ДТП",
+            "description": null,
+            "shown_time": null,
+            "source": null,
+            "address": null,
+            "coordinates": null
+          }
+        },
+        {
+          "x": 171,
+          "y": 216,
+          "status": "ok",
+          "trfev": "E",
+          "card": {
+            "title": "ДТП",
+            "description": null,
+            "shown_time": null,
+            "source": null,
+            "address": null,
+            "coordinates": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "restart",
+      "at_ms": 540,
+      "available": true,
+      "view": {
+        "x": 0,
+        "y": 0,
+        "scale": 1
+      },
+      "expected": {
+        "available": true,
+        "notified": [],
+        "duplicates": [
+          "A",
+          "B"
+        ],
+        "unknown": 0,
+        "read_errors": 0
+      },
+      "frame": "11-restart.png",
+      "responses": [
+        {
+          "x": 131,
+          "y": 107,
+          "status": "ok",
+          "trfev": "A",
+          "card": {
+            "title": "ДТП",
+            "description": "(45.035470, 38.975313)",
+            "shown_time": "2 декабря, 01:12",
+            "source": null,
+            "address": null,
+            "coordinates": {
+              "latitude": 45.03547,
+              "longitude": 38.975313
+            }
+          }
+        },
+        {
+          "x": 160,
+          "y": 107,
+          "status": "ok",
+          "trfev": "B",
+          "card": {
+            "title": "ДТП",
+            "description": "(45.035470, 38.975313)",
+            "shown_time": "2 декабря, 01:12",
+            "source": null,
+            "address": null,
+            "coordinates": {
+              "latitude": 45.03547,
+              "longitude": 38.975313
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

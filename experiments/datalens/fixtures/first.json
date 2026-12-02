@@ -1,0 +1,15 @@
+{
+  "observed_at": "2026-01-01T10:00:00+03:00",
+  "response": {
+    "schema": [
+      {"name": "Synthetic ID", "guid": "sample-id", "type": "string"},
+      {"name": "Synthetic point", "guid": "sample-point", "type": "geopoint"},
+      {"name": "Synthetic event time", "guid": "sample-event", "type": "datetimetz"},
+      {"name": "Synthetic publication time", "guid": "sample-published", "type": "datetimetz"}
+    ],
+    "rows": [
+      ["a", "[45.03,38.97]", "2026-01-01T09:30:00+03:00", "2026-01-01T09:40:00+03:00"],
+      ["rural", "[44.00,39.00]", "2026-01-01T09:40:00+03:00", "2026-01-01T09:50:00+03:00"]
+    ]
+  }
+}
