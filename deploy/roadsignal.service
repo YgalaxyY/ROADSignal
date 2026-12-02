@@ -1,0 +1,27 @@
+[Unit]
+Description=ROADSignal Telegram demo
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=180
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=roadsignal
+Group=roadsignal
+WorkingDirectory=/opt/roadsignal
+EnvironmentFile=/etc/roadsignal/roadsignal.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+StateDirectory=roadsignal
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/roadsignal/.venv/bin/python -m traffic_bot
+Restart=on-failure
+RestartSec=15s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -2,7 +2,7 @@
 
 Централизованный круглосуточный мониторинг новых отметок ДТП на Яндекс Картах в согласованной зоне Краснодара. Одно серверное ядро обрабатывает события. Один Telegram-бот доставляет уведомления получателям и предоставляет администратору функции управления. Способ получения актуальных отметок и условия использования исследуются.
 
-Приоритет ROADSignal — основной парсер. Локальные источники доступны для проверки. Подключение LIVE-источника Яндекс Карт зависит от RES-001. Дальнейшая разработка Telegram отложена.
+Первая демонстрация ROADSignal использует сохранённую запись Replay и Telegram-доставку. Подключение LIVE-источника Яндекс Карт зависит от RES-001.
 
 | Документ | Назначение |
 |---|---|
@@ -62,3 +62,65 @@ python -m traffic_parser --channel chrome --pilot --zoom 15 --resume
 - **Базовое окно.** Собирать базу в нескольких полных проходах либо завершать её по ручному подтверждению. Это уменьшает риск преждевременной отсечки после одного кадра. Реально появившиеся за время окна ДТП тоже попадут в базу. Границу окна нужно согласовать заранее и сохранять при перезапуске.
 
 Выбор режима и длительности окна остаётся за владельцем. Отдельная политика базового прохода пока не включена в парсер.
+
+## Локальный запуск Telegram-демо
+
+1. В BotFather выполните `/newbot`. Задайте имя `ROADSignal` и свободное имя пользователя с окончанием `bot`. [BotFather](https://t.me/BotFather) · [Инструкция Telegram](https://core.telegram.org/bots/features#creating-a-new-bot)
+2. В PowerShell из корня проекта подготовьте Python 3.12 и `.env`. Впишите полученный токен в `TELEGRAM_BOT_TOKEN` и сохраните файл. `.env` исключён из Git.
+
+   ```powershell
+   if (-not (Test-Path .venv\Scripts\python.exe)) { py -3.12 -m venv .venv }
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+   notepad .env
+   ```
+
+3. Запустите `.\.venv\Scripts\python.exe -m traffic_bot --identify` и отправьте `/start` боту в личном чате. Скопируйте число из ответа, остановите процесс через `Ctrl+C` и впишите свой ID в `TELEGRAM_ADMIN_ID` в `.env`. Если ID уже известен, сразу впишите его в `.env`.
+4. Запустите бот и обработчик Replay одной командой. При необходимости проверьте чтение настроек заранее через `--check-config`. Переменные окружения имеют приоритет над `.env`.
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m traffic_bot
+   ```
+
+5. Отправьте `/start` и проверьте меню. Добавьте собственный чат командой `/add ВАШ_ID`, отправьте `/test` и откройте кнопку «Открыть на карте». Это демонстрационная точка в Краснодаре.
+6. Передайте заказчику ссылку на бота. После его `/start` попросите сообщить число из ответа и выполните `/add ID`. Он сможет получать уведомления. Удаление из рассылки через `/remove ID` отзывает доступ и отменяет его неотправленные сообщения.
+
+`/test` каждый раз создаёт новое демонстрационное сообщение для всех активных получателей. `/demo` запускает `traffic_parser` на синтетическом Replay. Первый запуск с чистой историей готовит четыре события для получателей, активных в момент регистрации. Повторный проход их не рассылает. `/status` показывает состояние рассылки и ошибки последнего прохода. `/pause` сохраняет очередь, `/resume` продолжает доставку, `/retry` повторяет отправки с ошибками. При запуске бот возобновляет ожидающие отправки, если рассылка включена. Если Telegram принял сообщение до сбоя и статус не успел сохраниться, повторная попытка может создать дубль.
+
+История Replay хранится рядом с базой `TELEGRAM_DB_PATH`. При настройке по умолчанию это `telegram-demo-parser.db` и `telegram-demo.db`. Для этого токена запускайте одну копию бота. Браузер, LIVE-источник и дополнительные источники в демо не запускаются.
+
+Для полного регресса с установленным Chrome выполните команды ниже. Telegram-запросы в тестах перехватывает mock Bot API.
+
+```powershell
+$env:PARSER_TEST_CHANNEL = 'chrome'
+.\.venv\Scripts\python.exe -m unittest traffic_bot.test_bot traffic_parser.test_parser traffic_parser.test_yandex experiments.traffic_canvas.test_stand experiments.traffic_canvas.test_core experiments.traffic_canvas.test_capture
+```
+
+## Telegram-демо на Ubuntu VPS
+
+Для Ubuntu 24.04 скопируйте исходники в `/opt/roadsignal`, сохранив каталог `experiments/traffic_canvas/artifacts/stand/recording`. Разместите секреты отдельно и остановите локального бота перед запуском на сервере.
+
+```bash
+sudo apt-get update
+sudo apt-get install -y python3-venv libgl1 libglib2.0-0t64
+id -u roadsignal >/dev/null 2>&1 || sudo useradd --system --user-group --shell /usr/sbin/nologin roadsignal
+cd /opt/roadsignal
+sudo python3 -m venv .venv
+sudo .venv/bin/python -m pip install -r requirements.txt
+sudo install -d -m 0700 /etc/roadsignal
+sudo touch /etc/roadsignal/roadsignal.env
+sudo chmod 0600 /etc/roadsignal/roadsignal.env
+sudoedit /etc/roadsignal/roadsignal.env
+```
+
+В `roadsignal.env` задайте `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_ID` и `TELEGRAM_DB_PATH=/var/lib/roadsignal/state.db`. После этого установите службу и проверьте запуск.
+
+```bash
+sudo install -m 0644 deploy/roadsignal.service /etc/systemd/system/roadsignal.service
+sudo systemd-analyze verify /etc/systemd/system/roadsignal.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now roadsignal
+sudo journalctl -u roadsignal -n 30 --no-pager
+```
+
+При падении systemd перезапускает бот. После повторных неудачных запусков исправьте причину, затем выполните `sudo systemctl reset-failed roadsignal` и `sudo systemctl restart roadsignal`. Для обновления остановите службу, сделайте резервную копию `/var/lib/roadsignal`, замените код и обновите зависимости в `.venv`. Настройки в `/etc/roadsignal` и файлы состояния в `/var/lib/roadsignal` хранятся отдельно от кода.

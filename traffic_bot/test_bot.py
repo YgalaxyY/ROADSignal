@@ -1,0 +1,250 @@
+"""Exercise real Telegram handler dispatch with a local Bot API transport."""
+
+import json
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from telegram import Update
+from telegram.ext import Application
+from telegram.request import BaseRequest
+
+from .bot import TelegramHandlers, log_update_error
+from .delivery import notification
+from .storage import TelegramStore
+
+
+ADMIN = 101
+RECIPIENT = 202
+OTHER_RECIPIENT = 303
+
+
+def user(identifier):
+    return {"id": identifier, "is_bot": False, "first_name": "Test user"}
+
+
+class MockTelegramAPI(BaseRequest):
+    def __init__(self):
+        self.messages = []
+        self.callbacks = []
+        self.fail_for = set()
+        self.calls = []
+
+    @property
+    def read_timeout(self):
+        return None
+
+    async def initialize(self):
+        pass
+
+    async def shutdown(self):
+        pass
+
+    async def do_request(self, url, method, request_data=None, **timeouts):
+        api_method = url.rsplit("/", 1)[-1]
+        self.calls.append(api_method)
+        params = request_data.parameters if request_data else {}
+        if api_method == "getMe":
+            result = {"id": 999, "is_bot": True, "first_name": "Offline bot", "username": "offline_test_bot"}
+        elif api_method == "sendMessage":
+            chat_id = params["chat_id"]
+            if chat_id in self.fail_for:
+                response = {"ok": False, "error_code": 403, "description": "Forbidden: test transport error"}
+                return 403, json.dumps(response).encode()
+            self.messages.append(params)
+            result = {
+                "message_id": len(self.messages), "date": 1_700_000_000,
+                "chat": {"id": chat_id, "type": "private"}, "text": params["text"],
+            }
+        elif api_method == "answerCallbackQuery":
+            self.callbacks.append(params)
+            result = True
+        else:
+            raise AssertionError(f"Unexpected mock API method {api_method}")
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    def notifications(self):
+        return [msg for msg in self.messages if msg["text"].startswith("🧪 ДЕМО")]
+
+
+class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / "state.db"
+        self.sequence = 0
+        await self.open_app()
+
+    async def asyncTearDown(self):
+        await self.app.shutdown()
+
+    async def open_app(self):
+        self.store = TelegramStore(self.path)
+        self.api = MockTelegramAPI()
+        handlers = TelegramHandlers(ADMIN, self.store)
+        self.app = (Application.builder().token("12345:offline-mock")
+                    .request(self.api).get_updates_request(self.api).concurrent_updates(False)
+                    .post_init(handlers.recover_pending).build())
+        handlers.register(self.app)
+        self.app.add_error_handler(log_update_error)
+        await self.app.initialize()
+        await self.app.post_init(self.app)
+
+    async def restart(self):
+        await self.app.shutdown()
+        await self.open_app()
+
+    async def update(self, data):
+        self.sequence += 1
+        update = Update.de_json({"update_id": self.sequence, **data}, self.app.bot)
+        await self.app.process_update(update)
+
+    async def command(self, identifier, text, *, group=False):
+        chat = {"id": -800, "type": "group"} if group else {"id": identifier, "type": "private"}
+        await self.update({"message": {
+            "message_id": self.sequence + 1, "date": 1_700_000_000,
+            "from": user(identifier), "chat": chat, "text": text,
+            "entities": [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}],
+        }})
+
+    async def callback(self, identifier, action):
+        await self.update({"callback_query": {
+            "id": str(self.sequence + 1), "from": user(identifier), "chat_instance": "test-chat",
+            "message": {"message_id": 90, "date": 1_700_000_000, "chat": {"id": identifier, "type": "private"}},
+            "data": f"admin:{action}",
+        }})
+
+    async def test_admin_start_status_and_callback(self):
+        await self.command(ADMIN, "/start")
+        first = self.api.messages[-1]
+        self.assertIn("Меню администратора", first["text"])
+        self.assertIn("admin:demo", str(first["reply_markup"]))
+        await self.callback(ADMIN, "status")
+        self.assertIn("Активных получателей · 0", self.api.messages[-1]["text"])
+        self.assertEqual(len(self.api.callbacks), 1)
+
+    async def test_recipient_cannot_run_commands_or_callbacks(self):
+        self.store.add(RECIPIENT)
+        await self.command(RECIPIENT, "/start")
+        self.assertIn("Рассылка активна", self.api.messages[-1]["text"])
+        self.assertNotIn("reply_markup", self.api.messages[-1])
+        for cmd in ("/admin", "/status", f"/add {OTHER_RECIPIENT}", f"/remove {RECIPIENT}",
+                    f"/disable {RECIPIENT}", "/demo", "/test", "/retry", "/pause", "/resume"):
+            await self.command(RECIPIENT, cmd)
+            self.assertIn("Доступ только", self.api.messages[-1]["text"])
+        for action in ("status", "demo", "test", "retry", "pause", "resume"):
+            await self.callback(RECIPIENT, action)
+            self.assertTrue(self.api.callbacks[-1]["show_alert"])
+        before = len(self.api.messages)
+        await self.command(ADMIN, f"/add {OTHER_RECIPIENT}", group=True)
+        self.assertEqual(len(self.api.messages), before)
+        self.assertTrue(self.store.is_active(RECIPIENT))
+        self.assertFalse(self.store.is_active(OTHER_RECIPIENT))
+        self.assertEqual(self.api.notifications(), [])
+
+    async def test_add_disable_and_cancel_queued_delivery(self):
+        await self.command(ADMIN, f"/add {RECIPIENT}")
+        self.assertTrue(self.store.is_active(RECIPIENT))
+        self.store.enqueue("test:queued", {})
+        await self.command(ADMIN, f"/remove {RECIPIENT}")
+        self.assertFalse(self.store.is_active(RECIPIENT))
+        await self.command(ADMIN, "/retry")
+        self.assertEqual(self.api.notifications(), [])
+        self.assertEqual(self.store.counts(), {"cancelled": 1})
+        await self.command(ADMIN, f"/add {RECIPIENT}")
+        await self.command(ADMIN, "/retry")
+        self.assertEqual(self.api.notifications(), [])
+        await self.callback(ADMIN, "test")
+        received, = self.api.notifications()
+        self.assertEqual(received["chat_id"], RECIPIENT)
+        self.assertIn("проверка доставки", received["text"])
+        button = received["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(urlsplit(button["url"]).hostname, "yandex.ru")
+
+    async def test_replay_fans_out_and_restart_does_not_resend(self):
+        await self.command(ADMIN, "/demo")
+        self.assertIn("Сначала добавьте", self.api.messages[-1]["text"])
+        await self.command(ADMIN, f"/add {RECIPIENT}")
+        await self.command(ADMIN, f"/add {OTHER_RECIPIENT}")
+        await self.callback(ADMIN, "demo")
+        self.assertIn("кадров 12", self.api.messages[-1]["text"])
+        received = self.api.notifications()
+        self.assertEqual(len(received), 8)
+        for chat_id in (RECIPIENT, OTHER_RECIPIENT):
+            self.assertEqual(len([m for m in received if m["chat_id"] == chat_id]), 4)
+        self.assertTrue(all("синтетическая запись Replay" in message["text"] for message in received))
+        with closing(sqlite3.connect(self.path.with_name("state-parser.db"))) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM parser_events").fetchone(), (4,))
+            self.assertEqual(db.execute("SELECT name FROM parser_source").fetchone(), ("replay",))
+        self.assertEqual(self.store.counts(), {"sent": 8})
+        await self.restart()
+        await self.command(ADMIN, "/status")
+        self.assertIn("Последний Replay · кадров 12", self.api.messages[-1]["text"])
+        await self.command(ADMIN, "/demo")
+        await self.command(ADMIN, "/retry")
+        self.assertEqual(self.api.notifications(), [])
+        self.assertEqual(self.store.counts(), {"sent": 8})
+
+    async def test_pause_and_pending_recovery_after_restarts(self):
+        self.store.add(RECIPIENT)
+        await self.callback(ADMIN, "pause")
+        await self.command(ADMIN, "/test")
+        await self.restart()
+        self.assertEqual(self.api.notifications(), [])
+        self.assertEqual(self.store.counts(), {"pending": 1})
+        await self.callback(ADMIN, "resume")
+        self.assertEqual([m["chat_id"] for m in self.api.notifications()], [RECIPIENT])
+        self.store.enqueue("test:before_shutdown", {"origin": "delivery_test"})
+        await self.restart()
+        self.assertEqual([m["chat_id"] for m in self.api.notifications()], [RECIPIENT])
+        self.assertEqual(self.store.counts(), {"sent": 2})
+        await self.restart()
+        self.assertEqual(self.api.notifications(), [])
+
+    async def test_error_isolated_and_retry_after_restart(self):
+        self.store.add(RECIPIENT)
+        self.store.add(OTHER_RECIPIENT)
+        self.api.fail_for.add(RECIPIENT)
+        with self.assertLogs("traffic_bot.delivery", "WARNING") as log:
+            await self.command(ADMIN, "/test")
+        self.assertIn("Forbidden", log.output[0])
+        self.assertNotIn("test transport error", log.output[0])
+        self.assertEqual([m["chat_id"] for m in self.api.notifications()], [OTHER_RECIPIENT])
+        self.assertEqual(self.store.counts(), {"failed": 1, "sent": 1})
+        await self.restart()
+        await self.callback(ADMIN, "retry")
+        self.assertEqual([m["chat_id"] for m in self.api.notifications()], [RECIPIENT])
+        self.assertEqual(self.store.counts(), {"sent": 2})
+
+    async def test_idempotent_enqueue_retains_initial_recipients(self):
+        self.store.add(RECIPIENT)
+        self.store.enqueue("replay:one", {})
+        self.store.add(OTHER_RECIPIENT)
+        self.store.enqueue("replay:one", {})
+        await self.command(ADMIN, "/retry")
+        self.assertEqual([m["chat_id"] for m in self.api.notifications()], [RECIPIENT])
+
+
+class NotificationTests(unittest.TestCase):
+    def test_missing_fields(self):
+        text, markup = notification({"card": {"address": None, "shown_time": None, "description": None}})
+        self.assertTrue(text.startswith("🧪 ДЕМО"))
+        self.assertIn("Местоположение не указано", text)
+        self.assertNotIn("🕒", text)
+        self.assertNotIn("📝", text)
+        self.assertIsNone(markup)
+
+    def test_approximate_location_and_time_label(self):
+        text, markup = notification({
+            "card": {"shown_time": "2 декабря, 10:28", "description": "Средний ряд"},
+            "location": {"coordinates": {"latitude": 45.03, "longitude": 39.03}, "accuracy": "approximate"},
+        })
+        self.assertIn("45.030000, 39.030000 (приблизительно)", text)
+        self.assertIn("Время в карточке · 2 декабря, 10:28", text)
+        self.assertIn("📝 Средний ряд", text)
+        button = markup.inline_keyboard[0][0]
+        self.assertEqual(button.text, "Открыть на карте")
+        self.assertEqual(parse_qs(urlsplit(button.url).query)["ll"], ["39.030000,45.030000"])

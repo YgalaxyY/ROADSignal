@@ -1,0 +1,2 @@
+-r requirements-parser.txt
+python-telegram-bot==22.8
