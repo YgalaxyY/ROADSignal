@@ -1,0 +1,31 @@
+# Черновик зоны для согласования. Первый пилот использует отдельный профиль одного вида без [grid].
+# Предлагаемый TELEGRAM_LIVE_BOUNDS=38.76,44.96,39.16,45.19
+# Источники координат и обоснование границ приведены в docs/PROJECT_STATE.md.
+url = "https://yandex.ru/maps/35/krasnodar/probki/"
+template = "../captures/poc-004-detection/overview-template-1.png"
+refresh = "in_place"
+# Заполнить по подтверждённым условиям доступа.
+min_interval_ms = 0
+
+[detector]
+threshold = 0.70
+scales = [0.75, 0.875, 1.0, 1.125, 1.25, 1.5]
+
+[camera]
+latitude = 45.03547
+longitude = 38.975313
+zoom = 13
+
+[selectors]
+map = ".map-container"
+ready = "body._app_ready._vector_ready._map_ready"
+layer_enabled = '[role="checkbox"][aria-checked="true"]:has-text("Дорожные события")'
+layer_disabled = '[role="checkbox"][aria-checked="false"]:has-text("Дорожные события")'
+close = ".traffic-road-event-balloon__close button"
+flat = ".map-tilt-rotate-control__tilt:not(._tilted)"
+blocked = ""
+
+[grid]
+# WGS 84, порядок west,south,east,north.
+bounds = [38.76, 44.96, 39.16, 45.19]
+overlap = 0.25
