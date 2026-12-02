@@ -51,10 +51,11 @@ async def show_id(update, context):
 
 
 class TelegramHandlers:
-    def __init__(self, admin_id: int, store: TelegramStore, live_bounds: Bounds | None = None):
+    def __init__(self, admin_id: int, store: TelegramStore, live_bounds: Bounds | None = None, *, live_enabled=True):
         self.admin_id = admin_id
         self.store = store
-        self.delivery = Delivery(store, live_bounds)
+        self.delivery = Delivery(store, live_bounds, live_enabled=live_enabled)
+        self.live_mode = live_enabled and live_bounds is not None
 
     def register(self, application):
         application.add_handler(CommandHandler("start", self.start, filters=filters.UpdateType.MESSAGE))
@@ -106,8 +107,7 @@ class TelegramHandlers:
             counts = self.store.counts()
             sending = "включена" if self.store.sending_enabled() else "приостановлена"
             lines = [
-                "Режим · клиентское демо",
-                "LIVE Яндекс Карт · отключён",
+                "Режим · LIVE Яндекс Карт" if self.live_mode else "Режим · клиентское демо",
                 f"Рассылка · {sending}",
                 f"Активных получателей · {self.store.active_count()}",
                 f"Доставлено · {counts.get('sent', 0)}",

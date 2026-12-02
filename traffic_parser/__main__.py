@@ -72,7 +72,7 @@ def diagnostics(directory, sequence, snapshot, candidates):
 
 
 def run(source, detector, cycle_config, state_path, output_directory=None, output=emit, *, bounds=None,
-        max_errors=5, diagnostic_limit=40, startup_ms=None):
+        max_errors=5, diagnostic_limit=40, startup_ms=None, stop_event=None):
     if output_directory is not None:
         output_directory.mkdir(parents=True, exist_ok=True)
     timings = source.timings
@@ -94,15 +94,16 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             timings.measure("terminal", output, {"kind": "new_event", "source": source.name, **event})
 
         retry_delay = 0.0
+        sleep = time.sleep if stop_event is None else stop_event.wait
 
         def wait(seconds):
             nonlocal retry_delay
             delay = max(seconds, retry_delay)
             retry_delay = 0.0
-            time.sleep(delay)
+            sleep(delay)
 
         processor = Processor(detect, state, publish, bounds, measure=timings.measure)
-        for cycle, name, result in monitor(source, processor, cycle_config, sleep=wait):
+        for cycle, name, result in monitor(source, processor, cycle_config, sleep=wait, stop_event=stop_event):
             snapshot = source.snapshot
             candidate_count = len(source.candidates)
             read_failed = result["available"] and 0 < result["read_errors"] == candidate_count

@@ -66,7 +66,7 @@ class FreshCardReader:
             balloon = page.locator(BALLOON)
             balloon.locator(FIELD + "title").wait_for(state="visible", timeout=timeout_ms)
             self.check_access(page)
-            card = parse_card(balloon, timeout_ms)
+            card = parse_card(balloon, timeout_ms, include_source=False)
             if card is None:
                 reply = {"status": "not_accident", "trfev": None, "card": None}
             else:
@@ -77,7 +77,7 @@ class FreshCardReader:
                 url = page.url
                 identifier = trfev_from_url(url)
                 # Read after the URL settles and reject a second replacement during extraction.
-                card = parse_card(balloon, timeout_ms)
+                card = parse_card(balloon, timeout_ms, include_source=False)
                 self.check_access(page)
                 if identifier and card and identifier == trfev_from_url(page.url) and balloon.count() == 1:
                     reply = {"status": "ok", "trfev": identifier, "card": asdict(card), "event_url": url}
@@ -215,11 +215,18 @@ class YandexMapAdapter:
 
     def wait_ready(self, page, timeout_ms):
         self.check_access(page)
-        for selector in (self.profile.ready_selector, self.profile.layer_enabled_selector, self.profile.flat_selector):
-            try:
-                page.locator(selector).wait_for(state="visible", timeout=timeout_ms)
-            finally:
-                self.check_access(page)
+        try:
+            page.locator(self.profile.ready_selector).wait_for(state="visible", timeout=timeout_ms)
+            enabled = page.locator(self.profile.layer_enabled_selector).filter(visible=True)
+            if self.profile.layer_disabled_selector and not enabled.count():
+                disabled = page.locator(self.profile.layer_disabled_selector).filter(visible=True)
+                enabled.or_(disabled).first.wait_for(state="visible", timeout=timeout_ms)
+                if not enabled.count() and disabled.count() == 1:
+                    self.perform_action(page, disabled.click, timeout=timeout_ms)
+            enabled.wait_for(state="visible", timeout=timeout_ms)
+            page.locator(self.profile.flat_selector).wait_for(state="visible", timeout=timeout_ms)
+        finally:
+            self.check_access(page)
 
     def inspect(self, page):
         self.check_access(page)

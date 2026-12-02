@@ -52,6 +52,7 @@ class LiveProfile:
     calibrations: tuple[Calibration, ...] = ()
     min_interval_ms: int = 0
     detector_config: DetectorConfig = DetectorConfig()
+    layer_disabled_selector: str | None = None
 
     @classmethod
     def load(cls, path):
@@ -69,8 +70,9 @@ class LiveProfile:
         missing = [field for field in required if not isinstance(selectors.get(field), str) or not selectors[field].strip()]
         if missing:
             raise ValueError("Нужны проверенные селекторы профиля: " + ", ".join(missing))
-        if "blocked" in selectors and not isinstance(selectors["blocked"], str):
-            raise ValueError("Селектор ограничения должен быть строкой.")
+        for name in ("blocked", "layer_disabled"):
+            if name in selectors and not isinstance(selectors[name], str):
+                raise ValueError(f"Селектор {name} должен быть строкой.")
         camera = Camera(**raw["camera"])
         refresh = raw.get("refresh", "in_place")
         if refresh not in ("in_place", "reload"):
@@ -99,7 +101,8 @@ class LiveProfile:
                    *(selectors[key] for key in required), selectors.get("blocked") or None,
                    refresh, Bounds(*grid["bounds"]) if grid else None, overlap, detail,
                    tuple(Calibration.fit(**item) for item in raw.get("calibrations", ())), interval,
-                   DetectorConfig(threshold, tuple(scales)))
+                   DetectorConfig(threshold, tuple(scales)),
+                   layer_disabled_selector=selectors.get("layer_disabled") or None)
 
     def authorize(self, basis):
         if not basis or not basis.strip() or self.min_interval_ms <= 0:

@@ -97,7 +97,7 @@ def parse_card_fields(fields):
     )
 
 
-def parse_card(balloon, timeout_ms=None):
+def parse_card(balloon, timeout_ms=None, *, include_source=True):
     def field(suffix):
         element = balloon.locator(FIELD + suffix)
         return element.inner_text(timeout=timeout_ms) if element.count() else None
@@ -107,10 +107,13 @@ def parse_card(balloon, timeout_ms=None):
         raise ValueError("В открытой карточке отсутствует заголовок.")
     if " ".join(title.split()).casefold() != "дтп":
         return None
-    return parse_card_fields({
+    fields = {
         "title": title, "description": field("description"),
-        "shown_time": field("time"), "source": field("source-link"),
-    })
+        "shown_time": field("time"),
+    }
+    if include_source:
+        fields["source"] = field("source-link")
+    return parse_card_fields(fields)
 
 
 def trfev_from_url(url):

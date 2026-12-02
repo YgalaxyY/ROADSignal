@@ -10,9 +10,13 @@ from telegram import Update
 from telegram.error import TelegramError
 from telegram.ext import Application, CommandHandler, filters
 
+from experiments.traffic_canvas.core import CycleConfig
 from experiments.traffic_canvas.coverage import Bounds
+from experiments.traffic_canvas.probe import decode_image
+from traffic_parser.live_profile import LiveProfile
 
 from .bot import TelegramHandlers, log_update_error, show_id, telegram_id
+from .live import LiveMonitor
 from .storage import TelegramStore
 
 
@@ -37,7 +41,15 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--identify", action="store_true", help="Ответить на /start своим Telegram ID без меню и рассылки.")
     mode.add_argument("--check-config", action="store_true", help="Проверить локальные настройки без подключения к Telegram.")
+    parser.add_argument("--live-profile", type=Path, help="Запустить разрешённый мониторинг вместе с ботом.")
+    parser.add_argument("--confirm-live-access", metavar="BASIS", help="Действующее основание для доступа и рассылки.")
+    parser.add_argument("--channel", choices=("chrome", "msedge"))
+    parser.add_argument("--cycles", type=int, help="Число циклов мониторинга для конечной проверки.")
     args = parser.parse_args()
+    if args.live_profile and args.identify:
+        parser.error("--identify предназначен для настройки Telegram.")
+    if not args.live_profile and (args.confirm_live_access is not None or args.channel or args.cycles is not None):
+        parser.error("Укажите --live-profile для параметров мониторинга.")
     try:
         config = settings(Path(".env"))
     except (OSError, UnicodeError):
@@ -60,8 +72,21 @@ def main():
         except (TypeError, ValueError):
             parser.error("TELEGRAM_LIVE_BOUNDS принимает границы west,south,east,north через запятую.")
     db_path = Path(config["TELEGRAM_DB_PATH"] or "telegram-demo.db")
+    live_args = None
+    if args.live_profile:
+        try:
+            profile = LiveProfile.load(args.live_profile)
+            permit = None if args.check_config else profile.authorize(args.confirm_live_access)
+            if live_bounds is None:
+                raise ValueError("Укажите согласованные границы TELEGRAM_LIVE_BOUNDS для рассылки.")
+            detector = profile.detector_config.detector([decode_image(profile.template.read_bytes())])
+            cycles = CycleConfig(args.cycles, profile.min_interval_ms)
+            live_args = (profile, permit, detector, cycles)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(str(error))
     if args.check_config:
-        print("Настройки Telegram-демо прочитаны. Сетевых запросов не было.")
+        print("Профиль LIVE и настройки Telegram прочитаны. Сетевых запросов не было."
+              if live_args else "Настройки Telegram-демо прочитаны. Сетевых запросов не было.")
         return 0
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
@@ -71,15 +96,20 @@ def main():
         builder = Application.builder().token(token).concurrent_updates(False)
         if not args.identify:
             db_path.parent.mkdir(parents=True, exist_ok=True)
-            handlers = TelegramHandlers(admin_id, TelegramStore(db_path), live_bounds)
-            builder.post_init(handlers.recover_pending)
+            handlers = TelegramHandlers(admin_id, TelegramStore(db_path), live_bounds, live_enabled=live_args is not None)
+            if live_args:
+                monitor = LiveMonitor(*live_args, handlers, channel=args.channel)
+                builder.post_init(monitor.start).post_stop(monitor.stop).post_shutdown(monitor.stop)
+            else:
+                builder.post_init(handlers.recover_pending)
         app = builder.build()
         app.add_error_handler(log_update_error)
         if args.identify:
             app.add_handler(CommandHandler("start", show_id, filters=filters.UpdateType.MESSAGE))
         else:
             handlers.register(app)
-        logging.getLogger(__name__).info("telegram_polling mode=%s", "identify" if args.identify else "demo")
+        logging.getLogger(__name__).info("telegram_polling mode=%s",
+                                         "identify" if args.identify else "live" if live_args else "demo")
         app.run_polling(allowed_updates=(Update.MESSAGE, Update.CALLBACK_QUERY), bootstrap_retries=0)
     except (TelegramError, sqlite3.Error, OSError) as error:
         logging.getLogger(__name__).error("telegram_start_failed error=%s", type(error).__name__)

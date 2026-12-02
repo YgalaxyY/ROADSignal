@@ -3,7 +3,7 @@
 import asyncio
 import json
 import logging
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 from telegram.error import TelegramError
@@ -11,8 +11,10 @@ from telegram.error import TelegramError
 from experiments.traffic_canvas.core import CycleConfig, DetectorConfig
 from experiments.traffic_canvas.coverage import Bounds
 from experiments.traffic_canvas.monitor import DEFAULT_MANIFEST
+from experiments.traffic_canvas.probe import trfev_from_url
 from experiments.traffic_canvas.replay import ReplaySource
 from traffic_parser.__main__ import run
+from traffic_parser.live_profile import HOST, ROUTES
 from traffic_parser.sources import RecordedSource
 
 from .storage import TelegramStore
@@ -62,23 +64,39 @@ def event_coordinates(event: dict) -> dict | None:
     return None
 
 
+def live_event_url(event: dict) -> str | None:
+    url = event.get("event_url")
+    identifier = event.get("trfev")
+    if not identifier or not isinstance(url, str):
+        return None
+    try:
+        parts = urlsplit(url)
+        if (parts.scheme == "https" and parts.netloc == HOST and parts.path.rstrip("/") in ROUTES
+                and trfev_from_url(url) == identifier):
+            return url
+    except ValueError:
+        return None
+    return None
+
+
 def notification(event: dict) -> tuple[str, InlineKeyboardMarkup | None]:
     card = event.get("card") or {}
     location = event.get("location") or {}
     address = location.get("address") or card.get("address")
     label = None
-    markup = None
+    source = event.get("source")
+    url = live_event_url(event) if source == "yandex_live" else None
     if point := event_coordinates(event):
         latitude, longitude = point["latitude"], point["longitude"]
         label = f"{latitude:.6f}, {longitude:.6f}"
         lon_lat = f"{longitude:.6f},{latitude:.6f}"
-        url = 'https://yandex.ru/maps/?' + urlencode({'ll': lon_lat, 'pt': lon_lat, 'z': 16})
-        markup = InlineKeyboardMarkup([[InlineKeyboardButton("Открыть на карте", url=url)]])
+        if url is None:
+            url = 'https://yandex.ru/maps/?' + urlencode({'ll': lon_lat, 'pt': lon_lat, 'z': 16})
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("Открыть на карте", url=url)]]) if url else None
 
     place = address[:500] if address else label
     if place and location.get("accuracy") == "approximate":
         place += " (приблизительно)"
-    source = event.get("source")
     if source == "client_demo":
         title, footer = "🧪 ДЕМО — пример уведомления о ДТП", "Вымышленный сценарий ROADSignal"
     elif source == "yandex_live":
@@ -88,6 +106,8 @@ def notification(event: dict) -> tuple[str, InlineKeyboardMarkup | None]:
     lines = [title, "", f"📍 {place or 'Местоположение не указано'}"]
     if shown_time := card.get("shown_time"):
         lines.append(f"🕒 Время в карточке · {shown_time[:200]}")
+    if source == "yandex_live" and (first_seen := event.get("first_seen_at")):
+        lines.append(f"Впервые обнаружено · {first_seen.replace('T', ' ', 1)}")
     if description := card.get("description"):
         lines.append(f"📝 {description[:1500]}")
     lines.extend(("", footer))
@@ -95,9 +115,10 @@ def notification(event: dict) -> tuple[str, InlineKeyboardMarkup | None]:
 
 
 class Delivery:
-    def __init__(self, store: TelegramStore, live_bounds: Bounds | None = None):
+    def __init__(self, store: TelegramStore, live_bounds: Bounds | None = None, *, live_enabled=True):
         self.store = store
         self.live_bounds = live_bounds
+        self.live_enabled = live_enabled
         self.lock = asyncio.Lock()
 
     def rejection_reason(self, event_key: str, event: dict) -> str | None:
@@ -124,6 +145,8 @@ class Delivery:
                 return 0, 0
             for event_key, chat_id, payload in self.store.outstanding(include_failed):
                 event = json.loads(payload)
+                if event.get("source") == "yandex_live" and not self.live_enabled:
+                    continue
                 if reason := self.rejection_reason(event_key, event):
                     self.store.finish_attempt(event_key, chat_id, reason, cancelled=True)
                     LOG.info("telegram_delivery_cancelled reason=%s", reason)

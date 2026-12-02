@@ -198,11 +198,13 @@ class Processor:
         return result
 
 
-def monitor(source: FrameSource, processor: Processor, config=CycleConfig(), sleep=time.sleep):
+def monitor(source: FrameSource, processor: Processor, config=CycleConfig(), sleep=time.sleep, *, stop_event=None):
     cycles = count(1) if config.cycles is None else range(1, config.cycles + 1)
     for cycle in cycles:
         if cycle > 1 and config.interval_ms:
             sleep(config.interval_ms / 1000)
+        if stop_event is not None and stop_event.is_set():
+            break
         LOG.info("cycle_started", extra={"fields": {"cycle": cycle}})
         for frame in source.frames():
             if not math.isfinite(frame.delay_ms) or frame.delay_ms < 0:

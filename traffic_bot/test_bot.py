@@ -1,21 +1,34 @@
 """Exercise real Telegram handler dispatch with a local Bot API transport."""
 
+import asyncio
 import json
+import os
 import sqlite3
+import sys
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager, redirect_stderr
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+import cv2 as cv
 from telegram import Update
 from telegram.ext import Application
 from telegram.request import BaseRequest
 
+from experiments.traffic_canvas.core import CycleConfig
 from experiments.traffic_canvas.coverage import Bounds
+from experiments.traffic_canvas.probe import scaled_templates
+from traffic_parser.browser import open_controller
+from traffic_parser.live_profile import LiveProfile
+from traffic_parser.test_yandex import OBSERVED_DOM, intercept, pilot_fixture
 
+from .__main__ import main
 from .bot import TelegramHandlers, log_update_error
 from .delivery import notification
+from .live import LiveMonitor
 from .storage import TelegramStore
 
 
@@ -248,6 +261,78 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(received["text"].startswith("🚨 Отметка ДТП"))
         self.assertEqual(self.store.counts(), {"cancelled": 5, "sent": 1})
 
+    async def test_one_run_connects_local_chromium_cards_to_telegram_and_persists_ids(self):
+        config_path, image = pilot_fixture(Path(self.directory.name))
+        profile = LiveProfile.load(config_path)
+        detector = profile.detector_config.detector([image])
+        scope = Bounds(38.9, 45, 39.1, 45.1)
+        self.store.add(RECIPIENT)
+        marks = []
+        for x, y, scale, title, identifier in (
+            (60, 40, .75, "ДТП", "fixture-a"),
+            (130, 110, 1.0, "Дорожные работы", "works"),
+            (210, 70, 1.5, "ДТП", "fixture-b"),
+        ):
+            pixels, = scaled_templates([image], (scale,))
+            height, width = pixels.shape
+            marks.append({"id": identifier, "title": title, "x": x, "y": y, "width": width, "height": height,
+                          "rgba": cv.cvtColor(pixels, cv.COLOR_GRAY2RGBA).ravel().tolist()})
+
+        async def run_monitor():
+            document = OBSERVED_DOM.replace(
+                'aria-checked="true">Дорожные события',
+                'aria-checked="false" onclick="this.setAttribute(\'aria-checked\', \'true\')">Дорожные события',
+            ).replace(
+                "let marks = [{x:80, y:65, title:'ДТП', id:'fixture-trfev'}];",
+                f"let marks = {json.dumps(marks)};",
+            ).replace(
+                '<div class="traffic-road-event-content-view__title"></div>',
+                '<div class="traffic-road-event-content-view__title"></div>'
+                '<div class="traffic-road-event-content-view__description">Тест (45.0349, 38.9752)</div>'
+                '<div class="traffic-road-event-content-view__time">1 января, 08:15</div>'
+                '<a class="traffic-road-event-content-view__source-link">Тестовый автор</a>',
+            )
+
+            @contextmanager
+            def browser(_, width, height, wait_ms, *, adapter, live_permit):
+                channel = os.environ.get("PARSER_TEST_CHANNEL")
+                with open_controller(channel, width, height, wait_ms, adapter=adapter) as controller:
+                    intercept(controller, adapter, document=document)
+                    yield controller
+
+            handlers = TelegramHandlers(ADMIN, self.store, scope)
+            job = LiveMonitor(profile, profile.authorize("локальная фикстура"), detector, CycleConfig(2, 1), handlers)
+            with (patch("traffic_bot.live.open_controller", side_effect=browser),
+                  self.assertLogs("traffic_bot.live", level="INFO") as logs):
+                await job.start(self.app)
+                await asyncio.wait_for(job.task, timeout=25)
+            return logs.output
+
+        logs = await run_monitor()
+        self.assertIn("кандидатов 3 · подтверждено 2 · новых 2 · дубликатов 0 · доставлено 2 · ошибок 0", logs[0])
+        self.assertIn("новых 0 · дубликатов 2 · доставлено 0", logs[1])
+        self.assertEqual(len(self.api.messages), 2)
+        parsed_ids = set()
+        for message in self.api.messages:
+            self.assertEqual(message["chat_id"], RECIPIENT)
+            self.assertIn("Время в карточке · 1 января, 08:15", message["text"])
+            self.assertIn("Впервые обнаружено", message["text"])
+            self.assertNotIn("Тестовый автор", message["text"])
+            link = message["reply_markup"]["inline_keyboard"][0][0]["url"]
+            parsed_ids.add(parse_qs(urlsplit(link).query)["trfev"][0])
+        self.assertEqual(parsed_ids, {"fixture-a", "fixture-b"})
+
+        await self.restart(scope)
+        marks[-1]["id"] = "fixture-c"
+        logs = await run_monitor()
+        self.assertIn("новых 1 · дубликатов 1 · доставлено 1", logs[0])
+        self.assertEqual(len(self.api.messages), 1)
+        self.assertEqual(self.store.counts(), {"sent": 3})
+        with closing(sqlite3.connect(self.path.with_name("state-live-parser.db"))) as db:
+            saved = db.execute("SELECT payload FROM parser_events").fetchall()
+        self.assertEqual(len(saved), 3)
+        self.assertTrue(all(json.loads(payload)["card"]["source"] is None for payload, in saved))
+
     async def test_pause_and_pending_recovery_after_restarts(self):
         self.store.add(RECIPIENT)
         await self.callback(ADMIN, "pause")
@@ -289,6 +374,20 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
 
 
 class NotificationTests(unittest.TestCase):
+    def test_live_launch_requires_access_before_starting_telegram_or_browser(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, _ = pilot_fixture(Path(directory))
+            argv = ["traffic_bot", "--live-profile", str(config)]
+            with (patch.object(sys, "argv", argv), patch("traffic_bot.__main__.Application.builder") as builder,
+                  patch("traffic_bot.__main__.settings", return_value={
+                      "TELEGRAM_BOT_TOKEN": "12345:offline-mock", "TELEGRAM_ADMIN_ID": "101",
+                      "TELEGRAM_DB_PATH": "", "TELEGRAM_LIVE_BOUNDS": "38.9,45,39.1,45.1",
+                  }), redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as action):
+                main()
+            self.assertEqual(action.exception.code, 2)
+            self.assertIn("подтверждение допустимого режима", stderr.getvalue())
+            builder.assert_not_called()
+
     def test_missing_fields(self):
         text, markup = notification({"card": {"address": None, "shown_time": None, "description": None}})
         self.assertTrue(text.startswith("🧪 ДЕМО"))
