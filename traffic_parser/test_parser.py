@@ -4,7 +4,9 @@ import json
 import os
 import tempfile
 import sqlite3
+import sys
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -16,7 +18,7 @@ from experiments.traffic_canvas.probe import Coordinates, Detection, Location, d
 from experiments.traffic_canvas.stand import seeded_scenario
 from experiments.traffic_canvas.state import event_store
 
-from .__main__ import DEFAULT_TEMPLATE, prepare_pilot, run
+from .__main__ import DEFAULT_TEMPLATE, main, prepare_pilot, run
 from .browser import Measurements, ViewSnapshot, open_controller, resolve_location
 from .canvas import BrowserSource
 from .history import ParserState
@@ -231,3 +233,52 @@ class BrowserParserTests(unittest.TestCase):
         self.assertEqual(result["stop_reason"], "source_unavailable")
         self.assertEqual(result["last_success_at"], None)
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.5, 1.0])
+
+    def test_cli_stops_after_five_total_card_read_failures_on_available_frames(self):
+        controller = Mock()
+        controller.capture.return_value = ViewSnapshot(
+            True, {"region": {"width": 16, "height": 12}}, png=b"fixture", source_state="ready",
+        )
+        controller.read_card.return_value = {"status": "card_error", "trfev": None, "card": None}
+        with tempfile.TemporaryDirectory() as folder:
+            args = ["traffic_parser", "--cycles", "6", "--interval-ms", "0",
+                    "--state", str(Path(folder) / "state.db")]
+            with (patch.object(sys, "argv", args),
+                  patch("traffic_parser.__main__.open_controller", return_value=nullcontext(controller)),
+                  patch("traffic_parser.canvas.decode_image", return_value=np.zeros((12, 16), dtype=np.uint8)),
+                  patch.object(DetectorConfig, "detector", return_value=lambda _: [Detection(4, 5, .9)]),
+                  patch("traffic_parser.__main__.time.sleep") as sleep,
+                  patch("builtins.print") as output):
+                code = main()
+        self.assertEqual(code, 1)
+        summary = json.loads(output.call_args.args[0])
+        self.assertEqual((summary["cycles"], summary["read_errors"], summary["unavailable"]), (5, 5, 0))
+        self.assertEqual(summary["consecutive_read_failures"], 5)
+        self.assertEqual(summary["stop_reason"], "card_read_failed")
+        self.assertIsNone(summary["last_success_at"])
+        self.assertIsNotNone(summary["last_successful_frame_at"])
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.5, 1.0, 2.0, 4.0])
+
+    def test_partial_and_empty_cycles_reset_consecutive_failures(self):
+        controller = Mock()
+        controller.capture.return_value = ViewSnapshot(
+            True, {"region": {"width": 16, "height": 12}}, png=b"fixture",
+            source_state="ready", application_ready=True,
+        )
+        error = {"status": "card_error"}
+        confirmed = {"status": "ok", "trfev": "incident", "card": {"title": "ДТП"}}
+        controller.read_card.side_effect = [error, error, confirmed, error, error]
+        first, second = Detection(4, 5, .9), Detection(12, 5, .8)
+        detector = Mock(side_effect=[[first], [first, second], [], [first], [first]])
+        with (tempfile.TemporaryDirectory() as folder,
+              patch("traffic_parser.canvas.decode_image", return_value=np.zeros((12, 16), dtype=np.uint8)),
+              patch("traffic_parser.__main__.time.sleep")):
+            records = []
+            result = run(BrowserSource(controller, (), 320), detector, CycleConfig(5, 0),
+                         Path(folder) / "state.db", output=records.append, max_errors=2)
+        cycles = [row for row in records if row["kind"] == "cycle"]
+        self.assertEqual([row["status"] for row in cycles], ["read_error", "degraded", "empty", "read_error", "read_error"])
+        self.assertEqual([row["consecutive_failed_cycles"] for row in cycles], [1, 0, 0, 1, 2])
+        self.assertEqual(result["new"], 1)
+        self.assertTrue(all(row["application_ready"] and row["frame_available"] for row in cycles))
+        self.assertEqual(result["stop_reason"], "card_read_failed")

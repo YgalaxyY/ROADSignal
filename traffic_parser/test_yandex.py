@@ -5,7 +5,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -17,6 +17,7 @@ from playwright.sync_api import Error as PlaywrightError
 from experiments.traffic_canvas.core import CycleConfig, DetectorConfig, SourceHalted
 from experiments.traffic_canvas.coverage import Bounds
 from experiments.traffic_canvas.probe import Coordinates, Detection, Location, decode_image, scaled_templates, trfev_from_url
+from experiments.traffic_canvas.state import event_store
 
 from .__main__ import main, run
 from .browser import Measurements, ViewSnapshot, click_point, open_controller
@@ -146,6 +147,7 @@ def intercept(controller, adapter, status=200, *, document=LOCAL_DOM):
 
     # More-specific route is fulfilled locally. The context denies any other HTTP or WebSocket request.
     controller.context.route("https://yandex.ru/maps/35/krasnodar/**", offline_response)
+    adapter.configure_context(controller.context)
     adapter.validate_permit(adapter.profile.authorize("локальная подмена транспорта"))
     return requests
 
@@ -163,6 +165,67 @@ class YandexAdapterTests(unittest.TestCase):
         self.assertIsNone(camera_from_url("https://yandex.ru/maps/?ll=39,45&ll=38,44&z=16"))
         self.assertEqual(click_point({"x": 76, "y": 55, "width": 211, "height": 97},
                                      {"width": 500, "height": 300}, 48, 27), (124, 82))
+
+    def test_diagnostic_pilot_validates_scope_before_opening_browser(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            config, _ = pilot_fixture(directory)
+            state = directory / "existing.db"
+            state.write_bytes(b"existing state")
+            base = ["traffic_parser", "--source", "live", "--live-profile", str(config), "--diagnostic-pilot"]
+            with (patch("traffic_parser.__main__.open_controller") as browser,
+                  patch("traffic_parser.__main__.emit") as emit, patch("sys.stderr")):
+                with patch.object(sys, "argv", base):
+                    self.assertEqual(main(), 1)
+                with patch.object(sys, "argv", base + ["--check-config", "--continuous"]):
+                    self.assertEqual(main(), 1)
+                with patch.object(sys, "argv", base + ["--check-config", "--state", str(state)]):
+                    self.assertEqual(main(), 1)
+                with patch.object(sys, "argv", base + ["--check-config"]):
+                    self.assertEqual(main(), 0)
+            browser.assert_not_called()
+            self.assertEqual(state.read_bytes(), b"existing state")
+            record = emit.call_args.args[0]
+            self.assertEqual((record["source"], record["cycles"], record["state"]),
+                             ("yandex_diagnostic", 2, ":memory:"))
+            self.assertFalse(record["network_used"])
+
+    def test_diagnostic_pilot_reads_one_candidate_per_cycle_without_exporting_card(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            config, image = pilot_fixture(directory)
+            setup = LiveProfile.load(config)
+            adapter = YandexMapAdapter(setup)
+            with open_controller(os.environ.get("PARSER_TEST_CHANNEL"), 700, 420, 1300,
+                                 adapter=adapter, device_pixel_ratio=1) as browser:
+                requests = intercept(browser, adapter, document=OBSERVED_DOM)
+                stats = Measurements()
+                stats.reset()
+                self.assertTrue(browser.capture(setup.camera, stats).available)
+                rgba = cv.cvtColor(image, cv.COLOR_GRAY2RGBA).ravel().tolist()
+                marks = [{"id": identifier, "title": "ДТП", "x": x, "y": y, "width": 17,
+                          "height": 18, "rgba": rgba}
+                         for x, y, identifier in [(65, 45, "fixture-id-a"), (150, 95, "fixture-id-b")]]
+                browser.page.evaluate("(data) => { marks = data; paint(); }", marks)
+                args = ["traffic_parser", "--source", "live", "--live-profile", str(config), "--diagnostic-pilot",
+                        "--confirm-live-access", "локальная подмена транспорта", "--card-timeout-ms", "400"]
+                records = []
+                with (patch.object(sys, "argv", args),
+                      patch("traffic_parser.__main__.open_controller", return_value=nullcontext(browser)),
+                      patch("traffic_parser.__main__.event_store", wraps=event_store) as store,
+                      patch("traffic_parser.__main__.emit", side_effect=records.append)):
+                    self.assertEqual(main(), 0)
+                store.assert_called_once_with(":memory:")
+                self.assertEqual(len(requests), 1)
+                self.assertEqual([entry[0] for entry in browser.page.evaluate("window.cardTrace")],
+                                 ["click", "close", "click", "close"])
+            event = next(row for row in records if row["kind"] == "diagnostic_event")
+            self.assertTrue(event["card_confirmed"] and event["trfev_read"] and event["event_url_read"])
+            self.assertNotIn("trfev", event)
+            self.assertNotIn("event_url", event)
+            self.assertNotIn("fixture-id", str(records))
+            self.assertTrue(records[-1]["repeat_verified"])
+            self.assertFalse(records[-1]["state_on_disk"])
 
     def test_live_profile_configures_detector_without_changing_local_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -282,6 +345,7 @@ class YandexAdapterTests(unittest.TestCase):
             requests = intercept(browser, adapter, document=OBSERVED_DOM)
             snapshot = browser.capture(setup.camera, stats)
             self.assertTrue(snapshot.available)
+            self.assertEqual(snapshot.data_freshness, "unverified")
             self.assertAlmostEqual(snapshot.camera["device_pixel_ratio"], 1.153846, places=5)
             self.assertEqual(snapshot.camera["capture_box_css"]["x"], 420)
             self.assertEqual(snapshot.camera["capture_box_css"]["y"], 96)
@@ -293,6 +357,9 @@ class YandexAdapterTests(unittest.TestCase):
             self.assertEqual(page.locator(setup.layer_enabled_selector).count(), 0)
             self.assertEqual(page.locator(setup.ready_selector).count(), 1)
             self.assertFalse(adapter.ready(page))
+            available, camera, _ = adapter.inspect(page)
+            self.assertFalse(available)
+            self.assertTrue(camera["application_ready"])
             page.locator('[role="checkbox"]').evaluate("(el) => el.setAttribute('aria-checked', 'true')")
             page.locator(setup.flat_selector).evaluate("(el) => el.classList.add('_tilted')")
             self.assertFalse(adapter.ready(page))
@@ -333,6 +400,9 @@ class YandexAdapterTests(unittest.TestCase):
                           Path(temp) / "state.db", output=records.append)
         self.assertEqual(len(requests), 1)
         self.assertEqual((summary["new"], summary["duplicates"]), (1, 1))
+        cycles = [record for record in records if record["kind"] == "cycle"]
+        self.assertEqual([row["data_freshness"] for row in cycles], ["unverified", "unverified"])
+        self.assertTrue(all(row["application_ready"] and row["frame_available"] for row in cycles))
         event = next(row for row in records if row["kind"] == "new_event")
         self.assertEqual(event["trfev"], "fresh")
         self.assertIsNone(event["location"])
@@ -356,7 +426,66 @@ class YandexAdapterTests(unittest.TestCase):
             raise PlaywrightError("navigation aborted")
 
         with self.assertRaises(SourceHalted):
-            adapter.navigate(cancelled)
+            adapter.navigate(Mock(url="about:blank"), cancelled)
+
+    def test_http_restrictions_on_background_responses_stop_before_the_next_action(self):
+        for status in (401, 403, 429, 451):
+            with self.subTest(status=status):
+                adapter = YandexMapAdapter(profile())
+                stats = Measurements()
+                stats.reset()
+                with self.open_browser(adapter) as browser:
+                    url = "https://yandex.ru/audit-fixture"
+                    browser.context.route(url, lambda route: route.fulfill(status=status, body=""))
+                    requests = intercept(browser, adapter)
+                    self.assertTrue(browser.capture(adapter.profile.camera, stats).available)
+                    self.assertEqual(browser.page.evaluate("(url) => fetch(url).then(r => r.status)", url), status)
+                    with self.assertRaisesRegex(SourceHalted, f"HTTP {status}"):
+                        browser.read_card(80, 65, 100)
+                    with self.assertRaisesRegex(SourceHalted, f"HTTP {status}"):
+                        browser.capture(adapter.profile.camera, stats, reset=True)
+                    self.assertEqual(len(requests), 1)
+
+    def test_captcha_on_map_page_or_child_frame_halts_without_retry(self):
+        for inline in (True, False):
+            with self.subTest(inline=inline):
+                setup = replace(profile(), blocked_selector="#audit-challenge" if inline else None)
+                adapter = YandexMapAdapter(setup)
+                stats = Measurements()
+                stats.reset()
+                challenge = ('<h1 id="audit-challenge">CAPTCHA</h1>' if inline
+                             else '<iframe src="https://yandex.ru/showcaptcha"></iframe>')
+                with self.open_browser(adapter) as browser:
+                    requests = intercept(browser, adapter, document=LOCAL_DOM + challenge)
+                    with self.assertRaisesRegex(SourceHalted, "CAPTCHA"):
+                        browser.capture(setup.camera, stats)
+                    with self.assertRaisesRegex(SourceHalted, "CAPTCHA"):
+                        browser.capture(setup.camera, stats)
+                    self.assertEqual(len(requests), 1)
+
+    def test_navigation_and_card_actions_share_the_profile_interval(self):
+        adapter = YandexMapAdapter(replace(profile(), min_interval_ms=100))
+        page = Mock(url=adapter.profile.url)
+        times = []
+        now = 0.0
+
+        def pause(milliseconds):
+            nonlocal now
+            now += milliseconds / 1000
+
+        def action(*_, **__):
+            nonlocal now
+            times.append(now)
+            now += .060
+
+        page.wait_for_timeout.side_effect = pause
+        with patch("traffic_parser.yandex.time.monotonic", side_effect=lambda: now):
+            adapter.navigate(page, action)
+            adapter.perform_action(page, action)
+            adapter.perform_action(page, action)
+        self.assertEqual(len(times), 3)
+        for first, second in zip(times, times[1:]):
+            self.assertGreaterEqual(second - first + 1e-9, .160)
 
     def test_grid_moves_to_next_area_after_a_transient_error(self):
         setup = replace(profile(), grid=Bounds(39.024, 45.027, 39.035, 45.034))
@@ -411,12 +540,15 @@ class CalibrationTests(unittest.TestCase):
             [point(10, 10), point(180, 10), point(10, 120), point(180, 120)],
             [point(100, 70)], 10,
         )
-        camera = {"flat": True, "center": {"latitude": 45.03, "longitude": 39.03}, "zoom": 15,
+        camera = {"flat": True, "rotation": 0, "center": {"latitude": 45.03, "longitude": 39.03}, "zoom": 15,
                   "region": {"width": 200, "height": 140}, "viewport": {"width": 600, "height": 420},
                   "device_pixel_ratio": 2, "capture_box_css": {"x": 85, "y": 12}}
         located = calibration.locate(camera, 100, 70)
         self.assertEqual(located.accuracy, "approximate")
+        self.assertIsNone(located.accuracy_m)
         self.assertAlmostEqual(located.coordinates.latitude, point(100, 70)[2])
+        self.assertIsNone(calibration.locate(camera | {"rotation": 45}, 100, 70))
+        self.assertIsNone(calibration.locate(camera | {"rotation": None}, 100, 70))
         self.assertIsNone(calibration.locate(camera | {"zoom": 16}, 100, 70))
         self.assertIsNone(calibration.locate(camera | {"capture_box_css": {"x": 90, "y": 12}}, 100, 70))
         self.assertIsNone(calibration.locate(camera, 195, 135))

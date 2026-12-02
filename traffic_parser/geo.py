@@ -61,10 +61,10 @@ class Calibration:
         return cls(tuple(center), zoom, tuple(size), tuple(viewport), dpr, tuple(box_origin), coefficients, hull, error)
 
     def locate(self, camera, x, y):
-        center = camera["center"]
-        region, viewport = camera["region"], camera["viewport"]
-        box = camera["capture_box_css"]
-        if (not camera.get("flat") or (center["latitude"], center["longitude"]) != self.center
+        if not camera or not camera.get("flat") or camera.get("rotation") != 0:
+            return None
+        center, region, viewport, box = (camera.get(key) for key in ("center", "region", "viewport", "capture_box_css"))
+        if (not all((center, region, viewport, box)) or (center["latitude"], center["longitude"]) != self.center
                 or camera["zoom"] != self.zoom or (region["width"], region["height"]) != self.size
                 or (viewport["width"], viewport["height"]) != self.viewport
                 or camera["device_pixel_ratio"] != self.dpr
@@ -74,5 +74,4 @@ class Calibration:
         lat, lon = np.r_[np.asarray((x, y)) / self.size, 1] @ self.coefficients
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
             return None
-        return Location(None, Coordinates(float(lat), float(lon)), "calibrated_affine", "approximate",
-                        max(1, math.ceil(self.held_out_error_m)))
+        return Location(None, Coordinates(float(lat), float(lon)), "calibrated_affine", "approximate", None)

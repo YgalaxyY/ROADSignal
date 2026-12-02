@@ -3,7 +3,7 @@ url = "https://yandex.ru/maps/35/krasnodar/probki/"
 # For the pilot use the approved POC-004 light crop (17 x 18 px).
 template = ""
 refresh = "in_place"
-# Fill in from the confirmed access conditions, in milliseconds.
+# Minimum between cycles and between navigation or card actions, from confirmed access conditions.
 min_interval_ms = 0
 
 [detector]

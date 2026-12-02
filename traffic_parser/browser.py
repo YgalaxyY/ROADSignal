@@ -37,6 +37,8 @@ class ViewSnapshot:
     error: str | None = None
     observed_at: str | None = None
     source_state: str = "unavailable"
+    application_ready: bool | None = None
+    data_freshness: str = "not_applicable"
 
 
 class BrowserController:
@@ -56,33 +58,49 @@ class BrowserController:
         self.reload_required = False
 
     def capture(self, patch, timings, reset=False):
+        application_ready = None
+        check_access = getattr(self.adapter, "check_access", None)
+        data_freshness = getattr(self.adapter, "data_freshness", "not_applicable")
         try:
             if reset or self.reload_required or self.page is None or self.page.is_closed():
                 timings.measure("navigation", self.reset)
             timings.measure("set_view", self.adapter.set_view, self.page, patch)
             timings.measure("readiness", self.adapter.wait_ready, self.page, self.timeout_ms)
+            application_ready = True
             available, camera, view = timings.measure("camera", self.adapter.inspect, self.page)
+            application_ready = camera.get("application_ready", application_ready)
             camera["url"] = self.page.url
             png = None
             if available or self.diagnostics:
                 timings.measure("geometry", self.region.scroll_into_view_if_needed, timeout=self.timeout_ms)
                 box = timings.measure("geometry", self.region.bounding_box, timeout=self.timeout_ms)
                 if box is None:
-                    return ViewSnapshot(False, camera, view, error="MapRegionHidden", source_state="error")
+                    return ViewSnapshot(False, camera, view, error="MapRegionHidden", source_state="error",
+                                        application_ready=application_ready, data_freshness=data_freshness)
                 camera["capture_box_css"] = box
                 png = timings.measure("capture", self.region.screenshot, scale="css", timeout=self.timeout_ms)
+            if check_access is not None:
+                check_access(self.page)
             captured = datetime.now(timezone.utc).isoformat() if available else None
             return ViewSnapshot(available, camera, view, png, observed_at=captured,
-                                source_state="ready" if available else "unavailable")
+                                source_state="ready" if available else "unavailable",
+                                application_ready=application_ready, data_freshness=data_freshness)
         except PlaywrightError as error:
+            if check_access is not None and self.page is not None and self.page.url != "about:blank":
+                check_access(self.page)
+                with suppress(PlaywrightError):
+                    application_ready = self.adapter.application_ready(self.page)
             self.reload_required = True
             png = None
             if self.diagnostics and self.page is not None and not self.page.is_closed():
                 with suppress(PlaywrightError):
                     png = timings.measure("capture_error", self.page.screenshot, scale="css", timeout=self.timeout_ms)
+                if check_access is not None and self.page.url != "about:blank":
+                    check_access(self.page)
             name = type(error).__name__
             return ViewSnapshot(False, png=png, error=name,
-                                source_state="loading" if name == "TimeoutError" else "error")
+                                source_state="loading" if name == "TimeoutError" else "error",
+                                application_ready=application_ready, data_freshness=data_freshness)
 
     def read_card(self, x, y, timeout_ms):
         return self.adapter.read_card(self.page, self.region, x, y, timeout_ms)

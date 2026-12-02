@@ -18,6 +18,8 @@ from .live_profile import HOST, ROUTES, Camera, LivePermit
 
 
 CARD_ERROR = {"status": "card_error", "trfev": None, "card": None}
+ACCESS_STATUSES = {401, 403, 407, 429, 451}
+CHALLENGE_PATHS = {"captcha", "showcaptcha", "checkcaptcha"}
 
 
 def camera_from_url(url):
@@ -40,15 +42,17 @@ def matches_camera(actual, expected):
 
 
 class FreshCardReader:
-    def __init__(self, close_selector, check_access):
+    def __init__(self, close_selector, check_access, perform_action):
         self.close_selector = close_selector
         self.check_access = check_access
+        self.perform_action = perform_action
 
     def clear(self, page, timeout_ms):
         self.check_access(page)
         balloon = page.locator(BALLOON)
         if balloon.count():
-            page.locator(self.close_selector).filter(visible=True).click(timeout=timeout_ms)
+            close = page.locator(self.close_selector).filter(visible=True)
+            self.perform_action(page, close.click, timeout=timeout_ms)
         balloon.wait_for(state="hidden", timeout=timeout_ms)
         page.wait_for_function("() => !new URL(location.href).searchParams.has('trfev')", timeout=timeout_ms)
         self.check_access(page)
@@ -87,13 +91,16 @@ class FreshCardReader:
 
 
 class YandexMapAdapter:
+    data_freshness = "unverified"
+
     def __init__(self, profile):
         self.profile = profile
         self.permit = None
         self.blocked = False
-        self.last_navigation = None
+        self.halt_reason = None
+        self.last_action = None
         self.target = profile.camera
-        self.card_reader = FreshCardReader(profile.close_selector, self.check_access)
+        self.card_reader = FreshCardReader(profile.close_selector, self.check_access, self.perform_action)
 
     def validate_permit(self, permit):
         if not isinstance(permit, LivePermit) or permit.url != self.profile.url or not permit.basis.strip():
@@ -105,67 +112,106 @@ class YandexMapAdapter:
         parts = urlsplit(url)
         return parts.scheme == "https" and parts.netloc == HOST and parts.path.rstrip("/") in ROUTES
 
+    def halt(self, reason):
+        if not self.blocked:
+            self.blocked = True
+            self.halt_reason = reason
+
+    def check_halted(self):
+        if self.blocked:
+            raise SourceHalted(self.halt_reason or "Автоматический доступ остановлен после ограничения.")
+
     def configure_context(self, context):
         def guard(route):
             request = route.request
-            if request.is_navigation_request() and not self.allowed_page(request.url):
+            if request.is_navigation_request() and CHALLENGE_PATHS.intersection(
+                urlsplit(request.url).path.lower().split("/")
+            ):
+                self.halt("Карта открыла страницу CAPTCHA. Автоматический доступ остановлен.")
+            if not self.blocked and request.is_navigation_request() and not self.allowed_page(request.url):
                 try:
                     main_frame = request.frame.parent_frame is None
                 except PlaywrightError:
                     main_frame = True
                 if main_frame:
-                    self.blocked = True
-                    route.abort()
-                    return
-            route.continue_()
+                    self.halt("Карта перенаправила страницу за пределы разрешённого адреса.")
+            if self.blocked:
+                route.abort()
+            else:
+                route.fallback()
+
+        def on_response(response):
+            if response.status in ACCESS_STATUSES:
+                self.halt(f"Ограничение доступа HTTP {response.status}. Повторы остановлены.")
 
         context.route("**/*", guard)
+        context.on("response", on_response)
 
     def check_access(self, page):
+        self.check_halted()
         selector = self.profile.blocked_selector
-        if (self.blocked or not self.allowed_page(page.url)
-                or (selector and page.locator(selector).filter(visible=True).count())):
-            self.blocked = True
-            raise SourceHalted("Карта перенаправила страницу или показала ограничение. Автоматический доступ остановлен.")
+        if not self.allowed_page(page.url):
+            self.halt("Карта перенаправила страницу за пределы разрешённого адреса.")
+        elif selector and page.locator(selector).filter(visible=True).count():
+            self.halt("Карта показала CAPTCHA или другое явное ограничение.")
+        self.check_halted()
 
     def open(self, page, timeout_ms):
         return page.locator(self.profile.map_selector)
 
-    def navigate(self, operation, *args):
-        if self.last_navigation is not None:
-            remaining = self.profile.min_interval_ms / 1000 - (time.monotonic() - self.last_navigation)
+    def perform_action(self, page, operation, *args, **kwargs):
+        self.check_halted()
+        if self.last_action is not None:
+            remaining = self.profile.min_interval_ms / 1000 - (time.monotonic() - self.last_action)
             if remaining > 0:
-                time.sleep(remaining)
-        self.last_navigation = time.monotonic()
+                page.wait_for_timeout(math.ceil(remaining * 1000))
+        self.check_halted()
+        if page.url != "about:blank":
+            self.check_access(page)
         try:
-            return operation(*args, wait_until="domcontentloaded")
+            return operation(*args, **kwargs)
+        finally:
+            self.last_action = time.monotonic()
+
+    def navigate(self, page, operation, *args):
+        try:
+            return self.perform_action(page, operation, *args, wait_until="domcontentloaded")
         except PlaywrightError:
-            if self.blocked:
-                raise SourceHalted("Остановка после перенаправления за пределы разрешённой карты.") from None
+            self.check_halted()
             raise
 
     def set_view(self, page, camera):
-        if self.permit is None or self.blocked:
-            raise SourceHalted("Автоматизированный доступ не разрешён или остановлен.")
+        self.check_halted()
+        if self.permit is None:
+            raise SourceHalted("Автоматизированный доступ не разрешён.")
         self.target = camera
         if page.url != "about:blank":
             self.check_access(page)
         current = camera_from_url(page.url)
         if matches_camera(current, camera) and not trfev_from_url(page.url):
-            response = self.navigate(page.reload) if self.profile.refresh == "reload" else None
+            response = self.navigate(page, page.reload) if self.profile.refresh == "reload" else None
         else:
             query = urlencode({"ll": f"{camera.longitude:.8f},{camera.latitude:.8f}", "z": camera.zoom})
-            response = self.navigate(page.goto, f"{self.profile.url}?{query}")
+            response = self.navigate(page, page.goto, f"{self.profile.url}?{query}")
+        if response and response.status in ACCESS_STATUSES:
+            self.halt(f"Ограничение доступа HTTP {response.status}. Повторы остановлены.")
         self.check_access(page)
-        if response and response.status in (401, 403, 429, 451):
-            self.blocked = True
-            raise SourceHalted(f"Ограничение доступа HTTP {response.status}. Повторы остановлены.")
         if response and response.status >= 400:
             raise PlaywrightError(f"Карта недоступна. HTTP {response.status}.")
 
+    @staticmethod
+    def visible_once(page, selector):
+        return page.locator(selector).filter(visible=True).count() == 1
+
+    def application_ready(self, page):
+        return self.visible_once(page, self.profile.ready_selector)
+
+    def view_controls(self, page):
+        return (self.visible_once(page, self.profile.layer_enabled_selector),
+                self.visible_once(page, self.profile.flat_selector))
+
     def ready(self, page):
-        selectors = (self.profile.ready_selector, self.profile.layer_enabled_selector, self.profile.flat_selector)
-        return all(page.locator(selector).filter(visible=True).count() == 1 for selector in selectors)
+        return self.application_ready(page) and all(self.view_controls(page))
 
     def wait_ready(self, page, timeout_ms):
         self.check_access(page)
@@ -180,13 +226,16 @@ class YandexMapAdapter:
         current = camera_from_url(page.url)
         viewport = page.viewport_size
         box = page.locator(self.profile.map_selector).bounding_box()
-        available = matches_camera(current, self.target) and bool(box and viewport) and self.ready(page)
+        ready = self.application_ready(page)
+        layer_enabled, flat = self.view_controls(page)
+        available = matches_camera(current, self.target) and bool(box and viewport) and ready and layer_enabled and flat
         camera = {
             "center": {"latitude": current.latitude, "longitude": current.longitude} if current else None,
             "zoom": current.zoom if current else None, "viewport": viewport,
             "region": {"width": round(box["width"]), "height": round(box["height"])} if box else None,
             "device_pixel_ratio": page.evaluate("() => window.devicePixelRatio"),
-            "flat": available,
+            "application_ready": ready, "layer_enabled": layer_enabled,
+            "flat": flat, "rotation": None,
             "readiness": "ready" if available else "camera_or_layer_unverified",
         }
         return available, camera, current
@@ -202,7 +251,7 @@ class YandexMapAdapter:
                 raise ValueError("Точка перекрыта элементом вне карты.")
             page.mouse.click(*point)
 
-        return self.card_reader.read(page, click, timeout_ms)
+        return self.card_reader.read(page, lambda: self.perform_action(page, click), timeout_ms)
 
 
 class YandexMapsSource:
@@ -264,6 +313,7 @@ class YandexMapsSource:
 
         yield Frame(self.area_id, self.name, image, read_card, locate, observation={
             "observed_at": self.snapshot.observed_at, "area_id": self.area_id, "origin": "live",
+            "data_freshness": self.snapshot.data_freshness,
         })
 
     def read_overview(self, overview, x, y):

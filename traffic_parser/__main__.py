@@ -1,4 +1,4 @@
-"""Monitor one viewport of the existing, network-isolated local test scene."""
+"""Run ROADSignal on a local source or an authorized Yandex Maps profile."""
 
 import argparse
 import json
@@ -79,7 +79,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
     summary = {"kind": "summary", "source": source.name, "cycles": 0, "new": 0,
                "duplicates": 0, "unavailable": 0, "read_errors": 0, "delivery_errors": 0,
                "candidates": 0, "confirmed": 0, "started_at": utc_now(), "last_success_at": None,
-               "last_successful_frame_at": None, "consecutive_unavailable": 0, "startup_ms": startup_ms}
+               "last_successful_frame_at": None, "consecutive_unavailable": 0, "consecutive_read_failures": 0,
+               "consecutive_failed_cycles": 0, "startup_ms": startup_ms}
     measurements = defaultdict(lambda: deque(maxlen=256))
 
     def detect(image):
@@ -92,17 +93,27 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
         def publish(event):
             timings.measure("terminal", output, {"kind": "new_event", "source": source.name, **event})
 
+        retry_delay = 0.0
+
         def wait(seconds):
-            failures = summary["consecutive_unavailable"]
-            time.sleep(max(seconds, min(8, 0.25 * 2 ** min(failures, 5))) if failures else seconds)
+            nonlocal retry_delay
+            delay = max(seconds, retry_delay)
+            retry_delay = 0.0
+            time.sleep(delay)
 
         processor = Processor(detect, state, publish, bounds, measure=timings.measure)
         for cycle, name, result in monitor(source, processor, cycle_config, sleep=wait):
-            status = "events" if result["events"] else "empty"
+            snapshot = source.snapshot
+            candidate_count = len(source.candidates)
+            read_failed = result["available"] and 0 < result["read_errors"] == candidate_count
             if not result["available"]:
                 status = "unavailable"
+            elif read_failed:
+                status = "read_error"
             elif result["read_errors"] or result["delivery_errors"]:
-                status = "degraded" if result["events"] else "read_error"
+                status = "degraded"
+            else:
+                status = "events" if result["events"] else "empty"
             timings.measure("sqlite", state.record_area, source.area_id, status)
             if output_directory is not None and cycle <= diagnostic_limit:
                 timings.measure("diagnostics", diagnostics, output_directory, cycle, source.snapshot, source.candidates)
@@ -114,11 +125,16 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             if status in ("empty", "events"):
                 summary["last_success_at"] = utc_now()
             summary["consecutive_unavailable"] = 0 if result["available"] else summary["consecutive_unavailable"] + 1
+            summary["consecutive_read_failures"] = summary["consecutive_read_failures"] + 1 if read_failed else 0
+            failed = status in ("unavailable", "read_error")
+            summary["consecutive_failed_cycles"] = summary["consecutive_failed_cycles"] + 1 if failed else 0
+            summary["data_freshness"] = snapshot.data_freshness
             output({
                 "kind": "cycle", "source": source.name, "cycle": cycle, "frame": name, "status": status,
                 "area_id": source.area_id, "observed_at": source.snapshot.observed_at,
-                "source_state": "degraded" if status in ("degraded", "read_error") else source.snapshot.source_state,
-                "camera": source.snapshot.camera, "source_error": source.snapshot.error,
+                "source_state": snapshot.source_state, "frame_available": result["available"],
+                "application_ready": snapshot.application_ready, "data_freshness": snapshot.data_freshness,
+                "camera": snapshot.camera, "source_error": snapshot.error,
                 "candidates": [asdict(hit) for hit in source.candidates], "rejected": source.rejected,
                 "detail_checks": getattr(source, "detail_checks", 0),
                 "confirmed": len(result["events"]), "new": len(result["notified"]),
@@ -126,19 +142,31 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 "read_errors": result["read_errors"], "delivery_errors": result["delivery_errors"],
                 "last_success_at": summary["last_success_at"],
                 "consecutive_unavailable": summary["consecutive_unavailable"],
+                "consecutive_read_failures": summary["consecutive_read_failures"],
+                "consecutive_failed_cycles": summary["consecutive_failed_cycles"],
                 "ms": ms,
             })
             summary["cycles"] += 1
             summary["new"] += len(result["notified"])
             summary["duplicates"] += len(result["duplicates"])
             summary["unavailable"] += not result["available"]
-            summary["candidates"] += len(source.candidates)
+            summary["candidates"] += candidate_count
             summary["confirmed"] += len(result["events"])
             for key in ("read_errors", "delivery_errors"):
                 summary[key] += result[key]
-            if summary["consecutive_unavailable"] >= max_errors:
-                summary["stop_reason"] = "source_unavailable"
+            if summary["consecutive_failed_cycles"] >= max_errors:
+                if summary["consecutive_read_failures"] >= max_errors:
+                    summary["stop_reason"] = "card_read_failed"
+                elif summary["consecutive_unavailable"] >= max_errors:
+                    summary["stop_reason"] = "source_unavailable"
+                else:
+                    summary["stop_reason"] = "processing_failed"
                 break
+            if failed and (cycle_config.cycles is None or cycle < cycle_config.cycles):
+                retry_delay = min(8, 0.25 * 2 ** min(summary["consecutive_failed_cycles"], 5))
+                # monitor() skips the interval entirely when configured for immediate local cycles.
+                if not cycle_config.interval_ms:
+                    wait(0)
     summary["performance_ms"] = {}
     for stage, samples in measurements.items():
         ordered = sorted(samples)
@@ -149,6 +177,33 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
         }
     output(summary)
     return summary
+
+
+def run_diagnostic_pilot(source, detector, cycle_config, state_path, output_directory, output, **options):
+    def report(record):
+        if record["kind"] == "new_event":
+            output({
+                "kind": "diagnostic_event", "source": source.name,
+                "card_confirmed": record["confirmed"], "trfev_read": bool(record["trfev"]),
+                "fields_present": [key for key, value in record["card"].items() if value is not None],
+                "location_read": record["location"] is not None, "event_url_read": bool(record.get("event_url")),
+            })
+        elif record["kind"] == "cycle" and record["camera"] is not None:
+            output({**record, "camera": {key: value for key, value in record["camera"].items() if key != "url"}})
+        else:
+            output(record)
+
+    # The detector returns candidates in descending score order. Read at most one card per cycle.
+    summary = run(source, lambda image: detector(image)[:1], cycle_config,
+                  state_path if state_path is not None else ":memory:", output_directory, report, **options)
+    verified = (summary["cycles"] == 2 and summary["new"] == summary["duplicates"] == 1
+                and not (summary["read_errors"] or summary["delivery_errors"] or summary.get("stop_reason")))
+    output({
+        "kind": "diagnostic_result", "source": source.name, "repeat_verified": verified,
+        "reason": (None if verified else summary.get("stop_reason") or "same_accident_not_confirmed_twice"),
+        "state_on_disk": state_path is not None, "images_on_disk": output_directory is not None,
+    })
+    return int(not verified)
 
 
 def prepare_pilot(state_path, steps, resume):
@@ -181,6 +236,8 @@ def main():
     parser.add_argument("--source", choices=("local", "replay", "live"), default="local")
     parser.add_argument("--live-profile", type=Path)
     parser.add_argument("--confirm-live-access", metavar="BASIS")
+    parser.add_argument("--diagnostic-pilot", action="store_true",
+                        help="два наблюдения одной области Яндекс Карт с одним кликом по кандидату за цикл")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--replay-speed", type=float, default=0)
     parser.add_argument("--state", type=Path)
@@ -200,7 +257,8 @@ def main():
     parser.add_argument("--scale", type=float, action="append")
     parser.add_argument("--diagnostics", type=Path)
     parser.add_argument("--diagnostic-limit", type=int, default=40)
-    parser.add_argument("--max-source-errors", type=int, default=5)
+    parser.add_argument("--max-source-errors", type=int, default=5,
+                        help="предел последовательных циклов без кадра или без успешно прочитанной карточки")
     parser.add_argument("--format", choices=("json", "text"), default="json")
     parser.add_argument("--log-level", choices=("ERROR", "WARNING", "INFO"), default="ERROR")
     parser.add_argument("--check-config", action="store_true")
@@ -216,6 +274,9 @@ def main():
         started = time.perf_counter()
         logging.basicConfig(level=args.log_level)
         live = args.source == "live"
+        pilot = args.diagnostic_pilot
+        if pilot and not live:
+            raise ValueError("--diagnostic-pilot применяется только с --source live.")
         if live and (args.live_profile is None or (not args.check_config and not args.confirm_live_access)):
             raise ValueError("LIVE отключён. Нужны профиль карты и подтверждение допустимого режима доступа.")
         if live and args.plan:
@@ -241,6 +302,10 @@ def main():
             if args.manifest or args.pilot or args.resume or args.plan:
                 raise ValueError("Для LIVE используются камера и сетка профиля. Локальные сценарии неприменимы.")
             profile = LiveProfile.load(args.live_profile)
+            if pilot and (profile.grid is not None or profile.refresh != "in_place" or args.two_level
+                          or args.continuous or args.cycles not in (None, 2) or args.theme != "light"
+                          or bounds is not None):
+                raise ValueError("Диагностическому пилоту нужны два цикла одного светлого вида с refresh = in_place.")
             if not args.check_config:
                 permit = profile.authorize(args.confirm_live_access)
             if args.two_level and (profile.detail_zoom is None or not profile.calibrations):
@@ -274,29 +339,45 @@ def main():
         if live and interval_ms < profile.min_interval_ms:
             raise ValueError("Интервал цикла ниже согласованного минимума профиля.")
         cycle_config = CycleConfig(cycles, interval_ms)
-        mode = "yandex_live" if live else replay_source.source if replay_source is not None else "local_pilot" if args.pilot else "local_canvas"
-        state_path = args.state or Path({"local_canvas": "parser-demo.db", "local_pilot": "parser-pilot.db"}.get(mode, f"parser-{mode}.db"))
+        mode = ("yandex_diagnostic" if pilot else "yandex_live" if live else replay_source.source
+                if replay_source is not None else "local_pilot" if args.pilot else "local_canvas")
+        state_path = args.state
+        if state_path is None and not pilot:
+            state_path = Path({"local_canvas": "parser-demo.db", "local_pilot": "parser-pilot.db"}
+                              .get(mode, f"parser-{mode}.db"))
+        if pilot and any(path.exists() for path in (state_path, args.diagnostics) if path is not None):
+            raise ValueError("Для диагностического пилота выберите новый файл состояния и новый каталог снимков.")
         if args.check_config:
-            if not state_path.parent.is_dir():
+            if state_path is not None and not state_path.parent.is_dir():
                 raise ValueError("Папка для SQLite не существует.")
             if replay_source is not None:
                 for _ in replay_source.frames():
                     pass
-            emit({"kind": "config", "source": mode, "valid": True, "state": str(state_path),
+            emit({"kind": "config", "source": mode, "valid": True, "state": str(state_path or ":memory:"),
                   "threshold": config.threshold, "scales": config.scales, "cycles": cycles,
                   **({"network_used": False, "profile": str(args.live_profile)} if live else {})})
             return 0
         output = emit_text if args.format == "text" else emit
         options = {"bounds": (bounds or PILOT) if args.pilot else bounds,
-                   "max_errors": args.max_source_errors, "diagnostic_limit": args.diagnostic_limit}
+                   "max_errors": 1 if pilot else args.max_source_errors, "diagnostic_limit": args.diagnostic_limit}
         if replay_source is not None:
             source = RecordedSource(replay_source, bool(args.diagnostics))
             summary = run(source, detector, cycle_config, state_path, args.diagnostics, output, **options)
         elif live:
+            if pilot:
+                if state_path is not None:
+                    with state_path.open("xb"):
+                        pass
+                if args.diagnostics is not None:
+                    args.diagnostics.mkdir(parents=True, exist_ok=False)
             with open_controller(args.channel, args.width, args.height, args.timeout_ms, bool(args.diagnostics),
                                  headless=not args.headed, theme=args.theme, adapter=YandexMapAdapter(profile),
                                  live_permit=permit) as ctl:
                 source = YandexMapsSource(ctl, profile, args.card_timeout_ms, detector if args.two_level else None)
+                if pilot:
+                    source.name = mode
+                    return run_diagnostic_pilot(source, detector, cycle_config, state_path, args.diagnostics,
+                                                output, **options)
                 summary = run(source, detector, cycle_config, state_path, args.diagnostics, output,
                               startup_ms=round((time.perf_counter() - started) * 1000, 2), **options)
         else:
