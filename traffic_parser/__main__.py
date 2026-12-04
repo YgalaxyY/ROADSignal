@@ -124,7 +124,10 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             nonlocal retry_delay
             delay = max(seconds, retry_delay)
             retry_delay = 0.0
-            sleep(delay)
+            if isinstance(source, YandexMapsSource):
+                source.wait_between_views(delay, stop_event)
+            else:
+                sleep(delay)
 
         processor = Processor(detect, state, publish, bounds, measure=timings.measure)
         for cycle, name, result in monitor(source, processor, cycle_config, sleep=wait, stop_event=stop_event):

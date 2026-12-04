@@ -132,7 +132,8 @@ class BrowserController:
         if self.reload_required or self.page is None or self.page.is_closed():
             return False
         available, camera, view = self.adapter.inspect(self.page)
-        if not (available and view == snapshot.view and camera["viewport"] == snapshot.camera["viewport"]):
+        if not (available and view == snapshot.view and camera["viewport"] == snapshot.camera["viewport"]
+                and camera.get("flat") == snapshot.camera.get("flat")):
             return False
         box = self.region.bounding_box(timeout=self.timeout_ms)
         expected = snapshot.camera.get("capture_box_css")

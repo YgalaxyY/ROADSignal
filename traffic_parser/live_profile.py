@@ -15,12 +15,18 @@ from .geo import Calibration
 ROUTES = {"/maps/35/krasnodar/probki", "/maps/35/krasnodar/traffic"}
 HOST = "yandex.ru"
 PUBLIC_MAP_HOSTS = {HOST, "yandex.com"}
+REGIONAL_MAP_HOST = "yandex.com.tr"
+REGIONAL_TRAFFIC_ROUTE = "/maps/35/krasnodar/trafik"
 # Local pacing for a one-page browser check. It is not a service limit.
 VIEW_MIN_INTERVAL_MS = 15_000
 
 
 def is_krasnodar_traffic_page(parts: SplitResult) -> bool:
-    return parts.scheme == "https" and parts.netloc in PUBLIC_MAP_HOSTS and parts.path.rstrip("/") in ROUTES
+    path = parts.path.rstrip("/")
+    return parts.scheme == "https" and (
+        (parts.netloc in PUBLIC_MAP_HOSTS and path in ROUTES)
+        or (parts.netloc == REGIONAL_MAP_HOST and path == REGIONAL_TRAFFIC_ROUTE)
+    )
 
 
 @dataclass(frozen=True)
@@ -99,7 +105,7 @@ class LiveProfile:
         url = raw["url"]
         parts = urlsplit(url)
         if not is_krasnodar_traffic_page(parts) or parts.query or parts.fragment:
-            raise ValueError("Укажите базовый HTTPS URL дорожного слоя Краснодара на yandex.ru или yandex.com без параметров.")
+            raise ValueError("Укажите поддерживаемый базовый HTTPS URL дорожного слоя Краснодара без параметров.")
         selectors = raw["selectors"]
         if not isinstance(selectors, dict):
             raise ValueError("Селекторы должны быть таблицей TOML.")

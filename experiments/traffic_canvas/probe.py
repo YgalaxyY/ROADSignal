@@ -25,7 +25,7 @@ else:
 ROOT = Path(__file__).resolve().parent
 BALLOON = ".traffic-road-event-balloon:visible"
 FIELD = ".traffic-road-event-content-view__"
-ACCIDENT_TITLES = {"дтп", "accident"}
+ACCIDENT_TITLES = {"дтп", "accident", "kaza", "trafik kazası"}
 COORDINATE_PAIR = re.compile(r"\(\s*([+-]?\d{1,3}\.\d+)\s*,\s*([+-]?\d{1,3}\.\d+)\s*\)")
 MULTI_SCALES = (0.75, 0.875, 1.0, 1.125, 1.25, 1.5)
 

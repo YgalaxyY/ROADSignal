@@ -25,15 +25,16 @@ from experiments.traffic_canvas.probe import (
 )
 
 from .browser import Measurements, NavigationHTTPError, click_point, network_error_code
-from .live_profile import PUBLIC_MAP_HOSTS, ROUTES, Camera, LivePermit, is_krasnodar_traffic_page
+from .live_profile import (
+    PUBLIC_MAP_HOSTS, REGIONAL_MAP_HOST, REGIONAL_TRAFFIC_ROUTE, ROUTES, Camera, LivePermit,
+    is_krasnodar_traffic_page,
+)
 
 
 CARD_ERROR = {"status": "card_error", "trfev": None, "card": None}
 ACCESS_STATUSES = {401, 403, 407, 429, 451}
 CHALLENGE_PATHS = {"captcha", "showcaptcha", "checkcaptcha"}
-PAGE_CHECK_REDIRECT_HOST = "yandex.com.tr"
-PAGE_CHECK_REGIONAL_ROUTE = "/maps/35/krasnodar/trafik"
-SOURCE_DOMAINS = PUBLIC_MAP_HOSTS | {PAGE_CHECK_REDIRECT_HOST, "yandex.net", "yastatic.net"}
+SOURCE_DOMAINS = PUBLIC_MAP_HOSTS | {REGIONAL_MAP_HOST, "yandex.net", "yastatic.net"}
 LOG = logging.getLogger(__name__)
 
 
@@ -49,7 +50,7 @@ def is_main_document(request):
 def network_location(url):
     parts = urlsplit(url)
     path = parts.path.rstrip("/")
-    known_path = path in ROUTES or path == PAGE_CHECK_REGIONAL_ROUTE
+    known_path = path in ROUTES or path == REGIONAL_TRAFFIC_ROUTE
     return {"host": parts.hostname, "map_path": path if known_path else None}
 
 
@@ -208,11 +209,10 @@ class YandexMapAdapter:
         parts = urlsplit(url)
         if is_krasnodar_traffic_page(parts) or self.marker_place_point(url) is not None:
             return True
-        # The page check may follow the official regional redirect and its localized route.
-        regional_routes = {urlsplit(self.profile.url).path.rstrip("/"), PAGE_CHECK_REGIONAL_ROUTE}
-        return (self.permit is not None and self.permit.view_only and parts.scheme == "https"
-                and parts.netloc == PAGE_CHECK_REDIRECT_HOST
-                and parts.path.rstrip("/") in regional_routes)
+        # The service first redirects to the regional host, then localizes the same map's path.
+        return (self.permit is not None and parts.scheme == "https"
+                and parts.netloc == REGIONAL_MAP_HOST
+                and parts.path.rstrip("/") == urlsplit(self.profile.url).path.rstrip("/"))
 
     def halt(self, reason, *, access_restriction=None):
         if not self.blocked:
@@ -415,19 +415,40 @@ class YandexMapAdapter:
     def application_ready(self, page):
         return self.visible_once(page, self.profile.ready_selector)
 
+    def layer_control(self, page, selector, *, enabled):
+        control = page.locator(selector)
+        if urlsplit(page.url).netloc == REGIONAL_MAP_HOST:
+            checked = "true" if enabled else "false"
+            regional = page.locator(f'[role="checkbox"][aria-checked="{checked}"]').filter(
+                has_text=re.compile(r"^\s*Yol uyarıları\s*$"),
+            )
+            control = control.or_(regional)
+        return control.filter(visible=True)
+
     def view_controls(self, page):
-        return (self.visible_once(page, self.profile.layer_enabled_selector),
+        return (self.layer_control(page, self.profile.layer_enabled_selector, enabled=True).count() == 1,
                 self.visible_once(page, self.profile.flat_selector))
 
+    def usable_view_mode(self, page, flat):
+        if flat:
+            return True
+        # This fixed view only uses pixels from the same capture and verifies the event ID.
+        return (urlsplit(page.url).netloc == REGIONAL_MAP_HOST and self.profile.grid is None
+                and not self.profile.calibrations and self.profile.verified_window is None
+                and page.locator(".map-tilt-rotate-control__tilt").count() == 0)
+
     def ready(self, page):
-        return self.application_ready(page) and all(self.view_controls(page))
+        if not self.application_ready(page):
+            return False
+        enabled, flat = self.view_controls(page)
+        return enabled and self.usable_view_mode(page, flat)
 
     def wait_layer_enabled(self, page, timeout_ms):
         self.check_access(page)
         try:
-            enabled = page.locator(self.profile.layer_enabled_selector).filter(visible=True)
+            enabled = self.layer_control(page, self.profile.layer_enabled_selector, enabled=True)
             if self.profile.layer_disabled_selector and not enabled.count():
-                disabled = page.locator(self.profile.layer_disabled_selector).filter(visible=True)
+                disabled = self.layer_control(page, self.profile.layer_disabled_selector, enabled=False)
                 enabled.or_(disabled).first.wait_for(state="visible", timeout=timeout_ms)
                 if not enabled.count() and disabled.count() == 1:
                     self.perform_action(page, disabled.click, timeout=timeout_ms)
@@ -441,7 +462,8 @@ class YandexMapAdapter:
         try:
             page.locator(self.profile.ready_selector).wait_for(state="visible", timeout=timeout_ms)
             self.wait_layer_enabled(page, timeout_ms)
-            page.locator(self.profile.flat_selector).wait_for(state="visible", timeout=timeout_ms)
+            if not self.usable_view_mode(page, self.visible_once(page, self.profile.flat_selector)):
+                page.locator(self.profile.flat_selector).wait_for(state="visible", timeout=timeout_ms)
         finally:
             self.check_access(page)
 
@@ -452,7 +474,8 @@ class YandexMapAdapter:
         box = page.locator(self.profile.map_selector).bounding_box()
         ready = self.application_ready(page)
         layer_enabled, flat = self.view_controls(page)
-        available = matches_camera(current, self.target) and bool(box and viewport) and ready and layer_enabled and flat
+        available = (matches_camera(current, self.target) and bool(box and viewport) and ready
+                     and layer_enabled and self.usable_view_mode(page, flat))
         camera = {
             "center": {"latitude": current.latitude, "longitude": current.longitude} if current else None,
             "zoom": current.zoom if current else None, "viewport": viewport,
@@ -475,7 +498,7 @@ class YandexMapAdapter:
         self.require_event_access()
         if not self.profile.lookup_marker_location:
             return None
-        menu = page.get_by_role("menuitem", name=re.compile(r"^(What's here\?|Что здесь\?)$", re.I))
+        menu = page.get_by_role("menuitem", name=re.compile(r"^(What's here\?|Что здесь\?|Burada ne var\??)$", re.I))
         if menu.filter(visible=True).count():
             return None
 
@@ -580,6 +603,26 @@ class YandexMapsSource:
         self.grid_size = None
         self.coverage_ids = set()
 
+    def wait_between_views(self, seconds, stop_event):
+        page = self.controller.page
+        if page is None or page.is_closed():
+            if stop_event is None:
+                time.sleep(seconds)
+            else:
+                stop_event.wait(seconds)
+            return
+
+        deadline = time.monotonic() + seconds
+        while (remaining := deadline - time.monotonic()) > 0 and not (stop_event and stop_event.is_set()):
+            try:
+                page.wait_for_timeout(min(remaining, 1.0) * 1000)
+            except PlaywrightError:
+                self.controller.adapter.check_halted()
+                if not page.is_closed():
+                    raise
+                return
+            self.controller.adapter.check_halted()
+
     def locate(self, snapshot, x, y):
         for calibration in self.profile.calibrations:
             if point := calibration.locate(snapshot.camera, x, y):
@@ -647,11 +690,15 @@ class YandexMapsSource:
                 raise restriction
             if reply["status"] != "ok" or reply["trfev"] != identifier or reply.get("view_invalidated"):
                 return MarkerDetails(location)
+            LOG.info("marker_detail_confirmed zoom=%g", detail.view.zoom)
             if self.profile.attach_map_preview:
                 with suppress(cv.error):
                     preview = encode_map_preview(detail.png, hit)
             if refine_location:
-                location = self.lookup_at_view(detail, hit.x, hit.y) or location
+                refined = self.lookup_at_view(detail, hit.x, hit.y)
+                if refined is not None:
+                    LOG.info("marker_location_resolved zoom=%g method=%s", detail.view.zoom, refined.method)
+                    location = refined
             return MarkerDetails(location, preview)
         except LocationLookupHalted as error:
             raise LocationLookupHalted(str(error), error.location, preview) from error
