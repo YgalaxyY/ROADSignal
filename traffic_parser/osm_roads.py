@@ -95,7 +95,7 @@ class OsmRoads:
         north_per_degree = scale * (1 - WGS84_ECCENTRICITY_SQUARED) / denominator ** 3
         limit_squared = radius_m ** 2
 
-        def segment_near(segment):
+        def segment_distance_squared(segment):
             (lat_a, lon_a), (lat_b, lon_b) = segment
             x = (lon_a - longitude) * east_per_degree
             y = (lat_a - latitude) * north_per_degree
@@ -103,23 +103,38 @@ class OsmRoads:
             dy = (lat_b - lat_a) * north_per_degree
             length_squared = dx * dx + dy * dy
             position = max(0.0, min(1.0, -(x * dx + y * dy) / length_squared)) if length_squared else 0.0
-            return (x + position * dx) ** 2 + (y + position * dy) ** 2 <= limit_squared
+            return (x + position * dx) ** 2 + (y + position * dy) ** 2
 
-        nearby = [road for road in self._roads if any(segment_near(segment) for segment in road.segments)]
-        names = {road.name.casefold(): road.name for road in nearby}
-        if len(names) == 1:
-            return next(iter(names.values()))
-        if len(names) != 2:
+        nearby = []
+        for road in self._roads:
+            distance_squared = min(segment_distance_squared(segment) for segment in road.segments)
+            if distance_squared <= limit_squared:
+                nearby.append((distance_squared, road))
+
+        nearest_by_name = {}
+        for distance_squared, road in sorted(nearby, key=lambda item: item[0]):
+            nearest_by_name.setdefault(road.name.casefold(), (math.sqrt(distance_squared), road.name))
+        if not nearest_by_name:
             return None
+        if len(nearest_by_name) == 1:
+            return next(iter(nearest_by_name.values()))[1]
 
-        junctions = {}
-        for road in nearby:
-            for node, vertex, adjacent in road.nodes:
-                if segment_near((vertex, vertex)):
-                    connected_names, arms = junctions.setdefault(node, (set(), set()))
-                    connected_names.add(road.name.casefold())
-                    arms.update(adjacent)
-        if any(len(connected_names) == 2 and len(arms) >= 3 for connected_names, arms in junctions.values()):
-            first, second = sorted(names.values(), key=str.casefold)
-            return f"У перекрёстка «{first}» и «{second}»"
+        if len(nearest_by_name) == 2:
+            junctions = {}
+            for _, road in nearby:
+                for node, vertex, adjacent in road.nodes:
+                    if segment_distance_squared((vertex, vertex)) <= limit_squared:
+                        connected_names, arms = junctions.setdefault(node, (set(), set()))
+                        connected_names.add(road.name.casefold())
+                        arms.update(adjacent)
+            if any(len(names) == 2 and len(arms) >= 3 for names, arms in junctions.values()):
+                first, second = sorted((name for _, name in nearest_by_name.values()), key=str.casefold)
+                return f"У перекрёстка «{first}» и «{second}»"
+
+        distances = iter(nearest_by_name.values())
+        distance, name = next(distances)
+        second_distance, _ = next(distances)
+        # Nearby geometry can identify a landmark without assigning the collision to a roadway.
+        if distance <= radius_m / 2 and second_distance - distance >= radius_m / 6:
+            return f"Ориентир — {name}"
         return None
