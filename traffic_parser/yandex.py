@@ -54,6 +54,7 @@ OVERVIEW_MARKER_RECHECK_SECONDS = 120
 OVERVIEW_MARKER_SEPARATION_CSS = 24
 OVERVIEW_FOCUS_TOLERANCE_CSS = 6
 ROAD_EVENT_RENDER_SETTLE_SECONDS = 1
+ROAD_EVENT_LOAD_WAIT_SECONDS = 8
 ROAD_EVENT_MAX_AGE = timedelta(minutes=10)
 
 
@@ -212,6 +213,7 @@ class YandexMapAdapter:
         self.grid_projection_verified = False
         self.road_event_tiles = RoadEventTiles()
         self.road_event_view_changed_at = 0.0
+        self.road_event_view_waited_at = None
 
     def validate_permit(self, permit):
         if not isinstance(permit, LivePermit) or permit.url != self.profile.url:
@@ -547,6 +549,8 @@ class YandexMapAdapter:
                     if at_overview and self.profile.overview is not None:
                         stage = "projection"
                         self.verify_grid_projection(page, timeout_ms)
+            if self.profile.overview is not None and self.target.zoom == self.profile.camera.zoom:
+                self.wait_road_event_tiles(page, min(timeout_ms / 1000, ROAD_EVENT_LOAD_WAIT_SECONDS))
         except PlaywrightTimeout:
             self.check_access(page)
             LOG.info("map_readiness_timeout stage=%s layer_enabled=%s layer_disabled=%s flat=%s regional_no_tilt=%s",
@@ -661,6 +665,32 @@ class YandexMapAdapter:
                  self.grid_projection_verified, returned.zoom, dx, dy, error_x, error_y)
         if not self.grid_projection_verified:
             raise PlaywrightTimeout("Движение карты не совпало с расчётом обзорной сетки.")
+        if self.profile.overview is not None:
+            complete = self.wait_road_event_tiles(page, min(timeout_ms / 1000, ROAD_EVENT_LOAD_WAIT_SECONDS))
+            if not complete:
+                LOG.info("overview_reopen_after_projection_check")
+                self.navigate(page, page.reload)
+                page.locator(self.profile.ready_selector).wait_for(state="visible", timeout=timeout_ms)
+                self.wait_layer_enabled(page, timeout_ms)
+
+    def wait_road_event_tiles(self, page, seconds):
+        zoom = self.target.zoom
+        if int(zoom) != zoom:
+            return False
+        required = tiles_covering(self.profile.overview, int(zoom))
+        if self.road_event_view_changed_at == self.road_event_view_waited_at:
+            return self.road_event_tiles.inspect(required).state == "complete"
+        self.road_event_view_waited_at = self.road_event_view_changed_at
+        deadline = time.monotonic() + seconds
+        while True:
+            coverage = self.road_event_tiles.inspect(required)
+            if coverage.finished_at is not None and time.monotonic() - coverage.finished_at >= ROAD_EVENT_RENDER_SETTLE_SECONDS:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            page.wait_for_timeout(min(remaining, 0.25) * 1000)
+            self.check_access(page)
 
     def pan_to_grid_view(self, page, region, camera, snapshot, timeout_ms, *, camera_matches):
         original = snapshot.view
