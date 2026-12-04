@@ -1,7 +1,9 @@
 """Shared Chromium lifecycle, map capture and geometry."""
 
+import logging
 import math
 import re
+import sys
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -9,6 +11,9 @@ from datetime import datetime, timezone
 
 from playwright.sync_api import Error as PlaywrightError, sync_playwright
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+
+LOG = logging.getLogger(__name__)
 
 
 class NavigationHTTPError(PlaywrightError):
@@ -154,6 +159,9 @@ def open_controller(channel, width, height, timeout_ms, diagnostics=False, *, he
         adapter = SceneAdapter(theme)
     if live_permit is not None:
         adapter.validate_permit(live_permit)
+    # On Windows, Chrome can leave a protected cache directory in its temporary profile.
+    # Playwright's driver has a shutdown deadline when its pipe closes, unlike Browser.close().
+    driver_shutdown = live_permit is not None and sys.platform == "win32" and channel == "chrome"
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel=channel, timeout=10_000, headless=headless)
         try:
@@ -172,7 +180,12 @@ def open_controller(channel, width, height, timeout_ms, diagnostics=False, *, he
             finally:
                 context.close()
         finally:
-            browser.close()
+            if driver_shutdown:
+                LOG.info("browser_driver_shutdown_started channel=%s", channel)
+            else:
+                browser.close()
+    if driver_shutdown:
+        LOG.info("browser_driver_shutdown_completed channel=%s", channel)
 
 
 def resolve_location(x, y, *, verified=None, projected=None, estimate=None):
