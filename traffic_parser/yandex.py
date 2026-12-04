@@ -41,6 +41,7 @@ LOG = logging.getLogger(__name__)
 CENTER_TOLERANCE_CSS = 4
 CENTER_SEARCH_RADIUS_CSS = 72
 CENTER_ATTEMPTS = 3
+MIN_CENTERED_PREVIEW_ZOOM = 16
 
 
 def is_main_document(request):
@@ -704,31 +705,34 @@ class YandexMapsSource:
     def lookup_location(self, overview, event, x, y):
         known = event["location"]
         location = None
+        preview = None
         if known is not None:
             location = Location(**{**known, "coordinates": Coordinates(**known["coordinates"])})
         elif self.profile.center_marker_location and self.detail_detector is not None:
-            location = self.locate_centered_marker(overview, event["trfev"], x, y)
+            centered = self.locate_centered_marker(overview, event["trfev"], x, y)
+            location, preview = centered.location, centered.preview
             if location is not None and not self.profile.attach_map_preview:
-                return MarkerDetails(location)
+                return centered
         if location is None and self.profile.lookup_marker_location:
             location = self.lookup_at_view(overview, x, y)
         if location is None or self.detail_detector is None or self.profile.detail_zoom is None:
-            return MarkerDetails(location)
+            return MarkerDetails(location, preview)
         try:
-            return self.refine_marker_location(overview, event["trfev"], location,
+            return self.refine_marker_location(overview, event["trfev"], location, preview,
                                                refine_location=known is None and self.profile.lookup_marker_location)
         except LocationLookupHalted:
             raise
         except SourceHalted as error:
-            raise LocationLookupHalted(str(error), location) from error
+            raise LocationLookupHalted(str(error), location, preview) from error
 
     def locate_centered_marker(self, overview, identifier, x, y):
         controller = self.controller
         if not controller.camera_matches(overview):
-            return None
+            return MarkerDetails(None)
         adapter = controller.adapter
         snapshot = overview
         location = None
+        preview = None
         moved = False
         meters_per_pixel = None
         try:
@@ -764,7 +768,12 @@ class YandexMapsSource:
                         radius = max(25, (offset + 4) * meters_per_pixel)
                         if place := self.osm_roads.place_near(point, radius):
                             location = replace(location, address=f"{place} (© OpenStreetMap contributors)")
-                    return location
+                    if self.profile.attach_map_preview and camera.zoom >= MIN_CENTERED_PREVIEW_ZOOM:
+                        with suppress(cv.error):
+                            preview = encode_map_preview(centered.png, hit)
+                        if preview is not None:
+                            LOG.info("marker_center_preview_ready trfev=%s zoom=%g", identifier, camera.zoom)
+                    break
                 x, y = hit.x, hit.y
                 snapshot = centered
         except (PlaywrightError, ValueError) as error:
@@ -774,8 +783,8 @@ class YandexMapsSource:
                 try:
                     self.restore_overview(overview)
                 except SourceHalted as error:
-                    raise LocationLookupHalted(str(error), location) from error
-        return location
+                    raise LocationLookupHalted(str(error), location, preview) from error
+        return MarkerDetails(location, preview)
 
     def capture_centered_view(self, camera, expected_box, *, search_radius=CENTER_SEARCH_RADIUS_CSS):
         for delay in (0, 4, 10):
@@ -814,32 +823,31 @@ class YandexMapsSource:
         LOG.info("marker_center_unmatched trfev=%s candidates=%d", identifier, len(candidates))
         return None
 
-    def refine_marker_location(self, overview, identifier, location, *, refine_location):
+    def refine_marker_location(self, overview, identifier, location, preview, *, refine_location):
         controller = self.controller
         point = location.coordinates
         target = Camera(point.latitude, point.longitude, self.profile.detail_zoom)
-        preview = None
         try:
             detail = controller.capture(target, self.timings)
             if not detail.available:
                 LOG.info("marker_detail_unavailable trfev=%s zoom=%g reason=%s", identifier, target.zoom,
                          detail.error or "camera_or_layer_unverified")
-                return MarkerDetails(location)
+                return MarkerDetails(location, preview)
             radius = CENTER_SEARCH_RADIUS_CSS if location.method == "map_center" else math.inf
             recaptured = self.capture_centered_view(detail.view, detail.camera["capture_box_css"], search_radius=radius)
             if recaptured is None:
                 LOG.info("marker_detail_unavailable trfev=%s zoom=%g reason=no_centered_frame_or_marker",
                          identifier, target.zoom)
-                return MarkerDetails(location)
+                return MarkerDetails(location, preview)
             detail, candidates = recaptured
             match = self.match_centered_marker(detail, identifier, candidates)
             if match is None:
-                return MarkerDetails(location)
+                return MarkerDetails(location, preview)
             hit, _ = match
             LOG.info("marker_detail_confirmed trfev=%s zoom=%g", identifier, detail.view.zoom)
             if self.profile.attach_map_preview:
                 with suppress(cv.error):
-                    preview = encode_map_preview(detail.png, hit)
+                    preview = encode_map_preview(detail.png, hit) or preview
             if refine_location:
                 refined = self.lookup_at_view(detail, hit.x, hit.y)
                 if refined is not None:
