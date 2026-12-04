@@ -22,21 +22,9 @@
 
 ## ROADSignal
 
-Активный сценарий описан в [разделе LIVE-пилота](#первый-разрешённый-live-пилот). Команды ниже сохранены для истории локальной фазы. Для `--channel chrome` нужен установленный Chrome. [Браузеры Playwright](https://playwright.dev/python/docs/browsers)
-
-```powershell
-python -m pip install -r requirements-parser.txt
-python -m traffic_parser --check-config
-python -m traffic_parser --channel chrome --cycles 12 --diagnostics captures/parser-run
-python -m traffic_parser --source replay --interval-ms 0
-python -m traffic_parser --plan city
-python -m traffic_parser --channel chrome --pilot --zoom 15 --cycles 2
-python -m traffic_parser --channel chrome --pilot --zoom 15 --resume
-```
-
-Для одиночного наблюдения укажите `--cycles 1`, для непрерывного локального режима `--continuous --interval-ms 250`. `--headed` показывает окно, `--theme dark` выбирает тёмную тему и соответствующий шаблон. `--two-level` включает локальную проверку повторного поиска после приближения. Replay с собственным `capture-v1` указывается через `--source replay --manifest путь`. `--check-config` проверяет локальные файлы и параметры, в том числе целостность кадров Replay, без запуска браузера. [Подробности и тесты](experiments/traffic_canvas/README.md#запуск-парсера-одной-области)
-
 ### Первый разрешённый LIVE-пилот
+
+Текущую версию проверяем в установленном Chrome. Для результата фиксируем версию, фактический маршрут и журнал нового сеанса. [Порядок независимого прогона](docs/TEST_PLAN.md#независимый-live-прогон)
 
 Локальный `captures/yandex-live.toml` использует светлый шаблон POC-004 из `captures/poc-004-detection/overview-template-1.png`. При восстановлении профиля из [примера](traffic_parser/yandex-live.example.toml) укажите `template = "poc-004-detection/overview-template-1.png"` относительно папки профиля. Таблица `[detector]` задаёт порог 0.70 и шесть масштабов для LIVE. При явной передаче `--threshold` или `--scale` CLI переопределяет соответствующее поле профиля. Для одной области оставьте `[grid]` отключённой и `refresh = "in_place"`. В журнале `application_ready` описывает готовность приложения, `frame_available` — пригодный кадр, `status` — итог обработки. `observed_at` относится ко времени захвата. Для обоих режимов обновления LIVE поле `data_freshness` имеет значение `unverified`.
 
@@ -183,15 +171,6 @@ ROADSignal сначала сохраняет карточку, затем при
 Для обновления остановите прежний процесс через `Ctrl+C` и запустите из корня проекта `.\.venv\Scripts\python.exe -m traffic_bot`. Существующий `.env` используется при запуске, а SQLite дополняется автоматически. Токен и параметры подключения заново вводить не требуется.
 
 История Replay хранится рядом с базой `TELEGRAM_DB_PATH`. При настройке по умолчанию это `telegram-demo-parser.db` и `telegram-demo.db`. Для этого токена запускайте одну копию бота. Производственный фильтр использует согласованную зону `TELEGRAM_LIVE_BOUNDS` и [географические данные события](#доставка-по-ссылке-из-проверенного-окна). Известная точка за границами зоны отменяет отправку.
-
-### Автоматизированные проверки
-
-Команды относятся к завершённой локальной фазе. Telegram-запросы в этом наборе перехватывает mock Bot API.
-
-```powershell
-$env:PARSER_TEST_CHANNEL = 'chrome'
-.\.venv\Scripts\python.exe -m unittest traffic_bot.test_bot traffic_parser.test_parser traffic_parser.test_yandex experiments.traffic_canvas.test_stand experiments.traffic_canvas.test_core experiments.traffic_canvas.test_capture
-```
 
 ## Запуск на Ubuntu VPS
 
