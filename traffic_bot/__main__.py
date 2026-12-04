@@ -105,7 +105,7 @@ def main():
     parser.add_argument("--live-profile", type=Path, help="Запустить разрешённый мониторинг вместе с ботом.")
     parser.add_argument("--live-boundary", type=Path, help="Ограничить отправку ДТП полигоном города GeoJSON.")
     parser.add_argument("--confirm-live-access", metavar="BASIS", help="Действующее основание для доступа и рассылки.")
-    parser.add_argument("--resume-live", action="store_true", help="Снять сохранённую остановку после штатного восстановления.")
+    parser.add_argument("--resume-live", action="store_true", help="Возобновить чтение после подтверждения штатного доступа.")
     parser.add_argument("--channel", choices=("chrome", "msedge"))
     parser.add_argument("--headed", action="store_true", help="Запустить браузер LIVE с видимым окном.")
     parser.add_argument("--cycles", type=int, help="Число циклов мониторинга для конечной проверки.")

@@ -253,7 +253,8 @@ class Delivery:
             raise ValueError("Фото-пилот использует одну выбранную отметку и чат владельца.")
         sent = failed = 0
         async with self.lock:
-            if not (self.live_enabled or self.publications_enabled) or not self.store.sending_enabled():
+            live_available = self.live_enabled and self.store.live_restriction() is None
+            if not (live_available or self.publications_enabled) or not self.store.sending_enabled():
                 return 0, 0
             preview_event_key = None
             preview = None
@@ -268,7 +269,7 @@ class Delivery:
                         continue
                     reason = None if is_publication_alert(event_key, event) else "invalid_publication"
                 else:
-                    if not self.live_enabled:
+                    if not live_available:
                         continue
                     reason = ("event_removed" if event.get("event_status") == "REMOVED"
                               else self.rejection_reason(event_key, event))
@@ -324,7 +325,7 @@ class Delivery:
     async def update_live_messages(self, bot) -> int:
         updated = 0
         async with self.lock:
-            if not self.live_enabled or not self.store.sending_enabled():
+            if not self.live_enabled or self.store.live_restriction() is not None or not self.store.sending_enabled():
                 return updated
             for edit in self.store.pending_message_edits(recipient_id=self.recipient_id):
                 if not self.store.can_edit_message(edit):

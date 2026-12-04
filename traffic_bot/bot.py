@@ -317,9 +317,11 @@ class TelegramHandlers:
         heading = ""
         if action == "resume":
             self.store.set_sending(True)
-            heading = "Рассылка возобновлена.\n"
+            heading = "Рассылка включена.\n"
         if not self.store.sending_enabled():
             result = f"Рассылка приостановлена. В очереди · {self.store.counts().get('pending', 0)}"
+        elif self.live_configured and self.store.live_restriction() is not None:
+            result = "Получение данных с карты на паузе. Очередь сохранена."
         elif self.live_configured:
             sent, failed = await self.delivery.send(bot, include_failed=action == "retry")
             result = f"Доставлено · {sent}\nОшибок · {failed}"

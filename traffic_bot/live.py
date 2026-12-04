@@ -71,13 +71,14 @@ class LiveMonitor:
                 LOG.error("Мониторинг остановлен · %s · %s. После штатного восстановления используйте --resume-live.",
                           restriction["reason"], restriction["observed_at"])
                 return
-            self.handlers.store.set_live_restriction(None)
-        if not self.single_event_pilot:
+            LOG.info("LIVE · ожидается первое успешное чтение карты для снятия сохранённой паузы")
+        if not self.single_event_pilot and restriction is None:
             await self.handlers.recover_pending(application)
         self.handlers.set_monitor_status("starting")
         loop = asyncio.get_running_loop()
         browser_started = loop.create_future() if self.cycle_config.cycles is None else None
-        self.task = asyncio.create_task(asyncio.to_thread(self.scan, application.bot, loop, browser_started))
+        self.task = asyncio.create_task(asyncio.to_thread(self.scan, application.bot, loop, browser_started,
+                                                        resuming=restriction))
         if browser_started is not None:
             await asyncio.wait((browser_started, self.task), return_when=asyncio.FIRST_COMPLETED)
             if self.task.done() and self.task.result() and not self.stop_event.is_set():
@@ -147,7 +148,7 @@ class LiveMonitor:
         except TelegramError as error:
             LOG.warning("admin_diagnostic_failed error=%s", type(error).__name__)
 
-    def scan(self, bot, loop, browser_started=None):
+    def scan(self, bot, loop, browser_started=None, *, resuming=None):
         """Return True if a continuous run failed locally before opening its browser context."""
         if self.stop_event.is_set():
             return
@@ -202,7 +203,7 @@ class LiveMonitor:
             pilot_reported = True
 
         def publish(record):
-            nonlocal source_issue, last_cycle, pilot_event, pilot_selection_cycle, edit_after
+            nonlocal source_issue, last_cycle, pilot_event, pilot_selection_cycle, edit_after, resuming
             if record["kind"] == "new_event":
                 event = {key: value for key, value in record.items() if key != "kind"}
                 event_key = f"live:{event['trfev']}"
@@ -228,11 +229,19 @@ class LiveMonitor:
                         pilot_selection_cycle = totals["cycles"] + 1
             elif record["kind"] == "cycle":
                 last_cycle = record
-                loop.call_soon_threadsafe(self.handlers.set_monitor_status, "running", record)
                 successful = record["status"] in ("events", "empty")
                 can_publish = successful and not adapter.blocked and not self.stop_event.is_set()
+                if (resuming is not None and can_publish and record["application_ready"] is True
+                        and not record["invalidated_reads"]):
+                    if not store.clear_live_restriction(resuming):
+                        raise SourceHalted("Сохранённое состояние паузы изменилось во время возобновления.")
+                    resuming = None
+                    LOG.info("LIVE · успешный цикл %s · сохранённая пауза снята", record["cycle"])
+                if resuming is None:
+                    loop.call_soon_threadsafe(self.handlers.set_monitor_status, "running", record)
                 observed_ids = ()
-                if (catchup_enabled and can_publish and record["observed_at"] and record["application_ready"] is True
+                if (resuming is None and catchup_enabled and can_publish
+                        and record["observed_at"] and record["application_ready"] is True
                         and (record["camera"] or {}).get("overview_projection_verified")):
                     observed_ids = record["observed_ids"]
                     catchup_options = {"observed_at": record["observed_at"],
@@ -244,7 +253,7 @@ class LiveMonitor:
                             store.finish_observed_catchup(**catchup_options)
                 sent, failed = 0, 0
                 delivery_started = monotonic()
-                if (not adapter.blocked and not self.stop_event.is_set()
+                if (resuming is None and not adapter.blocked and not self.stop_event.is_set()
                         and (not self.single_event_pilot or pilot_event is not None)):
                     only_event_key = f"live:{pilot_event['trfev']}" if pilot_event is not None else None
                     now = monotonic()

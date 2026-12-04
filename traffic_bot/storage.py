@@ -257,6 +257,14 @@ class TelegramStore:
         with self.connection() as db:
             db.execute("UPDATE telegram_settings SET live_restriction = ? WHERE slot = 1", (value,))
 
+    def clear_live_restriction(self, restriction: dict) -> bool:
+        with self.connection() as db:
+            return db.execute("""
+                UPDATE telegram_settings SET live_restriction = NULL WHERE slot = 1
+                    AND json_extract(live_restriction, '$.reason') = ?
+                    AND json_extract(live_restriction, '$.observed_at') = ?
+            """, (restriction["reason"], restriction["observed_at"])).rowcount == 1
+
     def save_replay_summary(self, summary: dict):
         with self.connection() as db:
             db.execute("UPDATE telegram_settings SET last_replay = ? WHERE slot = 1", (json.dumps(summary),))
@@ -450,7 +458,10 @@ class TelegramStore:
                 AND EXISTS (
                     SELECT 1 FROM telegram_recipients WHERE chat_id = :chat_id AND active = 1
                 )
-                AND (SELECT sending_enabled FROM telegram_settings WHERE slot = 1) = 1
+                AND EXISTS (
+                    SELECT 1 FROM telegram_settings WHERE slot = 1 AND sending_enabled = 1
+                    AND (:event_key NOT GLOB 'live:*' OR live_restriction IS NULL)
+                )
             """, {"event_key": event_key, "chat_id": chat_id, "single_attempt": single_attempt}).rowcount
         return changed == 1
 
