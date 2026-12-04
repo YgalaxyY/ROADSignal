@@ -147,7 +147,9 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             snapshot = source.snapshot
             candidate_count = len(source.candidates)
             cached_candidates = getattr(source, "cached_candidates", 0)
-            read_failed = result["available"] and 0 < result["read_errors"] == candidate_count - cached_candidates
+            outside_candidates = getattr(source, "outside_candidates", 0)
+            attempted_candidates = candidate_count - cached_candidates - outside_candidates
+            read_failed = result["available"] and 0 < result["read_errors"] == attempted_candidates
             if not result["available"]:
                 status = "unavailable"
             elif read_failed:
@@ -185,7 +187,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 "application_ready": snapshot.application_ready, "data_freshness": snapshot.data_freshness,
                 "camera": snapshot.camera, "source_error": snapshot.error,
                 "candidates": [asdict(hit) for hit in source.candidates], "cached_candidates": cached_candidates,
-                "rejected": source.rejected,
+                "outside_candidates": outside_candidates, "rejected": source.rejected,
                 "detail_checks": getattr(source, "detail_checks", 0),
                 "confirmed": len(result["events"]), "new": len(result["notified"]),
                 "duplicates": len(result["duplicates"]), "reobserved": len(reobserved), "unknown": result["unknown"],
@@ -478,12 +480,13 @@ def main():
             overview_config = replace(config, threshold=profile.overview_detector_config.threshold)
         overview_detector = detector if overview_config == config else overview_config.detector(templates)
         cycles = None if args.continuous else available_cycles if args.cycles is None else args.cycles
-        interval_ms = args.interval_ms if args.interval_ms is not None else profile.min_interval_ms if live else 250
-        if live and interval_ms < profile.min_interval_ms:
-            raise ValueError("Интервал цикла ниже согласованного минимума профиля.")
+        interval_ms = args.interval_ms if args.interval_ms is not None else profile.frame_interval_ms if live else 250
+        if live and interval_ms < profile.frame_interval_ms:
+            raise ValueError("Интервал захвата ниже заданного интервала профиля.")
         cycle_config = CycleConfig(cycles, interval_ms)
         if pilot:
-            profile = replace(profile, min_interval_ms=math.ceil(interval_ms), lookup_marker_location=False,
+            profile = replace(profile, min_interval_ms=max(profile.min_interval_ms, math.ceil(interval_ms)),
+                              lookup_marker_location=False,
                               attach_map_preview=False, center_marker_location=False, osm_roads=None)
         if live and not args.check_config:
             permit = profile.authorize(args.confirm_live_access)

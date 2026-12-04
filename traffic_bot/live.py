@@ -4,6 +4,8 @@ import asyncio
 import logging
 import sqlite3
 from collections import Counter
+from contextlib import suppress
+from enum import IntEnum
 from threading import Event
 from time import monotonic
 
@@ -22,10 +24,18 @@ from .panel import last_success
 
 LOG = logging.getLogger(__name__)
 PHOTO_PILOT_CYCLES = 4
+OVERVIEW_CITY_MARGIN_M = 800
 
 
 class LiveBrowserStartupError(RuntimeError):
     """The continuous monitor could not start a local Chromium context."""
+
+
+class ManagedLiveExit(IntEnum):
+    STOPPED = 0
+    RETRY = 1
+    RESTRICTED = 3
+    IN_USE = 4
 
 
 class LiveMonitor:
@@ -47,11 +57,14 @@ class LiveMonitor:
         self.pilot_passed = False
         self.stop_event = Event()
         self.task = None
+        self.stop_watcher = None
+        self.managed_exit = ManagedLiveExit.STOPPED
 
     async def start(self, application):
         restriction = self.handlers.store.live_restriction()
         if restriction is not None:
             if not self.resume_live:
+                self.managed_exit = ManagedLiveExit.RESTRICTED
                 self.handlers.set_monitor_status("failed")
                 LOG.error("Мониторинг остановлен · %s · %s. После штатного восстановления используйте --resume-live.",
                           restriction["reason"], restriction["observed_at"])
@@ -71,8 +84,42 @@ class LiveMonitor:
                 asyncio.current_task().add_done_callback(asyncio.Future.exception)
                 raise LiveBrowserStartupError
 
+    async def start_managed(self, application, stop_file):
+        if stop_file.exists():
+            application.stop_running()
+            return
+        await self.start(application)
+        if self.task is None:
+            application.stop_running()
+            return
+        self.stop_watcher = asyncio.create_task(self.watch_managed(application, stop_file))
+
+    async def watch_managed(self, application, stop_file):
+        while not self.stop_event.is_set():
+            # The polling application finishes starting after post_init returns.
+            if application.running:
+                if stop_file.exists():
+                    LOG.info("LIVE · получена команда штатной остановки")
+                    self.stop_event.set()
+                    application.stop_running()
+                    return
+                if self.task.done():
+                    try:
+                        self.task.result()
+                    except Exception as error:
+                        self.managed_exit = ManagedLiveExit.RETRY
+                        LOG.error("LIVE · непредвиденное завершение · %s", type(error).__name__)
+                    application.stop_running()
+                    return
+            await asyncio.sleep(0.5)
+
     async def stop(self, _application):
         self.stop_event.set()
+        if self.stop_watcher is not None:
+            self.stop_watcher.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.stop_watcher
+            self.stop_watcher = None
         if self.task is not None:
             await self.task
 
@@ -173,12 +220,14 @@ class LiveMonitor:
                               read_errors=record["read_errors"], send_errors=failed)
                 LOG.info("LIVE · цикл %s · источник %s/%s · свежесть %s · кандидатов %s · подтверждено %s · "
                          "новых %s · дубликатов %s · доставлено %s · ошибок %s · "
-                         "без повторного клика %s · область %s · кадр %s · дорожный слой %s · язык карты %s · "
+                         "без повторного клика %s · за городом на обзоре %s · область %s · кадр %s · "
+                         "дорожный слой %s · язык карты %s · "
                          "последний успешный цикл %s · "
                          "обработка %.0f мс · очередь %.0f мс · ошибка источника %s · ошибок чтения %s · ошибок Telegram %s",
                          record["cycle"], record["source_state"], record["status"], record["data_freshness"],
                          candidates, record["confirmed"], record["new"], record["duplicates"], sent, errors,
-                         record["cached_candidates"], record["area_id"], record["observed_at"],
+                         record["cached_candidates"], record["outside_candidates"], record["area_id"],
+                         record["observed_at"],
                          (record["camera"] or {}).get("layer_enabled"), (record["camera"] or {}).get("page_language"),
                          record["last_success_at"], record["ms"]["total"], delivery_ms, record["source_error"],
                          record["read_errors"], failed)
@@ -214,6 +263,12 @@ class LiveMonitor:
         def has_unattempted_delivery(identifier):
             return store.has_unattempted_delivery(f"live:{identifier}", recipient_id)
 
+        boundary = self.handlers.delivery.live_boundary
+
+        def near_city(point):
+            return boundary.classify({"latitude": point.latitude, "longitude": point.longitude},
+                                     margin_m=OVERVIEW_CITY_MARGIN_M) != "outside"
+
         adapter = YandexMapAdapter(self.profile)
         try:
             with open_controller(self.channel, 1280, 720, 22_000 if self.profile.attach_map_preview else 5_000,
@@ -226,7 +281,8 @@ class LiveMonitor:
                               or self.profile.center_marker_location)
                 source = YandexMapsSource(ctl, self.profile,
                                           card_timeout_ms=8_500 if self.profile.attach_map_preview else 2_000,
-                                          detail_detector=self.detail_detector if use_detail else None)
+                                          detail_detector=self.detail_detector if use_detail else None,
+                                          overview_filter=near_city if boundary is not None else None)
                 try:
                     summary = run(source, self.detector, self.cycle_config, store.live_parser_path, output=publish,
                                   stop_event=self.stop_event, quiet_first_pass=self.quiet_first_pass,
@@ -239,12 +295,15 @@ class LiveMonitor:
                 report_pilot(summary.get("cycles") == self.cycle_config.cycles
                              and not stop_reason and not self.stop_event.is_set())
             if stop_reason:
+                if not self.stop_event.is_set():
+                    self.managed_exit = ManagedLiveExit.RETRY
                 loop.call_soon_threadsafe(self.handlers.set_monitor_status, "failed")
                 report_admin("🔴 Мониторинг остановлен", "достигнут предел ошибок источника.", "Подробности в журнале.")
             else:
                 loop.call_soon_threadsafe(self.handlers.set_monitor_status, "stopped")
                 stop_reason = "остановка" if self.stop_event.is_set() else "лимит циклов"
         except SourceHalted as error:
+            self.managed_exit = ManagedLiveExit.RESTRICTED
             restriction = adapter.http_restriction
             stop_reason = "ограничение HTTP" if restriction else "защитная остановка"
             LOG.error("LIVE остановлен · %s", error)
@@ -256,6 +315,8 @@ class LiveMonitor:
             detail = "источник вернул ограничение HTTP." if restriction else "сработала защита сеанса."
             report_admin("🔴 Мониторинг остановлен", detail, "Подробности в журнале.")
         except (OSError, PlaywrightError, ValueError, sqlite3.Error) as error:
+            if not self.stop_event.is_set():
+                self.managed_exit = ManagedLiveExit.RETRY
             stop_reason = type(error).__name__
             LOG.error("Сбой LIVE · %s", type(error).__name__)
             loop.call_soon_threadsafe(self.handlers.set_monitor_status, "failed")

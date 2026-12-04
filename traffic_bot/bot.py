@@ -11,6 +11,7 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, TypeHandler, filters
 
 from experiments.traffic_canvas.coverage import Bounds
+from traffic_parser.city_boundary import CityBoundary
 
 from .delivery import Delivery, run_engineering_replay, send_notification
 from .panel import RECIPIENT_GROUPS, SYSTEM_VIEWS, history_view, recipient_view, recipients_view, source_is_ready, system_view
@@ -77,14 +78,14 @@ def page_args(args, groups, default):
 class TelegramHandlers:
     def __init__(self, admin_id: int, store: TelegramStore, live_bounds: Bounds | None = None, *,
                  live_enabled=True, owner_only=False, publications_enabled=False, attach_map_preview=False,
-                 require_complete_live_alerts=False):
+                 require_complete_live_alerts=False, live_boundary: CityBoundary | None = None):
         self.admin_id = admin_id
         self.store = store
         self.owner_only = owner_only
         self.delivery = Delivery(store, live_bounds, live_enabled=live_enabled,
                                  recipient_id=admin_id if owner_only else None, publications_enabled=publications_enabled,
                                  attach_map_preview=attach_map_preview,
-                                 require_complete_live_alerts=require_complete_live_alerts)
+                                 require_complete_live_alerts=require_complete_live_alerts, live_boundary=live_boundary)
         self.live_configured = live_enabled and live_bounds is not None
         self.monitor_phase = "off"
         self.latest_cycle = {}

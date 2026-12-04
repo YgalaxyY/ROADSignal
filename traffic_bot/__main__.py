@@ -12,17 +12,18 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from telegram import Bot, Update
-from telegram.error import TelegramError
+from telegram.error import Conflict, InvalidToken, TelegramError
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 
 from experiments.traffic_canvas.core import CycleConfig
 from experiments.traffic_canvas.coverage import Bounds
 from experiments.traffic_canvas.probe import decode_image
+from traffic_parser.city_boundary import CityBoundary
 from traffic_parser.live_profile import LiveProfile
 from traffic_parser.osm_roads import OsmRoads
 
 from .bot import TelegramHandlers, log_update_error, show_id, telegram_id
-from .live import PHOTO_PILOT_CYCLES, LiveBrowserStartupError, LiveMonitor
+from .live import PHOTO_PILOT_CYCLES, LiveBrowserStartupError, LiveMonitor, ManagedLiveExit
 from .publication_monitor import PublicationMonitor
 from .publications import load_sources
 from .storage import TelegramStore
@@ -97,11 +98,13 @@ def main():
     mode.add_argument("--identify", action="store_true", help="Ответить на /start своим Telegram ID без меню и рассылки.")
     mode.add_argument("--check-config", action="store_true", help="Проверить локальные настройки без подключения к Telegram.")
     parser.add_argument("--live-profile", type=Path, help="Запустить разрешённый мониторинг вместе с ботом.")
+    parser.add_argument("--live-boundary", type=Path, help="Ограничить отправку ДТП полигоном города GeoJSON.")
     parser.add_argument("--confirm-live-access", metavar="BASIS", help="Действующее основание для доступа и рассылки.")
     parser.add_argument("--resume-live", action="store_true", help="Снять сохранённую остановку после штатного восстановления.")
     parser.add_argument("--channel", choices=("chrome", "msedge"))
     parser.add_argument("--headed", action="store_true", help="Запустить браузер LIVE с видимым окном.")
     parser.add_argument("--cycles", type=int, help="Число циклов мониторинга для конечной проверки.")
+    parser.add_argument("--managed-stop-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--single-event-pilot", action="store_true",
                         help="Один вид, одна доставка владельцу и проверка повтора метки.")
     parser.add_argument("--quiet-first-pass", action="store_true", help="Сохранить первый полный проход без рассылки.")
@@ -117,11 +120,14 @@ def main():
         parser.error("Укажите --publication-config для однократного чтения RSS.")
     if args.live_profile and args.identify:
         parser.error("--identify предназначен для настройки Telegram.")
+    if args.managed_stop_file is not None and (not args.live_profile or args.single_event_pilot or args.cycles is not None):
+        parser.error("Управляемый запуск предназначен для непрерывного LIVE-мониторинга.")
     if args.single_event_pilot:
         if not args.live_profile or args.quiet_first_pass:
             parser.error("Для --single-event-pilot нужен профиль LIVE с отправкой на первом проходе.")
         args.owner_only = True
-    if not args.live_profile and (args.confirm_live_access is not None or args.resume_live or args.channel
+    if not args.live_profile and (args.live_boundary is not None or args.confirm_live_access is not None
+                                  or args.resume_live or args.channel
                                   or args.headed or args.cycles is not None
                                   or args.quiet_first_pass or args.require_complete_live_alerts
                                   or (args.owner_only and args.publication_config is None)):
@@ -165,6 +171,7 @@ def main():
         except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
             parser.error(str(error))
     live_args = None
+    live_boundary = None
     if args.live_profile:
         try:
             if args.owner_only:
@@ -193,11 +200,17 @@ def main():
             permit = None if args.check_config else profile.authorize(basis)
             if live_bounds is None:
                 raise ValueError("Укажите согласованные границы TELEGRAM_LIVE_BOUNDS для рассылки.")
+            if args.live_boundary is not None:
+                live_boundary = CityBoundary.load(args.live_boundary)
+                extent = live_boundary.bounds
+                if not (live_bounds.west <= extent.west < extent.east <= live_bounds.east and
+                        live_bounds.south <= extent.south < extent.north <= live_bounds.north):
+                    raise ValueError("Контур города должен целиком лежать в TELEGRAM_LIVE_BOUNDS.")
             template = decode_image(profile.template.read_bytes())
             detail_detector = profile.detector_config.detector([template])
             detector = (profile.overview_detector_config.detector([template])
                         if profile.overview is not None else detail_detector)
-            cycles = CycleConfig(args.cycles, profile.min_interval_ms)
+            cycles = CycleConfig(args.cycles, profile.frame_interval_ms)
             live_args = (profile, permit, detector, cycles)
         except (OSError, ValueError, KeyError, TypeError) as error:
             parser.error(str(error))
@@ -233,13 +246,17 @@ def main():
                 handlers = TelegramHandlers(admin_id, store, live_bounds, live_enabled=live_args is not None,
                                             owner_only=args.owner_only, publications_enabled=publications is not None,
                                             attach_map_preview=live_args is not None and live_args[0].attach_map_preview,
-                                            require_complete_live_alerts=args.require_complete_live_alerts)
+                                            require_complete_live_alerts=args.require_complete_live_alerts,
+                                            live_boundary=live_boundary)
                 if live_args:
                     monitor = LiveMonitor(*live_args, handlers, channel=args.channel, headed=args.headed,
                                           quiet_first_pass=args.quiet_first_pass,
                                           single_event_pilot=args.single_event_pilot, resume_live=args.resume_live,
                                           detail_detector=detail_detector)
-                    builder.post_init(monitor.start).post_stop(monitor.stop).post_shutdown(monitor.stop)
+                    start_live = monitor.start
+                    if args.managed_stop_file is not None:
+                        start_live = partial(monitor.start_managed, stop_file=args.managed_stop_file)
+                    builder.post_init(start_live).post_stop(monitor.stop).post_shutdown(monitor.stop)
                 elif publications is not None:
                     monitor = PublicationMonitor(feeds, channels, handlers)
                     if args.publication_once or not channels:
@@ -264,14 +281,21 @@ def main():
                                              "identify" if args.identify else "live" if live_args
                                              else "publications" if publications is not None else "offline")
             app.run_polling(allowed_updates=updates, bootstrap_retries=0)
+            if args.managed_stop_file is not None:
+                return monitor.managed_exit
     except LiveBrowserStartupError:
         logging.getLogger(__name__).error("Chromium не запустился. Служба завершится с кодом 1.")
         return 1
     except PollingInUse:
         logging.getLogger(__name__).error("Локальный экземпляр этого бота уже опрашивает Telegram.")
-        return 1
+        return ManagedLiveExit.IN_USE if args.managed_stop_file is not None else 1
     except KeyboardInterrupt:
         return 130
+    except (Conflict, InvalidToken) as error:
+        logging.getLogger(__name__).error("telegram_start_failed error=%s", type(error).__name__)
+        if args.managed_stop_file is not None:
+            return ManagedLiveExit.IN_USE if isinstance(error, Conflict) else 2
+        return 1
     except (TelegramError, sqlite3.Error, OSError) as error:
         logging.getLogger(__name__).error("telegram_start_failed error=%s", type(error).__name__)
         return 1

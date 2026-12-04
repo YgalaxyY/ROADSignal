@@ -101,12 +101,17 @@ class LiveProfile:
     osm_roads: Path | None = None
     overview: Bounds | None = None
     overview_detector_threshold: float | None = None
+    overview_frame_interval_ms: int | None = None
 
     @property
     def overview_detector_config(self) -> DetectorConfig:
         if self.overview_detector_threshold is None:
             return self.detector_config
         return DetectorConfig(self.overview_detector_threshold, self.detector_config.scales)
+
+    @property
+    def frame_interval_ms(self) -> int:
+        return self.overview_frame_interval_ms or self.min_interval_ms
 
     @classmethod
     def load(cls, path, *, view_interval_ms=None):
@@ -134,13 +139,17 @@ class LiveProfile:
         window = raw.get("verified_window")
         overview = raw.get("overview")
         overview_threshold = None
+        overview_interval = None
         if overview is not None:
             if (not isinstance(overview, dict) or "bounds" not in overview
-                    or overview.keys() - {"bounds", "detector_threshold"}):
-                raise ValueError("Таблица overview принимает границы bounds и порог detector_threshold.")
+                    or overview.keys() - {"bounds", "detector_threshold", "frame_interval_ms"}):
+                raise ValueError("Таблица overview принимает bounds, detector_threshold и frame_interval_ms.")
             if grid is not None or window is not None or refresh != "in_place":
                 raise ValueError("Общий обзор требует refresh = 'in_place' без сетки и verified_window.")
             overview_threshold = overview.get("detector_threshold")
+            overview_interval = overview.get("frame_interval_ms")
+            if overview_interval is not None and (type(overview_interval) is not int or overview_interval <= 0):
+                raise ValueError("frame_interval_ms задаётся целым положительным числом.")
             if overview_threshold is not None and (type(overview_threshold) not in (int, float)
                                                    or not 0 < overview_threshold <= 1):
                 raise ValueError("Порог детектора общего обзора должен быть в диапазоне (0, 1].")
@@ -199,7 +208,8 @@ class LiveProfile:
                    lookup_marker_location=lookup_marker_location, attach_map_preview=attach_map_preview,
                    center_marker_location=center_marker_location,
                    osm_roads=(path.parent / osm_roads).resolve() if osm_roads is not None else None,
-                   overview=overview, overview_detector_threshold=overview_threshold)
+                   overview=overview, overview_detector_threshold=overview_threshold,
+                   overview_frame_interval_ms=overview_interval)
 
     def authorize(self, basis):
         if not basis or not basis.strip() or self.min_interval_ms <= 0:

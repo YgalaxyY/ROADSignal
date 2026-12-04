@@ -50,11 +50,12 @@ GRID_PROBE_X_CSS = 96
 GRID_PROBE_Y_CSS = 64
 OVERVIEW_MARKER_RECHECK_SECONDS = 120
 OVERVIEW_MARKER_SEPARATION_CSS = 24
+OVERVIEW_FOCUS_TOLERANCE_CSS = 6
 
 
 @dataclass(frozen=True)
 class ConfirmedOverviewMarker:
-    fingerprint: bytes
+    fingerprint: tuple[int, int, bytes]
     identifier: str
     checked_at: float
 
@@ -763,17 +764,19 @@ class YandexMapAdapter:
 class YandexMapsSource:
     name = "yandex_live"
 
-    def __init__(self, controller, profile, card_timeout_ms, detail_detector=None):
+    def __init__(self, controller, profile, card_timeout_ms, detail_detector=None, overview_filter=None):
         self.controller = controller
         self.profile = profile
         self.card_timeout_ms = card_timeout_ms
         self.detail_detector = detail_detector
+        self.overview_filter = overview_filter
         self.timings = Measurements()
         self.areas = None
         self.grid_size = None
         self.coverage_ids = set()
         self.snapshot = None
         self.cached_candidates = 0
+        self.outside_candidates = 0
         self.overview_layout = None
         self.overview_fingerprints = {}
         self.confirmed_overview_markers: dict[tuple[int, int], ConfirmedOverviewMarker] = {}
@@ -883,7 +886,12 @@ class YandexMapsSource:
 
     def centered_location(self, camera, offset, meters_per_pixel):
         point = Coordinates(camera.latitude, camera.longitude)
-        location = Location(None, point, "map_center", "approximate")
+        accuracy_m = None
+        if self.profile.overview is not None:
+            projected_pixel_m = math.tau * 6_378_137 * math.cos(math.radians(camera.latitude)) / (256 * 2 ** camera.zoom)
+            # A centered icon on the overview still has a wider ground footprint than at detail zoom.
+            accuracy_m = max(30, (offset + 8) * max(meters_per_pixel or 0, projected_pixel_m))
+        location = Location(None, point, "map_center", "approximate", accuracy_m)
         if self.osm_roads is not None and (meters_per_pixel is not None or camera.zoom >= MIN_CENTERED_PREVIEW_ZOOM):
             radius = max(25, (offset + 4) * (meters_per_pixel or 0))
             if place := self.osm_roads.place_near(point, radius):
@@ -947,7 +955,7 @@ class YandexMapsSource:
         return MarkerDetails(location, preview)
 
     def capture_centered_view(self, camera, expected_box, *, search_radius=CENTER_SEARCH_RADIUS_CSS):
-        for delay in (0, 4, 10):
+        for delay in (0, 5, 10):
             if delay:
                 self.wait_between_views(delay, None)
             snapshot = self.controller.capture(camera, self.timings, current_view=True)
@@ -994,8 +1002,10 @@ class YandexMapsSource:
                 LOG.info("marker_detail_unavailable trfev=%s zoom=%g reason=%s", identifier, target.zoom,
                          detail.error or "camera_or_layer_unverified")
                 return MarkerDetails(location, preview)
-            if focus_hint is not None:
-                radius = max(CENTER_SEARCH_RADIUS_CSS, 4 * 2 ** (zoom - overview.view.zoom))
+            if (focus_hint is not None or (self.profile.overview is not None
+                    and overview.view.zoom < MIN_CENTERED_PREVIEW_ZOOM and location.method == "map_center")):
+                radius = max(CENTER_SEARCH_RADIUS_CSS,
+                             OVERVIEW_FOCUS_TOLERANCE_CSS * 2 ** (zoom - overview.view.zoom))
             else:
                 radius = CENTER_SEARCH_RADIUS_CSS if location.method == "map_center" else math.inf
             recaptured = self.capture_centered_view(detail.view, detail.camera["capture_box_css"], search_radius=radius)
@@ -1125,12 +1135,16 @@ class YandexMapsSource:
         due_for_recheck = []
         now = time.monotonic()
         for hit in hits:
+            if (self.overview_filter is not None
+                    and not self.overview_filter(self.overview_focus_hint(self.snapshot, hit.x, hit.y))):
+                self.outside_candidates += 1
+                continue
             position = hit.x, hit.y
             fingerprint = self.overview_fingerprint(hit, hits, image)
             if fingerprint is not None:
                 self.overview_fingerprints[position] = fingerprint
                 marker = self.confirmed_overview_markers.get(position)
-                if (marker is not None and marker.fingerprint == fingerprint
+                if (marker is not None and self.overview_marker_matches(marker.fingerprint, fingerprint)
                         and (retry_details is None or not retry_details(marker.identifier))):
                     observed[position] = marker
                     if now - marker.checked_at >= OVERVIEW_MARKER_RECHECK_SECONDS:
@@ -1142,8 +1156,19 @@ class YandexMapsSource:
             del observed[position]
             selected.append(hit)
         self.confirmed_overview_markers = observed
-        self.cached_candidates = len(hits) - len(selected)
+        self.cached_candidates = len(hits) - len(selected) - self.outside_candidates
         return selected
+
+    @staticmethod
+    def overview_marker_matches(previous, current):
+        if previous[:2] != current[:2]:
+            return False
+        if previous[2] == current[2]:
+            return True
+        old = np.frombuffer(previous[2], dtype=np.uint8).astype(np.int16)
+        new = np.frombuffer(current[2], dtype=np.uint8).astype(np.int16)
+        difference = np.abs(old - new)
+        return difference.mean() <= 0.5 and np.count_nonzero(difference > 2) <= difference.size * 0.05
 
     @staticmethod
     def overview_fingerprint(hit, hits, image):
@@ -1155,13 +1180,14 @@ class YandexMapsSource:
         patch = image[max(0, top):top + height, max(0, left):left + width]
         if patch.shape[:2] != (height, width):
             return None
-        return patch.tobytes()
+        return width, height, patch.tobytes()
 
     def frames(self):
         self.timings.reset()
         self.candidates = []
         self.rejected = self.detail_checks = 0
         self.cached_candidates = 0
+        self.outside_candidates = 0
         self.area_id, camera = next(self.areas) if self.areas is not None else ("pilot", self.profile.camera)
         overview, image = self.decode_overview(self.capture_overview(camera, self.snapshot))
         if image is not None and self.areas is None and self.profile.grid is not None:

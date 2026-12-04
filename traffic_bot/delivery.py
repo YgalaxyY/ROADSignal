@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import math
 from html import unescape
 from urllib.parse import urlencode, urlsplit
 
@@ -17,6 +18,7 @@ from experiments.traffic_canvas.probe import trfev_from_url
 from experiments.traffic_canvas.replay import ReplaySource
 from traffic_parser.__main__ import run
 from traffic_parser.card_text import russian_card_text
+from traffic_parser.city_boundary import CityBoundary
 from traffic_parser.live_profile import is_krasnodar_traffic_page
 from traffic_parser.sources import RecordedSource
 
@@ -26,6 +28,7 @@ from .ui import EVENT_TITLES, display_time, field, short_text
 
 LOG = logging.getLogger(__name__)
 MAP_PREVIEW_CAPTION_LIMIT = 1024
+CITY_BOUNDARY_MARGIN_M = 30
 
 
 def run_engineering_replay(store: TelegramStore) -> dict:
@@ -165,9 +168,10 @@ async def send_notification(bot, chat_id, event, *, map_preview: bytes | None = 
 class Delivery:
     def __init__(self, store: TelegramStore, live_bounds: Bounds | None = None, *, live_enabled=True,
                  recipient_id: int | None = None, publications_enabled=False, attach_map_preview=False,
-                 require_complete_live_alerts=False):
+                 require_complete_live_alerts=False, live_boundary: CityBoundary | None = None):
         self.store = store
         self.live_bounds = live_bounds
+        self.live_boundary = live_boundary
         self.live_enabled = live_enabled
         self.recipient_id = recipient_id
         self.publications_enabled = publications_enabled and recipient_id is not None
@@ -181,6 +185,20 @@ class Delivery:
         if self.live_bounds is None:
             return "live_bounds_missing"
         point = event_coordinates(event)
+        if self.live_boundary is not None:
+            if point is None:
+                return "live_coordinates_missing"
+            accuracy = (event.get("location") or {}).get("accuracy_m")
+            margin = CITY_BOUNDARY_MARGIN_M
+            if accuracy is not None:
+                if type(accuracy) not in (int, float) or not 0 <= accuracy < math.inf:
+                    return "live_boundary_uncertain"
+                margin = max(margin, accuracy)
+            position = self.live_boundary.classify(point, margin_m=margin)
+            if position == "outside":
+                return "outside_live_boundary"
+            if position != "inside":
+                return "live_boundary_uncertain"
         if point is not None:
             return None if self.live_bounds.contains(point) else "outside_live_bounds"
         verified_bounds = event.get("verified_window_bounds")
@@ -238,7 +256,7 @@ class Delivery:
                         continue
                     reason = self.rejection_reason(event_key, event)
                 if reason:
-                    if reason not in ("live_coordinates_missing", "live_bounds_missing"):
+                    if reason not in ("live_coordinates_missing", "live_bounds_missing", "live_boundary_uncertain"):
                         self.store.finish_attempt(event_key, chat_id, reason, cancelled=True)
                         LOG.info("telegram_delivery_cancelled reason=%s", reason)
                     continue
