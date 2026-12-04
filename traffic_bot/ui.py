@@ -87,11 +87,13 @@ def admin_menu(sending):
     )
 
 
-def recipient_view(status, monitor_available, sending, *, monitor_starting=False):
+def recipient_view(status, monitor_available, sending, *, monitor_starting=False, no_active_marks=False):
     if status == "active":
         title = "Подписка активна"
         if not sending:
             detail = "Рассылка временно приостановлена."
+        elif no_active_marks:
+            detail = "Сейчас монитор не видит отметок ДТП. Новые подтверждённые отметки появятся здесь."
         elif monitor_available:
             detail = "Подтверждённые ДТП будут появляться в этом чате."
         elif monitor_starting:

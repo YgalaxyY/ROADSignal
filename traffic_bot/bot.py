@@ -14,7 +14,10 @@ from experiments.traffic_canvas.coverage import Bounds
 from traffic_parser.city_boundary import CityBoundary
 
 from .delivery import Delivery, run_engineering_replay, send_notification
-from .panel import RECIPIENT_GROUPS, SYSTEM_VIEWS, history_view, recipient_view, recipients_view, source_can_read, system_view
+from .panel import (
+    RECIPIENT_GROUPS, SYSTEM_VIEWS, history_view, recipient_view, recipients_view, source_can_read, source_is_ready,
+    system_view,
+)
 from .storage import TelegramStore
 from .ui import back, keyboard, recipient_view as subscription_view, short_text
 
@@ -106,14 +109,18 @@ class TelegramHandlers:
                     and cycle.get("frame_available") is True and cycle.get("application_ready") is True)
         available = self.live_configured and (source_can_read(phase, cycle) or degraded)
         starting = self.live_configured and phase == "starting"
-        return subscription_view(status, available, self.store.sending_enabled(), monitor_starting=starting)
+        empty = available and cycle.get("status") == "empty" and source_is_ready(phase, cycle)
+        return subscription_view(status, available, self.store.sending_enabled(), monitor_starting=starting,
+                                 no_active_marks=empty)
 
-    async def show_subscription(self, bot, chat_id, status, *, legacy_message_id=None):
+    async def show_subscription(self, bot, chat_id, status, *, new_message=False, legacy_message_id=None):
         current = self.store.subscription_message_id(chat_id)
+        target = None if new_message else current or legacy_message_id
         message_id = await show(bot, chat_id, *self.subscription_screen(status),
-                                message_id=current or legacy_message_id)
+                                message_id=target)
         if message_id != current:
             self.store.set_subscription_message_id(chat_id, message_id)
+        return message_id
 
     def set_monitor_status(self, phase, cycle=None):
         self.monitor_phase = phase
@@ -151,12 +158,14 @@ class TelegramHandlers:
         record = self.store.register_start(user_id, name)
         if record.status == "pending" and not record.request_notified_at:
             try:
-                await show(bot, self.admin_id, *recipient_view(record, request=True))
+                request_id = await show(bot, self.admin_id, *recipient_view(record, request=True))
             except TelegramError as error:
                 LOG.warning("subscription_request_notice_failed error=%s", type(error).__name__)
             else:
                 self.store.mark_request_notified(user_id)
-        await self.show_subscription(bot, user_id, record.status)
+                LOG.info("telegram_subscription_request_sent message_id=%d", request_id)
+        message_id = await self.show_subscription(bot, user_id, record.status, new_message=True)
+        LOG.info("telegram_subscription_start_answered status=%s message_id=%d", record.status, message_id)
 
     async def command(self, action, update, context):
         user_id = private_user_id(update)
@@ -268,6 +277,7 @@ class TelegramHandlers:
             if not self.store.decide_request(chat_id, approve=action == "approve"):
                 note = "Запрос уже обработан."
             elif action == "approve":
+                LOG.info("telegram_subscription_approved status_message_id=%s", self.store.subscription_message_id(chat_id))
                 note = await self.subscription_notice(bot, record, "active", "Получатель подключён.")
             else:
                 note = await self.subscription_notice(bot, record, "declined", "Запрос отклонён.")
