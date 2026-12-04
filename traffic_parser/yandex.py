@@ -1292,16 +1292,28 @@ class YandexMapsSource:
         radius = max(100, location.get("accuracy_m") or 0)
         lat_margin = radius / 110_000
         lon_margin = lat_margin / math.cos(math.radians(latitude))
+        bounds = Bounds(longitude - lon_margin, latitude - lat_margin, longitude + lon_margin, latitude + lat_margin)
         detail_zoom = self.profile.detail_zoom if self.profile.overview is not None else None
         camera = Camera(latitude, longitude, max(14, int(self.snapshot.view.zoom), int(detail_zoom or 0)))
-        required = tiles_covering(Bounds(longitude - lon_margin, latitude - lat_margin,
-                                        longitude + lon_margin, latitude + lat_margin), int(camera.zoom))
+        try:
+            confirmed, reason = self.read_removal_link(identifier, parts, camera, bounds, generation)
+            if (reason in ("layer_incomplete", "layer_mixed") and self.profile.overview is not None
+                    and self.snapshot.view.zoom < camera.zoom):
+                confirmed, _ = self.read_removal_link(identifier, parts, self.snapshot.view,
+                                                      self.profile.overview, generation)
+            return confirmed
+        finally:
+            if not self.controller.adapter.blocked:
+                self.restore_overview(self.snapshot)
+
+    def read_removal_link(self, identifier, parts, camera, bounds, generation):
+        required = tiles_covering(bounds, int(camera.zoom))
         if not required:
-            return False
+            return False, "unverified_view"
         controller = self.controller
         adapter, page = controller.adapter, controller.page
         url = parts._replace(query=urlencode({
-            "ll": f"{longitude:.8f},{latitude:.8f}", "z": int(camera.zoom), "trfev": identifier,
+            "ll": f"{camera.longitude:.8f},{camera.latitude:.8f}", "z": int(camera.zoom), "trfev": identifier,
         }), fragment="").geturl()
         confirmed = False
         reason = "unverified_view"
@@ -1350,13 +1362,10 @@ class YandexMapsSource:
         except PlaywrightError:
             reason = "browser_read_failed"
             adapter.check_access(page)
-        finally:
-            if not adapter.blocked:
-                self.restore_overview(self.snapshot)
         LOG.info("marker_removal_public_link trfev=%s confirmed=%s reason=%s zoom=%g tiles=%s/%d version=%s",
                  identifier, confirmed, reason, camera.zoom, coverage.loaded if coverage is not None else None,
                  len(required), coverage.version if coverage is not None else None)
-        return confirmed
+        return confirmed, reason
 
     def select_candidates(self, hits, image, retry_details, *, force_reobserve=False):
         if self.profile.overview is None:
