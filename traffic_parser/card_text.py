@@ -24,6 +24,7 @@ LANE_LABELS = {
     "left lane": "левый ряд", "middle lane": "средний ряд", "right lane": "правый ряд",
     "sol şerit": "левый ряд", "orta şerit": "средний ряд", "sağ şerit": "правый ряд",
 }
+RUSSIAN_LANES = frozenset(LANE_LABELS.values())
 CLOCK = re.compile(r"([0-9]{1,2}):([0-5][0-9])(?:\s+([AP]M|Ö[ÖS]))?", re.IGNORECASE)
 
 
@@ -61,6 +62,18 @@ def russian_lane_label(value):
     if any(label is None for label in labels):
         return value
     return ", ".join(labels).capitalize() + ("." if text.endswith(".") else "")
+
+
+def card_lane_note(value):
+    if not isinstance(value, str):
+        return None
+    labels = [item.strip().casefold() for item in value.strip().removesuffix(".").split(",")]
+    if any(label not in RUSSIAN_LANES for label in labels):
+        return None
+    lanes = [label.removesuffix(" ряд") for label in dict.fromkeys(labels)]
+    if len(lanes) == 1:
+        return f"Ряд по карточке — {lanes[0]}"
+    return f"Ряды по карточке — {', '.join(lanes[:-1])} и {lanes[-1]}"
 
 
 def russian_card_text(card):

@@ -17,7 +17,7 @@ from experiments.traffic_canvas.monitor import DEFAULT_MANIFEST
 from experiments.traffic_canvas.probe import trfev_from_url
 from experiments.traffic_canvas.replay import ReplaySource
 from traffic_parser.__main__ import run
-from traffic_parser.card_text import russian_card_text
+from traffic_parser.card_text import card_lane_note, russian_card_text
 from traffic_parser.city_boundary import CityBoundary
 from traffic_parser.live_profile import is_krasnodar_traffic_page
 from traffic_parser.sources import RecordedSource
@@ -127,7 +127,7 @@ def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, In
     place = event_place(event)
     if source == "yandex_live" and f" ({OSM_ATTRIBUTION})" in place:
         place = place.replace(f" ({OSM_ATTRIBUTION})", "", 1)
-        footer += f"\nОриентир · {OSM_ATTRIBUTION}"
+        footer += f"\n{OSM_ATTRIBUTION}"
     if place := field(place, 340):
         if source == "yandex_live":
             sections[0] += "\nКраснодар"
@@ -138,7 +138,9 @@ def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, In
         sections.append("📍 Местоположение доступно по ссылке")
     shown_time = card.get("shown_time")
     card_time = display_time(shown_time, require_offset=True) or field(shown_time, 120)
-    description = field(card.get("description"), description_limit)
+    description = card.get("description")
+    lane_note = card_lane_note(description) if source == "yandex_live" else None
+    description = field(lane_note or description, description_limit)
     if card_time:
         lines.append(f"🕒 Время в карточке: {card_time}")
     if description:
