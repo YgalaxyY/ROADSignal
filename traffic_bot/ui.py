@@ -11,7 +11,6 @@ PAGE_SIZE = 5
 OSM_DATA_CREDIT = 'Улицы и граница города · <a href="https://www.openstreetmap.org/copyright">© OpenStreetMap</a>'
 SUBSCRIPTION = {
     "active": "🟢 Подписка активна",
-    "invited": "🟡 Ждёт запуска бота",
     "pending": "🟡 Ожидает подключения",
     "disabled": "⚪ Подписка отключена",
     "declined": "🔴 Запрос отклонён",

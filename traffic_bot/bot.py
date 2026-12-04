@@ -20,6 +20,7 @@ from .ui import back, keyboard, recipient_view as subscription_view, short_text
 
 
 LOG = logging.getLogger(__name__)
+DENIED = "Доступ только для администратора."
 LEGACY_DIAGNOSTIC_ACTIONS = {"tools", "demo", "demo_confirm", "test", "replay"}
 TEST_NOTIFICATION = {
     "origin": "delivery_test",
@@ -148,12 +149,20 @@ class TelegramHandlers:
             return
         name = short_text(" ".join(update.effective_user.full_name.split()), 100) or None
         record = self.store.register_start(user_id, name)
-        if record is not None:
-            await self.show_subscription(bot, user_id, record.status)
+        if record.status == "pending" and not record.request_notified_at:
+            try:
+                await show(bot, self.admin_id, *recipient_view(record, request=True))
+            except TelegramError as error:
+                LOG.warning("subscription_request_notice_failed error=%s", type(error).__name__)
+            else:
+                self.store.mark_request_notified(user_id)
+        await self.show_subscription(bot, user_id, record.status)
 
     async def command(self, action, update, context):
         user_id = private_user_id(update)
         if user_id != self.admin_id:
+            if user_id is not None:
+                await context.bot.send_message(user_id, DENIED)
             return
         if action == "disable":
             action = "remove"
@@ -165,7 +174,7 @@ class TelegramHandlers:
         user_id = private_user_id(update)
         section, _, payload = query.data.partition(":")
         if user_id is None or (section == "admin" and user_id != self.admin_id):
-            await query.answer()
+            await query.answer(DENIED, show_alert=True)
             return
         await query.answer()
         respond = partial(show, context.bot, user_id, query=query)
@@ -174,7 +183,7 @@ class TelegramHandlers:
             await self.admin_action(action, context.bot, args, respond)
         elif payload in ("home", "status", "about"):
             record = self.store.recipient(user_id)
-            if record is None or record.status != "active":
+            if record is None:
                 return
             message = query.message
             markup = getattr(message, "reply_markup", None)
@@ -251,14 +260,10 @@ class TelegramHandlers:
         record = self.store.recipient(chat_id)
         note = None
         if action == "add":
-            self.store.add(chat_id, wait_for_start=True)
-            added = self.store.recipient(chat_id)
-            if added.status == "invited":
-                note = "Приглашение сохранено. Получателю нужно нажать «Старт» в личном чате с ботом."
-            else:
-                note = "Получатель подключён."
-                if record and record.status != "active":
-                    note = await self.subscription_notice(bot, record, "active", note)
+            self.store.add(chat_id)
+            note = "Получатель подключён."
+            if record and record.status != "active":
+                note = await self.subscription_notice(bot, record, "active", note)
         elif action in ("approve", "decline"):
             if not self.store.decide_request(chat_id, approve=action == "approve"):
                 note = "Запрос уже обработан."
@@ -268,18 +273,12 @@ class TelegramHandlers:
                 note = await self.subscription_notice(bot, record, "declined", "Запрос отклонён.")
         elif action == "enable":
             if self.store.enable(chat_id):
-                if self.store.recipient(chat_id).status == "invited":
-                    note = "Приглашение восстановлено. Получателю нужно нажать «Старт»."
-                else:
-                    note = await self.subscription_notice(bot, record, "active", "Подписка включена.")
+                note = await self.subscription_notice(bot, record, "active", "Подписка включена.")
             else:
                 note = "Состояние подписки уже изменилось."
         elif action == "disable_confirm":
             if self.store.disable(chat_id):
-                if record.status == "invited":
-                    note = "Приглашение отозвано."
-                else:
-                    note = await self.subscription_notice(bot, record, "disabled", "Получатель отключён.")
+                note = await self.subscription_notice(bot, record, "disabled", "Получатель отключён.")
             else:
                 note = "Получатель уже отключён."
         if action in ("recipient", "disable", "remove"):
