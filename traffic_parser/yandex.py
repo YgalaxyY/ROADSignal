@@ -1164,11 +1164,13 @@ class YandexMapsSource:
                         return controller.capture(current, self.timings, current_view=True)
         return controller.capture(camera, self.timings)
 
-    def update_removal_recheck(self, has_pending_absence, accepted_new_generation):
+    def update_removal_recheck(self, has_pending_absence, fresh_overview, *, removed):
+        if removed:
+            self.removal_rechecks = 0
         if not has_pending_absence:
             self.removal_recheck_at = None
             self.removal_rechecks = 0
-        elif (self.profile.overview is not None and accepted_new_generation
+        elif (self.profile.overview is not None and fresh_overview and self.removal_recheck_at is None
                 and self.removal_rechecks < self.profile.removal_observations - 1):
             self.removal_recheck_at = time.monotonic() + ROAD_EVENT_RECHECK_SECONDS
 
@@ -1251,8 +1253,8 @@ class YandexMapsSource:
                     and self.controller.adapter.road_event_tiles.inspect(required).revision == revision)
         return False
 
-    def absence_visible(self, event, controls):
-        """Require a visible reference and exclude overlapping markers around the last position."""
+    def absence_visible(self, event, controls, *, empty_overview=False):
+        """Check the marker's last position against the complete city overview or a local reference."""
         view = self.snapshot.view
         box = self.snapshot.camera["capture_box_css"]
         try:
@@ -1270,8 +1272,8 @@ class YandexMapsSource:
             return False
         margin = OVERVIEW_MARKER_SEPARATION_CSS
         return (margin <= x <= box["width"] - margin and margin <= y <= box["height"] - margin
-                and any(math.hypot(control["x"] - x, control["y"] - y) <= ROAD_EVENT_CONTROL_RADIUS_CSS
-                        for control in controls)
+                and (empty_overview or any(math.hypot(control["x"] - x, control["y"] - y) <= ROAD_EVENT_CONTROL_RADIUS_CSS
+                                           for control in controls))
                 and all(math.hypot(hit.x - x, hit.y - y) >= margin for hit in self.candidates))
 
     def confirm_removal_link(self, event, generation):

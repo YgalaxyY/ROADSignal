@@ -180,15 +180,16 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             removed_ids = []
             road_event_layer = None
             if isinstance(source, YandexMapsSource):
-                accepted_new_generation = False
                 road_event_layer = source.road_event_layer
                 generation = source.road_event_generation
                 complete_read = (bounds is None and status in ("empty", "events") and snapshot.application_ready is True
                                  and source.coverage_ids == {source.area_id}
                                  and not (outside_candidates or result["invalidated_reads"] or result["unknown"]))
+                empty_overview = (source.profile.overview is not None and status == "empty" and candidate_count == 0)
                 if not complete_read or (generation is None and snapshot.data_freshness != "loading"):
                     state.absent.clear()
-                if generation is not None and observed_ids and (source.area_id, generation) != last_removal_attempt:
+                if (generation is not None and (observed_ids or empty_overview)
+                        and (source.area_id, generation) != last_removal_attempt):
                     last_removal_attempt = source.area_id, generation
                     confirmed_reads = sum(event.get("observation_valid") is True for event in result["events"])
                     if (complete_read and not cached_candidates and confirmed_reads == len(observed_ids)
@@ -201,16 +202,19 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                                                                     evidence_bounds, source.profile.removal_observations,
                                                                     generation=generation,
                                                                     absence_visible=lambda event: source.absence_visible(
-                                                                        event, controls),
+                                                                        event, controls, empty_overview=empty_overview),
                                                                     confirm_removal=source.confirm_removal_link),
                         )
-                        accepted_new_generation = True
                         for identifier, count in state.absent.items():
-                            LOG.info("live_marker_absence_confirmed trfev=%s generation=%s observations=%d/%d",
-                                     identifier, generation.isoformat(), count, source.profile.removal_observations)
+                            LOG.info("live_marker_absence_confirmed trfev=%s generation=%s observations=%d/%d empty=%s",
+                                     identifier, generation.isoformat(), count, source.profile.removal_observations,
+                                     empty_overview)
+                        for identifier in removed_ids:
+                            LOG.info("live_marker_removal_confirmed trfev=%s generation=%s empty=%s",
+                                     identifier, generation.isoformat(), empty_overview)
                     else:
                         state.absent.clear()
-                source.update_removal_recheck(bool(state.absent), accepted_new_generation)
+                source.update_removal_recheck(bool(state.absent), generation is not None, removed=bool(removed_ids))
             if output_directory is not None and cycle <= diagnostic_limit:
                 timings.measure("diagnostics", diagnostics, output_directory, cycle, source.snapshot, source.candidates)
             ms = timings.report()
