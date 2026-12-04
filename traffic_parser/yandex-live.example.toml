@@ -8,6 +8,8 @@ refresh = "in_place"
 lookup_marker_location = false
 # Optional close-up before trusting a more precise landmark. The same trfev must be re-read.
 # detail_zoom = 17.76
+# Use a confirmed close-up for the Telegram photo.
+attach_map_preview = false
 # Minimum for event reading, from confirmed access conditions. The one-page browser check uses --interval-ms.
 min_interval_ms = 0
 

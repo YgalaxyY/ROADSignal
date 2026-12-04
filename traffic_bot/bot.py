@@ -76,12 +76,13 @@ def page_args(args, groups, default):
 
 class TelegramHandlers:
     def __init__(self, admin_id: int, store: TelegramStore, live_bounds: Bounds | None = None, *,
-                 live_enabled=True, owner_only=False, publications_enabled=False):
+                 live_enabled=True, owner_only=False, publications_enabled=False, attach_map_preview=False):
         self.admin_id = admin_id
         self.store = store
         self.owner_only = owner_only
         self.delivery = Delivery(store, live_bounds, live_enabled=live_enabled,
-                                 recipient_id=admin_id if owner_only else None, publications_enabled=publications_enabled)
+                                 recipient_id=admin_id if owner_only else None, publications_enabled=publications_enabled,
+                                 attach_map_preview=attach_map_preview)
         self.live_configured = live_enabled and live_bounds is not None
         self.monitor_phase = "off"
         self.latest_cycle = {}

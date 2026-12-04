@@ -61,6 +61,9 @@ class SQLiteState:
         """Optional history update within the same transaction as the outbox."""
         return location
 
+    def store_map_preview(self, identifier, image):
+        """Optional snapshot storage provided by the parser history."""
+
     def _fill_location(self, table, identifier, location):
         row = self.database.execute(f"SELECT payload FROM {table} WHERE trfev = ?", (identifier,)).fetchone()
         if row is None:

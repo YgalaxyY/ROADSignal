@@ -212,7 +212,8 @@ def main():
                 if create_publication_owner:
                     store.add(admin_id)
                 handlers = TelegramHandlers(admin_id, store, live_bounds, live_enabled=live_args is not None,
-                                            owner_only=args.owner_only, publications_enabled=publications is not None)
+                                            owner_only=args.owner_only, publications_enabled=publications is not None,
+                                            attach_map_preview=live_args is not None and live_args[0].attach_map_preview)
                 if live_args:
                     monitor = LiveMonitor(*live_args, handlers, channel=args.channel, headed=args.headed,
                                           quiet_first_pass=args.quiet_first_pass,

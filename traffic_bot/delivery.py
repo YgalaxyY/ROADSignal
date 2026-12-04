@@ -3,11 +3,12 @@
 import asyncio
 import json
 import logging
+from html import unescape
 from urllib.parse import urlencode, urlsplit
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, LinkPreviewOptions
 from telegram.constants import ParseMode
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 
 from experiments.traffic_canvas.core import CycleConfig, DetectorConfig
 from experiments.traffic_canvas.coverage import Bounds
@@ -23,6 +24,7 @@ from .ui import EVENT_TITLES, display_time, field, short_text
 
 
 LOG = logging.getLogger(__name__)
+MAP_PREVIEW_CAPTION_LIMIT = 1024
 
 
 def run_engineering_replay(store: TelegramStore) -> dict:
@@ -77,7 +79,7 @@ def event_place(event: dict) -> str:
     return place
 
 
-def notification(event: dict) -> tuple[str, InlineKeyboardMarkup | None]:
+def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, InlineKeyboardMarkup | None]:
     card = event.get("card") or {}
     source = event.get("source")
     if is_publication_alert(event.get("publication_key", ""), event):
@@ -113,7 +115,7 @@ def notification(event: dict) -> tuple[str, InlineKeyboardMarkup | None]:
         sections.append("📍 Местоположение доступно по ссылке")
     shown_time = card.get("shown_time")
     card_time = display_time(shown_time, require_offset=True) or field(shown_time, 120)
-    description = field(card.get("description"), 1200)
+    description = field(card.get("description"), description_limit)
     lines = []
     if card_time:
         lines.append(f"🕒 Время в карточке: {card_time}")
@@ -125,7 +127,21 @@ def notification(event: dict) -> tuple[str, InlineKeyboardMarkup | None]:
     return "\n\n".join(sections), markup
 
 
-async def send_notification(bot, chat_id, event):
+async def send_notification(bot, chat_id, event, *, map_preview: bytes | None = None):
+    if map_preview is not None:
+        caption, keyboard = notification(event, description_limit=320)
+        # The formatter generates only bold markup and escapes all dynamic text.
+        plain = unescape(caption.replace("<b>", "").replace("</b>", ""))
+        if len(plain.encode("utf-16-le")) // 2 <= MAP_PREVIEW_CAPTION_LIMIT:
+            try:
+                await bot.send_photo(
+                    chat_id=chat_id, photo=InputFile(map_preview, filename="road-incident.jpg"),
+                    caption=caption, reply_markup=keyboard, parse_mode=ParseMode.HTML,
+                )
+            except BadRequest:
+                LOG.info("map_preview_rejected sending_text=true")
+            else:
+                return
     text, keyboard = notification(event)
     await bot.send_message(
         chat_id=chat_id, text=text, reply_markup=keyboard, parse_mode=ParseMode.HTML,
@@ -135,12 +151,13 @@ async def send_notification(bot, chat_id, event):
 
 class Delivery:
     def __init__(self, store: TelegramStore, live_bounds: Bounds | None = None, *, live_enabled=True,
-                 recipient_id: int | None = None, publications_enabled=False):
+                 recipient_id: int | None = None, publications_enabled=False, attach_map_preview=False):
         self.store = store
         self.live_bounds = live_bounds
         self.live_enabled = live_enabled
         self.recipient_id = recipient_id
         self.publications_enabled = publications_enabled and recipient_id is not None
+        self.attach_map_preview = live_enabled and attach_map_preview
         self.lock = asyncio.Lock()
 
     def rejection_reason(self, event_key: str, event: dict) -> str | None:
@@ -169,6 +186,8 @@ class Delivery:
         async with self.lock:
             if not (self.live_enabled or self.publications_enabled) or not self.store.sending_enabled():
                 return 0, 0
+            preview_event_key = None
+            preview = None
             for event_key, chat_id, payload in self.store.outstanding(include_failed):
                 if only_event_key is not None and event_key != only_event_key:
                     continue
@@ -191,7 +210,13 @@ class Delivery:
                 if not self.store.begin_attempt(event_key, chat_id):
                     continue
                 try:
-                    await send_notification(bot, chat_id, event)
+                    map_preview = None
+                    if self.attach_map_preview and is_live_alert(event_key, event):
+                        if preview_event_key != event_key:
+                            preview_event_key = event_key
+                            preview = self.store.map_preview(event["trfev"])
+                        map_preview = preview
+                    await send_notification(bot, chat_id, event, map_preview=map_preview)
                 except TelegramError as error:
                     kind = type(error).__name__
                     self.store.finish_attempt(event_key, chat_id, kind)

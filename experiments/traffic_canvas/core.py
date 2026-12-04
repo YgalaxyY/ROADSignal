@@ -16,6 +16,7 @@ from .probe import MULTI_SCALES, Coordinates, Detection, Location, find_markers,
 
 LOG = logging.getLogger(__name__)
 LOG.addHandler(logging.NullHandler())
+MAX_MAP_PREVIEW_BYTES = 1_048_576
 
 
 class SourceHalted(ValueError):
@@ -23,11 +24,12 @@ class SourceHalted(ValueError):
 
 
 class LocationLookupHalted(SourceHalted):
-    """Keep an already observed position when a later map action halts the source."""
+    """Keep details already observed when a later map action halts the source."""
 
-    def __init__(self, reason: str, location: Location):
+    def __init__(self, reason: str, location: Location | None, preview: bytes | None = None):
         super().__init__(reason)
         self.location = location
+        self.preview = preview
 
 
 class CardReply(TypedDict):
@@ -43,9 +45,17 @@ class CardReply(TypedDict):
 
 CardReader = Callable[[int, int], CardReply]
 PixelLocator = Callable[[int, int], Location | None]
-EventLocator = Callable[[str, int, int], Location | None]
 Detector = Callable[[np.ndarray], list[Detection]]
 NotificationSink = Callable[[dict], None]
+
+
+@dataclass(frozen=True)
+class MarkerDetails:
+    location: Location | None = None
+    preview: bytes | None = None
+
+
+EventLocator = Callable[[dict, int, int], MarkerDetails | None]
 
 
 @dataclass(frozen=True)
@@ -58,6 +68,7 @@ class Frame:
     delay_ms: float = 0
     observation: dict | None = None
     lookup_location: EventLocator | None = None
+    capture_map_preview: bool = False
 
 
 class FrameSource(Protocol):
@@ -69,6 +80,7 @@ class FrameSource(Protocol):
 class State(Protocol):
     def register(self, event: dict) -> bool | None: ...
     def update_location(self, identifier: str, location: dict) -> dict: ...
+    def store_map_preview(self, identifier: str, image: bytes) -> None: ...
     def pending(self) -> list[dict]: ...
     def acknowledge(self, identifier: str) -> None: ...
 
@@ -145,13 +157,13 @@ class Processor:
         self.bounds = bounds
         self.measure = measure or (lambda _, operation, *args: operation(*args))
 
-    def _lookup_location(self, lookup, event, x, y, fields):
+    def _lookup_location(self, lookup, event, x, y, fields, *, capture_map_preview):
         halt = None
         try:
-            point = self.measure("location", lookup, event["trfev"], x, y)
+            details = self.measure("location", lookup, event, x, y)
         except LocationLookupHalted as error:
             halt = error
-            point = error.location
+            details = MarkerDetails(error.location, error.preview)
         except SourceHalted:
             raise
         except Exception as error:
@@ -159,8 +171,10 @@ class Processor:
                 **fields, "x": x, "y": y, "error_type": type(error).__name__,
             }})
             return
-        if point is not None:
-            location = asdict(point)
+        if details is None:
+            return
+        if details.location is not None and event["location"] is None:
+            location = asdict(details.location)
             location["address"] = event["card"].get("address") or location["address"]
             try:
                 event["location"] = self.state.update_location(event["trfev"], location)
@@ -168,6 +182,17 @@ class Processor:
                 if halt is not None:
                     raise halt from error
                 raise
+        if capture_map_preview and details.preview is not None:
+            try:
+                self.state.store_map_preview(event["trfev"], details.preview)
+            except SourceHalted as error:
+                if halt is not None:
+                    raise halt from error
+                raise
+            except Exception as error:
+                LOG.warning("map_preview_store_failed", extra={"fields": {
+                    **fields, "trfev": event["trfev"], "error_type": type(error).__name__,
+                }})
         if halt is not None:
             raise halt
 
@@ -180,7 +205,7 @@ class Processor:
         }
         hits = self.detector(frame.image) if frame.image is not None else []
         # A configured bounds filter must decide before registration.
-        lookup = frame.lookup_location if self.bounds is None else None
+        lookup = frame.lookup_location
         location_lookups = []
         if frame.image is None:
             LOG.warning("frame_unavailable", extra={"fields": fields})
@@ -234,12 +259,14 @@ class Processor:
                 result["duplicates"].append(event["trfev"])
             elif new is None:
                 result["unknown"] += 1
-            elif lookup is not None and location is None and not response.get("view_invalidated"):
+            elif (lookup is not None and (location is None or frame.capture_map_preview)
+                  and not response.get("view_invalidated")):
                 location_lookups.append((observed, hit.x, hit.y))
 
         if lookup is not None:
             for observed, x, y in location_lookups:
-                self._lookup_location(lookup, observed, x, y, fields)
+                self._lookup_location(lookup, observed, x, y, fields,
+                                      capture_map_preview=frame.capture_map_preview)
 
         for event in self.state.pending():
             identifier = event["trfev"]

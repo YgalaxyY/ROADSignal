@@ -3,6 +3,7 @@
 import json
 from datetime import datetime, timezone
 
+from experiments.traffic_canvas.core import MAX_MAP_PREVIEW_BYTES
 from experiments.traffic_canvas.state import SQLiteState
 
 
@@ -53,12 +54,28 @@ class ParserState(SQLiteState):
                     last_attempt_at TEXT NOT NULL, last_success_at TEXT
                 )
             """)
+            database.execute("""
+                CREATE TABLE IF NOT EXISTS parser_map_previews (
+                    trfev TEXT PRIMARY KEY NOT NULL, image BLOB NOT NULL
+                )
+            """)
 
     def register(self, event):
         return self.timings.measure("sqlite", super().register, event)
 
     def update_location(self, identifier, location):
         return self.timings.measure("sqlite", super().update_location, identifier, location)
+
+    def store_map_preview(self, identifier, image):
+        if (not isinstance(image, bytes) or len(image) > MAX_MAP_PREVIEW_BYTES
+                or not image.startswith(b"\xff\xd8") or not image.endswith(b"\xff\xd9")):
+            raise ValueError("Снимок карты должен быть JPEG размером до 1 МиБ.")
+        with self.database:
+            self.timings.measure("sqlite", self.database.execute, """
+                INSERT INTO parser_map_previews (trfev, image)
+                SELECT trfev, ? FROM parser_events WHERE trfev = ?
+                ON CONFLICT (trfev) DO NOTHING
+            """, (image, identifier))
 
     def pending(self):
         return self.timings.measure("sqlite", super().pending)

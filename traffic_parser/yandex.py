@@ -11,10 +11,14 @@ from email.utils import parsedate_to_datetime
 from itertools import cycle
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+import cv2 as cv
+import numpy as np
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
-from experiments.traffic_canvas.core import Frame, LocationLookupHalted, SourceHalted
+from experiments.traffic_canvas.core import (
+    MAX_MAP_PREVIEW_BYTES, Frame, LocationLookupHalted, MarkerDetails, SourceHalted,
+)
 from experiments.traffic_canvas.coverage import coverage_plan
 from experiments.traffic_canvas.probe import (
     ACCIDENT_TITLES, BALLOON, FIELD, Coordinates, Location, decode_image, parse_card_fields, trfev_from_url,
@@ -63,6 +67,20 @@ def matches_camera(actual, expected):
         and abs(actual.longitude - expected.longitude) <= 0.000005
         and abs(actual.zoom - expected.zoom) <= 0.02
     )
+
+
+def encode_map_preview(png, hit):
+    image = cv.imdecode(np.frombuffer(png, dtype=np.uint8), cv.IMREAD_COLOR)
+    if image is None:
+        return None
+    height, width = image.shape[:2]
+    if width + height > 10_000 or max(width, height) > 20 * min(width, height):
+        return None
+    radius = max(hit.width or 18, hit.height or 18) // 2 + 6
+    cv.circle(image, (hit.x, hit.y), radius, (0, 0, 0), 4, cv.LINE_AA)
+    cv.circle(image, (hit.x, hit.y), radius, (35, 220, 255), 2, cv.LINE_AA)
+    success, jpeg = cv.imencode(".jpg", image, [cv.IMWRITE_JPEG_QUALITY, 85])
+    return jpeg.tobytes() if success and jpeg.nbytes <= MAX_MAP_PREVIEW_BYTES else None
 
 
 class FreshCardReader:
@@ -582,45 +600,62 @@ class YandexMapsSource:
             LOG.info("marker_location_unavailable error=%s", type(error).__name__)
         return location
 
-    def lookup_location(self, overview, identifier, x, y):
-        location = self.lookup_at_view(overview, x, y)
+    def lookup_location(self, overview, event, x, y):
+        known = event["location"]
+        if known is not None:
+            location = Location(**{**known, "coordinates": Coordinates(**known["coordinates"])})
+        elif self.profile.lookup_marker_location:
+            location = self.lookup_at_view(overview, x, y)
+        else:
+            location = None
         if location is None or self.detail_detector is None or self.profile.detail_zoom is None:
-            return location
+            return MarkerDetails(location)
         try:
-            return self.refine_marker_location(overview, identifier, location)
+            return self.refine_marker_location(overview, event["trfev"], location, refine_location=known is None)
         except LocationLookupHalted:
             raise
         except SourceHalted as error:
             raise LocationLookupHalted(str(error), location) from error
 
-    def refine_marker_location(self, overview, identifier, location):
+    def refine_marker_location(self, overview, identifier, location, *, refine_location):
         controller = self.controller
         point = location.coordinates
         target = Camera(point.latitude, point.longitude, self.profile.detail_zoom)
+        preview = None
         try:
             detail = controller.capture(target, self.timings)
             if not detail.available:
-                return location
+                return MarkerDetails(location)
             image = decode_image(detail.png)
             cx, cy = image.shape[1] / 2, image.shape[0] / 2
             hit = min(self.detail_detector(image), key=lambda item: math.hypot(item.x - cx, item.y - cy),
                       default=None)
             if hit is None:
-                return location
+                return MarkerDetails(location)
             reply = controller.read_card(hit.x, hit.y, self.card_timeout_ms, snapshot=detail)
             if restriction := reply.get("halt_after_record"):
                 raise restriction
             if reply["status"] != "ok" or reply["trfev"] != identifier or reply.get("view_invalidated"):
-                return location
-            return self.lookup_at_view(detail, hit.x, hit.y) or location
-        except SourceHalted:
-            raise
+                return MarkerDetails(location)
+            if self.profile.attach_map_preview:
+                with suppress(cv.error):
+                    preview = encode_map_preview(detail.png, hit)
+            if refine_location:
+                location = self.lookup_at_view(detail, hit.x, hit.y) or location
+            return MarkerDetails(location, preview)
+        except LocationLookupHalted as error:
+            raise LocationLookupHalted(str(error), error.location, preview) from error
+        except SourceHalted as error:
+            raise LocationLookupHalted(str(error), location, preview) from error
         except (PlaywrightError, ValueError) as error:
             LOG.info("marker_detail_unavailable error=%s", type(error).__name__)
-            return location
+            return MarkerDetails(location, preview)
         finally:
             if not controller.adapter.blocked:
-                self.restore_overview(overview)
+                try:
+                    self.restore_overview(overview)
+                except SourceHalted as error:
+                    raise LocationLookupHalted(str(error), location, preview) from error
 
     def restore_overview(self, overview):
         controller = self.controller
@@ -682,13 +717,14 @@ class YandexMapsSource:
         def locate(x, y):
             return self.timings.measure("location", self.locate, overview, x, y)
 
-        def lookup(identifier, x, y):
-            return self.timings.measure("marker_location", self.lookup_location, overview, identifier, x, y)
+        def lookup(event, x, y):
+            return self.timings.measure("marker_location", self.lookup_location, overview, event, x, y)
 
+        use_lookup = self.profile.lookup_marker_location or self.profile.attach_map_preview
         yield Frame(self.area_id, self.name, image, read_card, locate, observation={
             "observed_at": self.snapshot.observed_at, "area_id": self.area_id, "origin": "live",
             "data_freshness": self.snapshot.data_freshness,
-        }, lookup_location=lookup if self.profile.lookup_marker_location else None)
+        }, lookup_location=lookup if use_lookup else None, capture_map_preview=self.profile.attach_map_preview)
 
     def read_overview(self, overview, x, y):
         if not self.controller.camera_matches(overview):
@@ -718,7 +754,8 @@ class YandexMapsSource:
             if reply["status"] != "ok":
                 return CARD_ERROR
             return {**reply, "view_invalidated": True, "verified_window_bounds": None}
-        if (reply["status"] != "ok" or self.detail_detector is None or self.profile.detail_zoom is None
+        if (reply["status"] != "ok" or self.profile.attach_map_preview or self.detail_detector is None
+                or self.profile.detail_zoom is None
                 or reply["card"].get("coordinates")):
             return reply
         point = self.locate(overview, x, y)

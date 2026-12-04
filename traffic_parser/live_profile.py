@@ -90,6 +90,7 @@ class LiveProfile:
     layer_disabled_selector: str | None = None
     verified_window: VerifiedWindow | None = None
     lookup_marker_location: bool = False
+    attach_map_preview: bool = False
 
     @classmethod
     def load(cls, path, *, view_interval_ms=None):
@@ -118,6 +119,9 @@ class LiveProfile:
         lookup_marker_location = raw.get("lookup_marker_location", False)
         if type(lookup_marker_location) is not bool:
             raise ValueError("lookup_marker_location должен быть true или false.")
+        attach_map_preview = raw.get("attach_map_preview", False)
+        if type(attach_map_preview) is not bool:
+            raise ValueError("attach_map_preview должен быть true или false.")
         if window is not None and grid:
             raise ValueError("Проверенное окно задаётся для одного фиксированного вида.")
         overlap = grid.get("overlap", 0.25) if grid else 0.25
@@ -126,6 +130,8 @@ class LiveProfile:
         detail = raw.get("detail_zoom")
         if detail is not None and not (math.isfinite(detail) and camera.zoom < detail <= 24):
             raise ValueError("Детальный масштаб должен быть больше обзорного.")
+        if attach_map_preview and detail is None:
+            raise ValueError("Для снимка крупного плана задайте detail_zoom.")
         template = raw.get("template")
         if not isinstance(template, str) or not template.strip():
             if view_interval_ms is None:
@@ -153,7 +159,7 @@ class LiveProfile:
                    DetectorConfig(threshold, tuple(scales)),
                    layer_disabled_selector=selectors.get("layer_disabled") or None,
                    verified_window=VerifiedWindow.load(**window) if window is not None else None,
-                   lookup_marker_location=lookup_marker_location)
+                   lookup_marker_location=lookup_marker_location, attach_map_preview=attach_map_preview)
 
     def authorize(self, basis):
         if not basis or not basis.strip() or self.min_interval_ms <= 0:

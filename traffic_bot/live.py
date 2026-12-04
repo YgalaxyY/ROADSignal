@@ -175,8 +175,9 @@ class LiveMonitor:
                 browser_ready = True
                 if browser_started is not None:
                     loop.call_soon_threadsafe(browser_started.set_result, None)
+                use_detail = self.profile.lookup_marker_location or self.profile.attach_map_preview
                 source = YandexMapsSource(ctl, self.profile, card_timeout_ms=2000,
-                                          detail_detector=self.detector if self.profile.lookup_marker_location else None)
+                                          detail_detector=self.detector if use_detail else None)
                 try:
                     summary = run(source, self.detector, self.cycle_config, store.live_parser_path, output=publish,
                                   stop_event=self.stop_event, quiet_first_pass=self.quiet_first_pass,

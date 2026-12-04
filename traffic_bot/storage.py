@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from experiments.traffic_canvas.core import MAX_MAP_PREVIEW_BYTES
 from traffic_parser.history import utc_now
 
 
@@ -237,6 +238,23 @@ class TelegramStore:
             metadata = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'parser_source'")
             is_live = metadata.fetchone() and db.execute("SELECT name FROM parser_source").fetchone() == ("yandex_live",)
             yield db if is_live else None
+
+    def map_preview(self, identifier: str) -> bytes | None:
+        try:
+            with self._live_history() as db:
+                if db is None:
+                    return None
+                row = db.execute("""
+                    SELECT image FROM parser_map_previews
+                    WHERE trfev = ? AND typeof(image) = 'blob' AND length(image) BETWEEN 4 AND ?
+                """, (identifier, MAX_MAP_PREVIEW_BYTES)).fetchone()
+        except (OSError, sqlite3.Error):
+            return None
+        if row is not None:
+            image = row[0]
+            if image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9"):
+                return image
+        return None
 
     def last_live_success(self) -> str | None:
         with self._live_history() as db:
