@@ -777,7 +777,7 @@ class YandexMapsSource:
                     raise LocationLookupHalted(str(error), location) from error
         return location
 
-    def capture_centered_view(self, camera, expected_box):
+    def capture_centered_view(self, camera, expected_box, *, search_radius=CENTER_SEARCH_RADIUS_CSS):
         for delay in (0, 4, 10):
             if delay:
                 self.wait_between_views(delay, None)
@@ -795,7 +795,7 @@ class YandexMapsSource:
                 break
             candidates = [(math.hypot(hit.x - width / 2, hit.y - height / 2), hit)
                           for hit in self.detail_detector(image)]
-            nearby = sorted((pair for pair in candidates if pair[0] <= CENTER_SEARCH_RADIUS_CSS),
+            nearby = sorted((pair for pair in candidates if pair[0] <= search_radius),
                             key=lambda pair: pair[0])
             if nearby:
                 return snapshot, nearby
@@ -822,19 +822,21 @@ class YandexMapsSource:
         try:
             detail = controller.capture(target, self.timings)
             if not detail.available:
+                LOG.info("marker_detail_unavailable trfev=%s zoom=%g reason=%s", identifier, target.zoom,
+                         detail.error or "camera_or_layer_unverified")
                 return MarkerDetails(location)
-            image = decode_image(detail.png)
-            cx, cy = image.shape[1] / 2, image.shape[0] / 2
-            hit = min(self.detail_detector(image), key=lambda item: math.hypot(item.x - cx, item.y - cy),
-                      default=None)
-            if hit is None:
+            radius = CENTER_SEARCH_RADIUS_CSS if location.method == "map_center" else math.inf
+            recaptured = self.capture_centered_view(detail.view, detail.camera["capture_box_css"], search_radius=radius)
+            if recaptured is None:
+                LOG.info("marker_detail_unavailable trfev=%s zoom=%g reason=no_centered_frame_or_marker",
+                         identifier, target.zoom)
                 return MarkerDetails(location)
-            reply = controller.read_card(hit.x, hit.y, self.card_timeout_ms, snapshot=detail)
-            if restriction := reply.get("halt_after_record"):
-                raise restriction
-            if reply["status"] != "ok" or reply["trfev"] != identifier or reply.get("view_invalidated"):
+            detail, candidates = recaptured
+            match = self.match_centered_marker(detail, identifier, candidates)
+            if match is None:
                 return MarkerDetails(location)
-            LOG.info("marker_detail_confirmed zoom=%g", detail.view.zoom)
+            hit, _ = match
+            LOG.info("marker_detail_confirmed trfev=%s zoom=%g", identifier, detail.view.zoom)
             if self.profile.attach_map_preview:
                 with suppress(cv.error):
                     preview = encode_map_preview(detail.png, hit)

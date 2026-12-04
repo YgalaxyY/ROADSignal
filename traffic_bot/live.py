@@ -21,6 +21,7 @@ from .panel import last_success
 
 
 LOG = logging.getLogger(__name__)
+PHOTO_PILOT_CYCLES = 4
 
 
 class LiveBrowserStartupError(RuntimeError):
@@ -39,6 +40,7 @@ class LiveMonitor:
         self.headed = headed
         self.quiet_first_pass = quiet_first_pass
         self.single_event_pilot = single_event_pilot
+        self.photo_pilot = single_event_pilot and profile.attach_map_preview
         self.resume_live = resume_live
         self.pilot_passed = False
         self.stop_event = Event()
@@ -102,8 +104,11 @@ class LiveMonitor:
         browser_ready = False
         recipient_id = self.handlers.admin_id if self.handlers.owner_only else None
         pilot_event = None
+        pilot_selection_cycle = None
         pilot_reobserved = False
-        pilot_completed = False
+        pilot_reported = False
+        selection_cycles = self.cycle_config.cycles - 1 if self.photo_pilot else 1
+        send_options = {"require_photo": True} if self.photo_pilot else {}
 
         def report_admin(title, state, detail):
             if not self.single_event_pilot and not self.stop_event.is_set():
@@ -112,18 +117,35 @@ class LiveMonitor:
                         f"Последний успешный цикл: {success}\n\n{detail}")
                 asyncio.run_coroutine_threadsafe(self.notify_admin(bot, text), loop).result()
 
+        def report_pilot(completed):
+            nonlocal pilot_reported
+            if not self.single_event_pilot or pilot_reported:
+                return
+            self.pilot_passed = completed and totals["sent"] == 1 and pilot_reobserved
+            LOG.info("LIVE пилот · пройден %s · отметка выбрана %s · доставок %s · та же отметка повторена %s",
+                     self.pilot_passed, pilot_event is not None, totals["sent"], pilot_reobserved)
+            pilot_reported = True
+
         def publish(record):
-            nonlocal source_issue, last_cycle, pilot_event
+            nonlocal source_issue, last_cycle, pilot_event, pilot_selection_cycle
             if record["kind"] == "new_event":
                 event = {key: value for key, value in record.items() if key != "kind"}
                 event_key = f"live:{event['trfev']}"
                 if not self.single_event_pilot:
                     store.enqueue(event_key, event, recipient_id=recipient_id)
-                elif (totals["cycles"] == 0 and pilot_event is None
-                      and event.get("observed_at") == source.snapshot.observed_at
-                      and self.handlers.delivery.rejection_reason(event_key, event) is None
-                      and store.enqueue(event_key, event, recipient_id=recipient_id)):
-                    pilot_event = event
+                elif (totals["cycles"] < selection_cycles and pilot_event is None
+                      and event.get("observed_at") == source.snapshot.observed_at):
+                    if self.photo_pilot:
+                        reason = self.handlers.delivery.photo_pilot_rejection_reason(
+                            event_key, event, store.map_preview(event["trfev"]),
+                        )
+                        if reason:
+                            LOG.info("LIVE фото-пилот · метка пропущена · %s", reason)
+                    else:
+                        reason = self.handlers.delivery.rejection_reason(event_key, event)
+                    if reason is None and store.enqueue(event_key, event, recipient_id=recipient_id):
+                        pilot_event = event
+                        pilot_selection_cycle = totals["cycles"] + 1
             elif record["kind"] == "cycle":
                 last_cycle = record
                 loop.call_soon_threadsafe(self.handlers.set_monitor_status, "running", record)
@@ -132,7 +154,7 @@ class LiveMonitor:
                 if not self.stop_event.is_set() and (not self.single_event_pilot or pilot_event is not None):
                     only_event_key = f"live:{pilot_event['trfev']}" if pilot_event is not None else None
                     delivery = asyncio.run_coroutine_threadsafe(
-                        self.handlers.delivery.send(bot, only_event_key=only_event_key), loop,
+                        self.handlers.delivery.send(bot, only_event_key=only_event_key, **send_options), loop,
                     )
                     sent, failed = delivery.result()
                 delivery_ms = (monotonic() - delivery_started) * 1000
@@ -165,19 +187,28 @@ class LiveMonitor:
 
         def verify_repeat(cycle, area_id, reobserved):
             nonlocal pilot_reobserved
-            if cycle == 2 and pilot_event is not None and area_id == pilot_event["area_id"]:
+            if pilot_event is None or area_id != pilot_event["area_id"]:
+                return
+            if self.photo_pilot:
+                if (not pilot_reobserved and cycle > pilot_selection_cycle and totals["sent"] == 1
+                        and pilot_event["trfev"] in reobserved):
+                    pilot_reobserved = True
+                    LOG.info("LIVE фото-пилот · та же метка прочитана в цикле %s · trfev=%s",
+                             cycle, pilot_event["trfev"])
+            elif cycle == 2:
                 pilot_reobserved = pilot_event["trfev"] in reobserved
 
         adapter = YandexMapAdapter(self.profile)
         try:
-            with open_controller(self.channel, 1280, 720, 5000, headless=not self.headed, adapter=adapter,
+            with open_controller(self.channel, 1280, 720, 22_000 if self.photo_pilot else 5_000,
+                                 headless=not self.headed, adapter=adapter,
                                  live_permit=self.permit) as ctl:
                 browser_ready = True
                 if browser_started is not None:
                     loop.call_soon_threadsafe(browser_started.set_result, None)
                 use_detail = (self.profile.lookup_marker_location or self.profile.attach_map_preview
                               or self.profile.center_marker_location)
-                source = YandexMapsSource(ctl, self.profile, card_timeout_ms=2000,
+                source = YandexMapsSource(ctl, self.profile, card_timeout_ms=8_500 if self.photo_pilot else 2_000,
                                           detail_detector=self.detector if use_detail else None)
                 try:
                     summary = run(source, self.detector, self.cycle_config, store.live_parser_path, output=publish,
@@ -186,8 +217,9 @@ class LiveMonitor:
                 finally:
                     if adapter.access_restriction is not None:
                         store.set_live_restriction(adapter.access_restriction)
-            stop_reason = summary.get("stop_reason")
-            pilot_completed = summary.get("cycles") == 2 and not stop_reason and not self.stop_event.is_set()
+                stop_reason = summary.get("stop_reason")
+                report_pilot(summary.get("cycles") == self.cycle_config.cycles
+                             and not stop_reason and not self.stop_event.is_set())
             if stop_reason:
                 loop.call_soon_threadsafe(self.handlers.set_monitor_status, "failed")
                 report_admin("🔴 Мониторинг остановлен", "достигнут предел ошибок источника.", "Подробности в журнале.")
@@ -214,10 +246,7 @@ class LiveMonitor:
                 return True
             report_admin("🔴 Мониторинг остановлен", "сбой источника или приложения.", "Подробности в журнале.")
         finally:
-            if self.single_event_pilot:
-                self.pilot_passed = pilot_completed and totals["sent"] == 1 and pilot_reobserved
-                LOG.info("LIVE пилот · пройден %s · отметка выбрана %s · доставок %s · та же отметка повторена %s",
-                         self.pilot_passed, pilot_event is not None, totals["sent"], pilot_reobserved)
+            report_pilot(False)
             LOG.info("LIVE итог · начало %s · конец %s · длительность %.1f с · причина %s · "
                      "циклов %s · успешных %s · прочих %s · свежесть %s · последний успешный цикл %s · "
                      "кандидатов %s · подтверждено %s · новых %s · дубликатов %s · доставлено в циклах %s · "

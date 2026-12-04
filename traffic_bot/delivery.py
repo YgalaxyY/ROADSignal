@@ -127,21 +127,31 @@ def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, In
     return "\n\n".join(sections), markup
 
 
+def photo_caption(event: dict) -> tuple[str, InlineKeyboardMarkup | None] | None:
+    caption, keyboard = notification(event, description_limit=320)
+    # The formatter generates only bold markup and escapes all dynamic text.
+    plain = unescape(caption.replace("<b>", "").replace("</b>", ""))
+    if len(plain.encode("utf-16-le")) // 2 <= MAP_PREVIEW_CAPTION_LIMIT:
+        return caption, keyboard
+    return None
+
+
+async def send_map_preview(bot, chat_id, map_preview, content):
+    caption, keyboard = content
+    return await bot.send_photo(
+        chat_id=chat_id, photo=InputFile(map_preview, filename="road-incident.jpg"),
+        caption=caption, reply_markup=keyboard, parse_mode=ParseMode.HTML,
+    )
+
+
 async def send_notification(bot, chat_id, event, *, map_preview: bytes | None = None):
-    if map_preview is not None:
-        caption, keyboard = notification(event, description_limit=320)
-        # The formatter generates only bold markup and escapes all dynamic text.
-        plain = unescape(caption.replace("<b>", "").replace("</b>", ""))
-        if len(plain.encode("utf-16-le")) // 2 <= MAP_PREVIEW_CAPTION_LIMIT:
-            try:
-                await bot.send_photo(
-                    chat_id=chat_id, photo=InputFile(map_preview, filename="road-incident.jpg"),
-                    caption=caption, reply_markup=keyboard, parse_mode=ParseMode.HTML,
-                )
-            except BadRequest:
-                LOG.info("map_preview_rejected sending_text=true")
-            else:
-                return
+    if map_preview is not None and (content := photo_caption(event)) is not None:
+        try:
+            await send_map_preview(bot, chat_id, map_preview, content)
+        except BadRequest:
+            LOG.info("map_preview_rejected sending_text=true")
+        else:
+            return
     text, keyboard = notification(event)
     await bot.send_message(
         chat_id=chat_id, text=text, reply_markup=keyboard, parse_mode=ParseMode.HTML,
@@ -181,7 +191,25 @@ class Delivery:
             return None
         return "live_coordinates_missing"
 
-    async def send(self, bot, include_failed=False, *, only_event_key: str | None = None) -> tuple[int, int]:
+    def photo_pilot_rejection_reason(self, event_key: str, event: dict, map_preview: bytes | None) -> str | None:
+        if reason := self.rejection_reason(event_key, event):
+            return reason
+        location = event.get("location") or {}
+        if (location.get("accuracy") != "approximate" or not location.get("coordinates")
+                or event_coordinates(event) is None):
+            return "approximate_point_missing"
+        if not (short_text(location.get("address"), 300) or short_text((event.get("card") or {}).get("address"), 300)):
+            return "street_or_landmark_missing"
+        if map_preview is None:
+            return "map_preview_missing"
+        if photo_caption(event) is None:
+            return "photo_caption_too_long"
+        return None
+
+    async def send(self, bot, include_failed=False, *, only_event_key: str | None = None,
+                   require_photo=False) -> tuple[int, int]:
+        if require_photo and (only_event_key is None or self.recipient_id is None or include_failed):
+            raise ValueError("Фото-пилот использует одну выбранную отметку и чат владельца.")
         sent = failed = 0
         async with self.lock:
             if not (self.live_enabled or self.publications_enabled) or not self.store.sending_enabled():
@@ -207,16 +235,26 @@ class Delivery:
                         self.store.finish_attempt(event_key, chat_id, reason, cancelled=True)
                         LOG.info("telegram_delivery_cancelled reason=%s", reason)
                     continue
+                map_preview = None
+                if self.attach_map_preview and is_live_alert(event_key, event):
+                    if preview_event_key != event_key:
+                        preview_event_key = event_key
+                        preview = self.store.map_preview(event["trfev"])
+                    map_preview = preview
+                if require_photo and (reason := self.photo_pilot_rejection_reason(event_key, event, map_preview)):
+                    self.store.finish_attempt(event_key, chat_id, reason, cancelled=True)
+                    LOG.warning("telegram_photo_pilot_cancelled reason=%s", reason)
+                    failed += 1
+                    continue
                 if not self.store.begin_attempt(event_key, chat_id):
                     continue
                 try:
-                    map_preview = None
-                    if self.attach_map_preview and is_live_alert(event_key, event):
-                        if preview_event_key != event_key:
-                            preview_event_key = event_key
-                            preview = self.store.map_preview(event["trfev"])
-                        map_preview = preview
-                    await send_notification(bot, chat_id, event, map_preview=map_preview)
+                    if require_photo:
+                        message = await send_map_preview(bot, chat_id, map_preview, photo_caption(event))
+                        if not message.photo:
+                            raise TelegramError("Telegram did not return a photo message")
+                    else:
+                        await send_notification(bot, chat_id, event, map_preview=map_preview)
                 except TelegramError as error:
                     kind = type(error).__name__
                     self.store.finish_attempt(event_key, chat_id, kind)
@@ -224,5 +262,7 @@ class Delivery:
                     failed += 1
                 else:
                     self.store.finish_attempt(event_key, chat_id, None)
+                    if require_photo:
+                        LOG.info("telegram_photo_pilot_sent event_key=%s message_id=%d", event_key, message.message_id)
                     sent += 1
         return sent, failed

@@ -21,7 +21,7 @@ from experiments.traffic_canvas.probe import decode_image
 from traffic_parser.live_profile import LiveProfile
 
 from .bot import TelegramHandlers, log_update_error, show_id, telegram_id
-from .live import LiveBrowserStartupError, LiveMonitor
+from .live import PHOTO_PILOT_CYCLES, LiveBrowserStartupError, LiveMonitor
 from .publication_monitor import PublicationMonitor
 from .publications import load_sources
 from .storage import TelegramStore
@@ -102,7 +102,7 @@ def main():
     parser.add_argument("--headed", action="store_true", help="Запустить браузер LIVE с видимым окном.")
     parser.add_argument("--cycles", type=int, help="Число циклов мониторинга для конечной проверки.")
     parser.add_argument("--single-event-pilot", action="store_true",
-                        help="Два цикла одного вида, одна доставка владельцу и проверка повтора метки.")
+                        help="Один вид, одна доставка владельцу и проверка повтора метки.")
     parser.add_argument("--quiet-first-pass", action="store_true", help="Сохранить первый полный проход без рассылки.")
     parser.add_argument("--owner-only", action="store_true", help="Изолировать LIVE-пилот в личном чате владельца.")
     parser.add_argument("--publication-config", type=Path, help="Читать дополнительные источники только для владельца.")
@@ -115,10 +115,9 @@ def main():
     if args.live_profile and args.identify:
         parser.error("--identify предназначен для настройки Telegram.")
     if args.single_event_pilot:
-        if not args.live_profile or args.cycles not in (None, 2) or args.quiet_first_pass:
-            parser.error("Для --single-event-pilot нужен профиль LIVE и два цикла с отправкой на первом проходе.")
+        if not args.live_profile or args.quiet_first_pass:
+            parser.error("Для --single-event-pilot нужен профиль LIVE с отправкой на первом проходе.")
         args.owner_only = True
-        args.cycles = 2
     if not args.live_profile and (args.confirm_live_access is not None or args.resume_live or args.channel
                                   or args.headed or args.cycles is not None
                                   or args.quiet_first_pass or (args.owner_only and args.publication_config is None)):
@@ -171,6 +170,15 @@ def main():
             profile = LiveProfile.load(args.live_profile)
             if args.single_event_pilot and (profile.grid is not None or profile.refresh != "in_place"):
                 raise ValueError("Для --single-event-pilot задайте один вид без сетки с refresh = 'in_place'.")
+            if args.single_event_pilot:
+                if profile.attach_map_preview:
+                    if args.cycles is not None and not 2 <= args.cycles <= PHOTO_PILOT_CYCLES:
+                        raise ValueError(f"Для фото-пилота задайте от 2 до {PHOTO_PILOT_CYCLES} циклов.")
+                    args.cycles = args.cycles or PHOTO_PILOT_CYCLES
+                elif args.cycles not in (None, 2):
+                    raise ValueError("Для текстового пилота нужны два цикла.")
+                else:
+                    args.cycles = 2
             basis = args.confirm_live_access
             if args.owner_only and basis is None:
                 basis = os.environ.get("ROADSIGNAL_LIVE_BASIS")
