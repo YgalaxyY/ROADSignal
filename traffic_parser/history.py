@@ -57,6 +57,9 @@ class ParserState(SQLiteState):
     def register(self, event):
         return self.timings.measure("sqlite", super().register, event)
 
+    def update_location(self, identifier, location):
+        return self.timings.measure("sqlite", super().update_location, identifier, location)
+
     def pending(self):
         return self.timings.measure("sqlite", super().pending)
 
@@ -90,6 +93,9 @@ class ParserState(SQLiteState):
                 first_seen_at = excluded.first_seen_at, last_seen_at = excluded.last_seen_at,
                 observations = excluded.observations, status = excluded.status
         """, (identifier, json.dumps(latest, ensure_ascii=False), first, now, count))
+
+    def record_observation_location(self, identifier, location):
+        return self._fill_location("parser_events", identifier, location)
 
     def successful_areas(self):
         return {area_id for (area_id,) in self.database.execute(

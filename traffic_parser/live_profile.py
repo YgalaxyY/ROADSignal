@@ -89,6 +89,7 @@ class LiveProfile:
     detector_config: DetectorConfig = DetectorConfig()
     layer_disabled_selector: str | None = None
     verified_window: VerifiedWindow | None = None
+    lookup_marker_location: bool = False
 
     @classmethod
     def load(cls, path, *, view_interval_ms=None):
@@ -114,6 +115,9 @@ class LiveProfile:
             raise ValueError("refresh должен быть in_place или reload.")
         grid = raw.get("grid")
         window = raw.get("verified_window")
+        lookup_marker_location = raw.get("lookup_marker_location", False)
+        if type(lookup_marker_location) is not bool:
+            raise ValueError("lookup_marker_location должен быть true или false.")
         if window is not None and grid:
             raise ValueError("Проверенное окно задаётся для одного фиксированного вида.")
         overlap = grid.get("overlap", 0.25) if grid else 0.25
@@ -148,7 +152,8 @@ class LiveProfile:
                    tuple(Calibration.fit(**item) for item in raw.get("calibrations", ())), interval,
                    DetectorConfig(threshold, tuple(scales)),
                    layer_disabled_selector=selectors.get("layer_disabled") or None,
-                   verified_window=VerifiedWindow.load(**window) if window is not None else None)
+                   verified_window=VerifiedWindow.load(**window) if window is not None else None,
+                   lookup_marker_location=lookup_marker_location)
 
     def authorize(self, basis):
         if not basis or not basis.strip() or self.min_interval_ms <= 0:

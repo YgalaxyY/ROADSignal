@@ -50,6 +50,29 @@ class SQLiteState:
     def record_observation(self, event):
         """Optional history write within the same transaction as the ID and outbox."""
 
+    def update_location(self, identifier, location):
+        with self.database:
+            self.database.execute("BEGIN IMMEDIATE")
+            location = self.record_observation_location(identifier, location)
+            self._fill_location("pending_notifications", identifier, location)
+        return location
+
+    def record_observation_location(self, identifier, location):
+        """Optional history update within the same transaction as the outbox."""
+        return location
+
+    def _fill_location(self, table, identifier, location):
+        row = self.database.execute(f"SELECT payload FROM {table} WHERE trfev = ?", (identifier,)).fetchone()
+        if row is None:
+            return location
+        payload = json.loads(row[0])
+        if payload.get("location") is not None:
+            return payload["location"]
+        payload["location"] = location
+        self.database.execute(f"UPDATE {table} SET payload = ? WHERE trfev = ?",
+                              (json.dumps(payload, ensure_ascii=False), identifier))
+        return location
+
     def pending(self):
         rows = self.database.execute("SELECT payload FROM pending_notifications ORDER BY rowid")
         return [json.loads(payload) for (payload,) in rows]

@@ -2,6 +2,7 @@
 
 import logging
 import math
+import re
 import time
 from collections import deque
 from contextlib import suppress
@@ -13,9 +14,11 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
-from experiments.traffic_canvas.core import Frame, SourceHalted
+from experiments.traffic_canvas.core import Frame, LocationLookupHalted, SourceHalted
 from experiments.traffic_canvas.coverage import coverage_plan
-from experiments.traffic_canvas.probe import ACCIDENT_TITLES, BALLOON, FIELD, decode_image, parse_card_fields, trfev_from_url
+from experiments.traffic_canvas.probe import (
+    ACCIDENT_TITLES, BALLOON, FIELD, Coordinates, Location, decode_image, parse_card_fields, trfev_from_url,
+)
 
 from .browser import Measurements, NavigationHTTPError, click_point, network_error_code
 from .live_profile import PUBLIC_MAP_HOSTS, ROUTES, Camera, LivePermit, is_krasnodar_traffic_page
@@ -150,6 +153,7 @@ class YandexMapAdapter:
         self.last_action = None
         self.target = profile.camera
         self.card_reader = FreshCardReader(profile.close_selector, self.check_access, self.perform_action)
+        self.marker_lookup_host = None
 
     def validate_permit(self, permit):
         if not isinstance(permit, LivePermit) or permit.url != self.profile.url:
@@ -160,9 +164,27 @@ class YandexMapAdapter:
             raise SourceHalted("Чтение ДТП требует действующего основания доступа.")
         self.permit = permit
 
-    @staticmethod
-    def allowed_page(url):
-        return is_krasnodar_traffic_page(urlsplit(url))
+    def marker_place_point(self, url):
+        if self.marker_lookup_host is None:
+            return None
+        parts = urlsplit(url)
+        if (parts.scheme != "https" or parts.netloc != self.marker_lookup_host
+                or parts.path.rstrip("/") != "/maps/35/krasnodar"):
+            return None
+        query = parse_qs(parts.query, keep_blank_values=True)
+        if query.get("mode") != ["whatshere"] or "trfev" in query:
+            return None
+        try:
+            value, = query.get("whatshere[point]", ())
+            longitude, latitude = map(float, value.split(","))
+        except ValueError:
+            return None
+        if -90 <= latitude <= 90 and -180 <= longitude <= 180:
+            return Coordinates(latitude, longitude)
+        return None
+
+    def allowed_page(self, url):
+        return is_krasnodar_traffic_page(urlsplit(url)) or self.marker_place_point(url) is not None
 
     def halt(self, reason, *, access_restriction=None):
         if not self.blocked:
@@ -414,6 +436,81 @@ class YandexMapAdapter:
         }
         return available, camera, current
 
+    @staticmethod
+    def visible_map_point(page, region, box, x, y):
+        point = click_point(box, page.viewport_size, x, y)
+        if not region.evaluate("(el, p) => el.contains(document.elementFromPoint(...p))", point):
+            raise ValueError("Точка перекрыта элементом вне карты.")
+        return point
+
+    def lookup_marker(self, page, region, x, y, timeout_ms, *, camera_matches):
+        self.require_event_access()
+        if not self.profile.lookup_marker_location:
+            return None
+        menu = page.get_by_role("menuitem", name=re.compile(r"^(What's here\?|Что здесь\?)$", re.I))
+        if menu.filter(visible=True).count():
+            return None
+
+        origin = None
+        location = None
+
+        def open_menu():
+            nonlocal origin
+            if not camera_matches():
+                raise ValueError("Вид карты изменился до уточнения места.")
+            box = region.bounding_box(timeout=timeout_ms)
+            if box is None:
+                raise ValueError("Область карты исчезла перед уточнением места.")
+            point = self.visible_map_point(page, region, box, x, y)
+            origin = page.url
+            page.mouse.click(*point, button="right")
+
+        def open_place():
+            if page.url != origin or not camera_matches():
+                raise ValueError("Вид карты изменился между открытием меню и выбором места.")
+            self.marker_lookup_host = urlsplit(origin).netloc
+            item.click(timeout=timeout_ms)
+
+        try:
+            self.perform_action(page, open_menu)
+            item = menu.filter(visible=True)
+            item.wait_for(state="visible", timeout=timeout_ms)
+            self.perform_action(page, open_place)
+            page.wait_for_url(lambda url: self.marker_place_point(url) is not None,
+                              wait_until="commit", timeout=timeout_ms)
+            self.check_access(page)
+            point = self.marker_place_point(page.url)
+            if point is None:
+                return None
+            latitude = re.escape(f"{point.latitude:.6f}")
+            longitude = re.escape(f"{point.longitude:.6f}")
+            coordinates = page.get_by_role("button", name=re.compile(rf"^{latitude}\s*,\s*{longitude}$"))
+            coordinates.filter(visible=True).wait_for(state="visible", timeout=timeout_ms)
+            panel = page.get_by_role("complementary").filter(has=coordinates).filter(visible=True)
+            address = None
+            if panel.count() == 1:
+                heading = panel.get_by_role("heading").filter(visible=True).first
+                if heading.count():
+                    address = " ".join(heading.inner_text(timeout=timeout_ms).split()) or None
+            if self.marker_place_point(page.url) == point:
+                location = Location(address, point, "map_context_menu", "approximate")
+            self.check_access(page)
+            return location
+        finally:
+            try:
+                self.check_halted()
+                with suppress(PlaywrightError):
+                    if self.marker_place_point(page.url) is not None:
+                        self.navigate(page, page.go_back)
+                    elif menu.filter(visible=True).count():
+                        self.perform_action(page, page.keyboard.press, "Escape")
+            except SourceHalted as error:
+                if location is not None:
+                    raise LocationLookupHalted(str(error), location) from error
+                raise
+            finally:
+                self.marker_lookup_host = None
+
     def read_card(self, page, region, x, y, timeout_ms, *, camera_matches=None):
         self.require_event_access()
         verified_bounds = None
@@ -434,11 +531,7 @@ class YandexMapAdapter:
                         and (observed.netloc, observed.path.rstrip("/")) == (configured.netloc, configured.path.rstrip("/"))
                         and window.matches(camera | {"capture_box_css": box})):
                     verified_bounds = asdict(window.bounds)
-            point = click_point(box, page.viewport_size, x, y)
-            # Stop if a sidebar or overlay outside the map intercepts this pixel.
-            if not region.evaluate("(el, p) => el.contains(document.elementFromPoint(...p))", point):
-                raise ValueError("Точка перекрыта элементом вне карты.")
-            page.mouse.click(*point)
+            page.mouse.click(*self.visible_map_point(page, region, box, x, y))
 
         reply = self.card_reader.read(page, lambda: self.perform_action(page, click), timeout_ms)
         if reply["status"] == "ok":
@@ -464,6 +557,80 @@ class YandexMapsSource:
             if point := calibration.locate(snapshot.camera, x, y):
                 return point
         return None
+
+    def lookup_at_view(self, snapshot, x, y):
+        controller = self.controller
+        if not controller.camera_matches(snapshot):
+            return None
+        location = None
+        try:
+            location = controller.adapter.lookup_marker(
+                controller.page, controller.region, x, y, self.card_timeout_ms,
+                camera_matches=lambda: controller.camera_matches(snapshot),
+            )
+            if (not is_krasnodar_traffic_page(urlsplit(controller.page.url))
+                    or not controller.camera_matches(snapshot)):
+                controller.reload_required = True
+        except LocationLookupHalted:
+            raise
+        except SourceHalted as error:
+            if location is not None:
+                raise LocationLookupHalted(str(error), location) from error
+            raise
+        except (PlaywrightError, ValueError) as error:
+            controller.reload_required = True
+            LOG.info("marker_location_unavailable error=%s", type(error).__name__)
+        return location
+
+    def lookup_location(self, overview, identifier, x, y):
+        location = self.lookup_at_view(overview, x, y)
+        if location is None or self.detail_detector is None or self.profile.detail_zoom is None:
+            return location
+        try:
+            return self.refine_marker_location(overview, identifier, location)
+        except LocationLookupHalted:
+            raise
+        except SourceHalted as error:
+            raise LocationLookupHalted(str(error), location) from error
+
+    def refine_marker_location(self, overview, identifier, location):
+        controller = self.controller
+        point = location.coordinates
+        target = Camera(point.latitude, point.longitude, self.profile.detail_zoom)
+        try:
+            detail = controller.capture(target, self.timings)
+            if not detail.available:
+                return location
+            image = decode_image(detail.png)
+            cx, cy = image.shape[1] / 2, image.shape[0] / 2
+            hit = min(self.detail_detector(image), key=lambda item: math.hypot(item.x - cx, item.y - cy),
+                      default=None)
+            if hit is None:
+                return location
+            reply = controller.read_card(hit.x, hit.y, self.card_timeout_ms, snapshot=detail)
+            if restriction := reply.get("halt_after_record"):
+                raise restriction
+            if reply["status"] != "ok" or reply["trfev"] != identifier or reply.get("view_invalidated"):
+                return location
+            return self.lookup_at_view(detail, hit.x, hit.y) or location
+        except SourceHalted:
+            raise
+        except (PlaywrightError, ValueError) as error:
+            LOG.info("marker_detail_unavailable error=%s", type(error).__name__)
+            return location
+        finally:
+            if not controller.adapter.blocked:
+                self.restore_overview(overview)
+
+    def restore_overview(self, overview):
+        controller = self.controller
+        try:
+            restored = controller.capture(overview.view, self.timings)
+            if restored.available and controller.camera_matches(overview):
+                return
+        except PlaywrightError:
+            pass
+        controller.reload_required = True
 
     def frames(self):
         self.timings.reset()
@@ -515,10 +682,13 @@ class YandexMapsSource:
         def locate(x, y):
             return self.timings.measure("location", self.locate, overview, x, y)
 
+        def lookup(identifier, x, y):
+            return self.timings.measure("marker_location", self.lookup_location, overview, identifier, x, y)
+
         yield Frame(self.area_id, self.name, image, read_card, locate, observation={
             "observed_at": self.snapshot.observed_at, "area_id": self.area_id, "origin": "live",
             "data_freshness": self.snapshot.data_freshness,
-        })
+        }, lookup_location=lookup if self.profile.lookup_marker_location else None)
 
     def read_overview(self, overview, x, y):
         if not self.controller.camera_matches(overview):
@@ -588,7 +758,5 @@ class YandexMapsSource:
             raise
         except (PlaywrightError, ValueError):
             pass
-        restored = self.controller.capture(overview.view, self.timings)
-        if not restored.available or not self.controller.camera_matches(overview):
-            self.controller.reload_required = True
+        self.restore_overview(overview)
         return improved

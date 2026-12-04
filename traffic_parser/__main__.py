@@ -458,7 +458,7 @@ def main():
             raise ValueError("Интервал цикла ниже согласованного минимума профиля.")
         cycle_config = CycleConfig(cycles, interval_ms)
         if pilot:
-            profile = replace(profile, min_interval_ms=math.ceil(interval_ms))
+            profile = replace(profile, min_interval_ms=math.ceil(interval_ms), lookup_marker_location=False)
         if live and not args.check_config:
             permit = profile.authorize(args.confirm_live_access)
         if live:
@@ -500,7 +500,8 @@ def main():
             with open_controller(args.channel, args.width, args.height, args.timeout_ms, bool(args.diagnostics),
                                  headless=not args.headed, theme=args.theme, adapter=YandexMapAdapter(profile),
                                  live_permit=permit) as ctl:
-                source = YandexMapsSource(ctl, profile, args.card_timeout_ms, detector if args.two_level else None)
+                source = YandexMapsSource(ctl, profile, args.card_timeout_ms,
+                                          detector if args.two_level or profile.lookup_marker_location else None)
                 if pilot:
                     source.name = mode
                     return run_diagnostic_pilot(source, detector, cycle_config, state_path, args.diagnostics,

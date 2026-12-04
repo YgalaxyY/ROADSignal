@@ -22,6 +22,14 @@ class SourceHalted(ValueError):
     """Stop the full run when the source reports an access restriction."""
 
 
+class LocationLookupHalted(SourceHalted):
+    """Keep an already observed position when a later map action halts the source."""
+
+    def __init__(self, reason: str, location: Location):
+        super().__init__(reason)
+        self.location = location
+
+
 class CardReply(TypedDict):
     status: Literal["ok", "card_error", "not_accident"]
     trfev: str | None
@@ -35,6 +43,7 @@ class CardReply(TypedDict):
 
 CardReader = Callable[[int, int], CardReply]
 PixelLocator = Callable[[int, int], Location | None]
+EventLocator = Callable[[str, int, int], Location | None]
 Detector = Callable[[np.ndarray], list[Detection]]
 NotificationSink = Callable[[dict], None]
 
@@ -48,6 +57,7 @@ class Frame:
     locate_pixel: PixelLocator | None = None
     delay_ms: float = 0
     observation: dict | None = None
+    lookup_location: EventLocator | None = None
 
 
 class FrameSource(Protocol):
@@ -58,6 +68,7 @@ class FrameSource(Protocol):
 
 class State(Protocol):
     def register(self, event: dict) -> bool | None: ...
+    def update_location(self, identifier: str, location: dict) -> dict: ...
     def pending(self) -> list[dict]: ...
     def acknowledge(self, identifier: str) -> None: ...
 
@@ -134,6 +145,32 @@ class Processor:
         self.bounds = bounds
         self.measure = measure or (lambda _, operation, *args: operation(*args))
 
+    def _lookup_location(self, lookup, event, x, y, fields):
+        halt = None
+        try:
+            point = self.measure("location", lookup, event["trfev"], x, y)
+        except LocationLookupHalted as error:
+            halt = error
+            point = error.location
+        except SourceHalted:
+            raise
+        except Exception as error:
+            LOG.warning("marker_location_failed", extra={"fields": {
+                **fields, "x": x, "y": y, "error_type": type(error).__name__,
+            }})
+            return
+        if point is not None:
+            location = asdict(point)
+            location["address"] = event["card"].get("address") or location["address"]
+            try:
+                event["location"] = self.state.update_location(event["trfev"], location)
+            except Exception as error:
+                if halt is not None:
+                    raise halt from error
+                raise
+        if halt is not None:
+            raise halt
+
     def process(self, frame: Frame):
         started = time.perf_counter()
         fields = {"source": frame.source, "frame": frame.name}
@@ -142,6 +179,9 @@ class Processor:
             "unknown": 0, "read_errors": 0, "delivery_errors": 0, "events": [],
         }
         hits = self.detector(frame.image) if frame.image is not None else []
+        # A configured bounds filter must decide before registration.
+        lookup = frame.lookup_location if self.bounds is None else None
+        location_lookups = []
         if frame.image is None:
             LOG.warning("frame_unavailable", extra={"fields": fields})
         for hit in hits:
@@ -188,11 +228,18 @@ class Processor:
                 raise
             if halt_after_record is not None:
                 raise halt_after_record
-            result["events"].append({**event, "new": new})
+            observed = {**event, "new": new}
+            result["events"].append(observed)
             if new is False:
                 result["duplicates"].append(event["trfev"])
             elif new is None:
                 result["unknown"] += 1
+            elif lookup is not None and location is None and not response.get("view_invalidated"):
+                location_lookups.append((observed, hit.x, hit.y))
+
+        if lookup is not None:
+            for observed, x, y in location_lookups:
+                self._lookup_location(lookup, observed, x, y, fields)
 
         for event in self.state.pending():
             identifier = event["trfev"]

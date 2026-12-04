@@ -89,11 +89,18 @@ def notification(event: dict) -> tuple[str, InlineKeyboardMarkup | None]:
         return "\n\n".join(lines), InlineKeyboardMarkup([[InlineKeyboardButton(
             "Открыть публикацию", url=event["event_url"],
         )]])
-    url = live_event_url(event) if source == "yandex_live" else None
-    if url is None and (point := event_coordinates(event)):
+    event_url = live_event_url(event) if source == "yandex_live" else None
+    point_url = None
+    if point := event_coordinates(event):
         lon_lat = f"{point['longitude']:.6f},{point['latitude']:.6f}"
-        url = "https://yandex.ru/maps/?" + urlencode({"ll": lon_lat, "pt": lon_lat, "z": 16})
-    markup = InlineKeyboardMarkup([[InlineKeyboardButton("📍 Открыть на карте", url=url)]]) if url else None
+        point_url = "https://yandex.ru/maps/?" + urlencode({"ll": lon_lat, "pt": lon_lat, "z": 17})
+    url = event_url or point_url
+    buttons = [[InlineKeyboardButton("📍 Открыть на карте", url=url)]] if url else []
+    if event_url and point_url:
+        location = event.get("location") or {}
+        label = "Приблизительная точка" if location.get("accuracy") == "approximate" else "Точка на карте"
+        buttons.append([InlineKeyboardButton(label, url=point_url)])
+    markup = InlineKeyboardMarkup(buttons) if buttons else None
 
     if source == "yandex_live":
         title, footer = EVENT_TITLES.get(event.get("status"), EVENT_TITLES["new"]), "Источник: Яндекс Карты"
