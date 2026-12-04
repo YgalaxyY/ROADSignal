@@ -110,7 +110,7 @@ def parse_card(balloon, timeout_ms=None, *, include_source=True):
         return None
     fields = {
         "title": title, "description": field("description"),
-        "shown_time": field("time"),
+        "shown_time": field("time"), "address": field("address"),
     }
     if include_source:
         fields["source"] = field("source-link")

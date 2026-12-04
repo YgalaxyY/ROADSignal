@@ -1,12 +1,13 @@
 """Integration checks against the existing Canvas page in Chromium."""
 
+import io
 import json
 import os
 import tempfile
 import sqlite3
 import sys
 import unittest
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -18,7 +19,7 @@ from experiments.traffic_canvas.probe import Coordinates, Detection, Location, d
 from experiments.traffic_canvas.stand import seeded_scenario
 from experiments.traffic_canvas.state import event_store
 
-from .__main__ import DEFAULT_TEMPLATE, main, prepare_pilot, run
+from .__main__ import DEFAULT_TEMPLATE, emit_text, main, prepare_pilot, run
 from .browser import Measurements, ViewSnapshot, open_controller, resolve_location
 from .canvas import BrowserSource
 from .history import ParserState
@@ -26,6 +27,23 @@ from .sources import PILOT, pilot_steps
 
 
 class BrowserParserTests(unittest.TestCase):
+    def test_console_event_reports_only_supported_location_and_details(self):
+        event = {
+            "kind": "new_event",
+            "card": {"title": "Accident", "description": "Правый ряд.", "shown_time": "09:38"},
+            "location": None,
+            "event_url": "https://yandex.com/maps/35/krasnodar/traffic/?trfev=fixture",
+        }
+        with redirect_stdout(io.StringIO()) as output:
+            emit_text(event)
+            emit_text(event | {"location": {"address": "Тестовая улица", "accuracy": "approximate"}})
+        self.assertEqual(output.getvalue().splitlines(), [
+            "Accident", "Место · точное место неизвестно", "Правый ряд.", "Время на карте · 09:38",
+            "Открыть на карте · https://yandex.com/maps/35/krasnodar/traffic/?trfev=fixture",
+            "Accident", "Место · Тестовая улица (приблизительно)", "Правый ряд.", "Время на карте · 09:38",
+            "Открыть на карте · https://yandex.com/maps/35/krasnodar/traffic/?trfev=fixture",
+        ])
+
     def open_browser(self, diagnostics=False):
         return open_controller(os.environ.get("PARSER_TEST_CHANNEL"), 1280, 720, 1300, diagnostics)
 

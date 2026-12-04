@@ -1,16 +1,17 @@
 """Exercise the web adapter with Playwright fixtures and a loopback HTTP server."""
 
+import io
 import json
 import os
 import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import closing, nullcontext
+from contextlib import closing, nullcontext, redirect_stdout
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
@@ -24,7 +25,7 @@ from experiments.traffic_canvas.coverage import Bounds
 from experiments.traffic_canvas.probe import Coordinates, Detection, Location, decode_image, scaled_templates, trfev_from_url
 from experiments.traffic_canvas.state import event_store
 
-from .__main__ import main, run, run_browser_check
+from .__main__ import emit_text, main, run, run_browser_check
 from .browser import Measurements, ViewSnapshot, click_point, open_controller
 from .geo import Calibration
 from .live_profile import Camera, LiveProfile
@@ -323,7 +324,7 @@ class YandexAdapterTests(unittest.TestCase):
                 self.assertEqual(build.call_args.args[0].threshold, .85)
             browser.assert_not_called()
 
-    def test_pilot_passes_scaled_candidates_to_dom_and_registers_only_confirmed_ids(self):
+    def test_continuous_pilot_detects_new_accident_without_reloading_the_map(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             config, image = pilot_fixture(directory)
@@ -334,10 +335,11 @@ class YandexAdapterTests(unittest.TestCase):
             adapter = YandexMapAdapter(setup)
             document = OBSERVED_DOM.replace(
                 'aria-checked="true">Дорожные события',
-                'aria-checked="false" onclick="this.setAttribute(\'aria-checked\', \'true\')">Road events',
+                'aria-checked="false" onclick="this.setAttribute(\'aria-checked\', \'true\')">Traffic alerts',
             ).replace(
                 '<div class="traffic-road-event-content-view__title"></div>',
                 '<div class="traffic-road-event-content-view__title"></div>'
+                '<div class="traffic-road-event-content-view__address">Тестовая улица</div>'
                 '<div class="traffic-road-event-content-view__description">Right lane</div>'
                 '<div class="traffic-road-event-content-view__time">8:15 AM</div>',
             )
@@ -359,25 +361,45 @@ class YandexAdapterTests(unittest.TestCase):
                 stats = Measurements()
                 stats.reset()
                 self.assertTrue(browser.capture(setup.camera, stats).available)
-                browser.page.evaluate("(data) => { marks = data; paint(); }", marks)
+                browser.page.evaluate("(data) => { marks = data; paint(); }", marks[:2])
                 records = []
+                stop = Event()
                 db = directory / "state.db"
                 source = YandexMapsSource(browser, setup, 400)
-                summary = run(source, detector, CycleConfig(2), db, output=records.append)
-                self.assertEqual((summary["candidates"], summary["new"], summary["duplicates"]), (6, 2, 2))
+
+                def record(row):
+                    records.append(row)
+                    if row["kind"] == "cycle" and row["cycle"] == 1:
+                        browser.page.evaluate("(mark) => { marks.push(mark); paint(); }", marks[2])
+                    if row["kind"] == "cycle" and row["cycle"] == 3:
+                        stop.set()
+
+                summary = run(source, detector, CycleConfig(None, setup.min_interval_ms), db,
+                              output=record, stop_event=stop)
+                self.assertEqual((summary["candidates"], summary["new"], summary["duplicates"]), (8, 2, 3))
                 self.assertEqual(summary["read_errors"], 0)
+                self.assertEqual([row["new"] for row in records if row["kind"] == "cycle"], [1, 1, 0])
                 event = next(row for row in records if row["kind"] == "new_event" and row["trfev"] == "accident-b")
                 self.assertEqual((event["card"]["title"], event["card"]["description"], event["card"]["shown_time"]),
                                  ("Accident", "Right lane", "8:15 AM"))
+                self.assertEqual(event["card"]["address"], "Тестовая улица")
                 self.assertTrue(event["event_url"].startswith(setup.url))
+                self.assertEqual(trfev_from_url(event["event_url"]), "accident-b")
+                with redirect_stdout(io.StringIO()) as output:
+                    emit_text(event)
+                self.assertIn("Место · Тестовая улица", output.getvalue())
+                self.assertIn(f"Открыть на карте · {event['event_url']}", output.getvalue())
                 for cycle in (row for row in records if row["kind"] == "cycle"):
                     self.assertEqual(cycle["rejected"], 1)
                     self.assertEqual(cycle["camera"]["device_pixel_ratio"], 1)
                     self.assertEqual(cycle["camera"]["capture_box_css"]["x"], 420)
                     detected = sorted((c["x"], c["y"], c["width"], c["height"]) for c in cycle["candidates"])
-                    self.assertEqual(detected, [(60, 40, 13, 14), (130, 110, 17, 18), (210, 70, 26, 27)])
+                    expected = [(60, 40, 13, 14), (130, 110, 17, 18)]
+                    if cycle["cycle"] > 1:
+                        expected.append((210, 70, 26, 27))
+                    self.assertEqual(detected, expected)
                 trace = browser.page.evaluate("window.cardTrace")
-                self.assertEqual(len(trace), 12)
+                self.assertEqual(len(trace), 16)
                 for before, after in zip(trace[::2], trace[1::2], strict=True):
                     action, identifier, coordinates, clean = before
                     self.assertEqual((action, after, clean), ("click", ["close", identifier], True))

@@ -46,6 +46,25 @@ def emit_text(record):
     if record["kind"] == "cycle":
         print(f"{record['cycle']} · {record['frame']} · {record['status']} · "
               f"кандидаты {len(record['candidates'])} · новые {record['new']} · {record['ms']['total']} мс", flush=True)
+    elif record["kind"] == "new_event":
+        card = record["card"]
+        location = record["location"] or {}
+        place = location.get("address") or card.get("address")
+        if not place and (point := location.get("coordinates")):
+            place = f"{point['latitude']:.6f}, {point['longitude']:.6f}"
+            if location.get("accuracy") == "unknown":
+                place += " (точность неизвестна)"
+        if place and location.get("accuracy") == "approximate":
+            place += " (приблизительно)"
+        lines = [card["title"], f"Место · {place or 'точное место неизвестно'}"]
+        if card.get("description"):
+            lines.append(card["description"])
+        if card.get("shown_time"):
+            lines.append(f"Время на карте · {card['shown_time']}")
+        if record.get("event_url"):
+            lines.append(f"Открыть на карте · {record['event_url']}")
+        for line in lines:
+            print("".join(character for character in line if character.isprintable()), flush=True)
     else:
         emit(record)
 
@@ -356,6 +375,7 @@ def main():
     parser.add_argument("--zoom", type=float)
     parser.add_argument("--overlap", type=float, default=0.25)
     args = parser.parse_args()
+    mode = {"live": "yandex_live", "replay": "replay"}.get(args.source, "local_canvas")
     try:
         started = time.perf_counter()
         logging.basicConfig(level=args.log_level)
@@ -405,6 +425,7 @@ def main():
                                          or args.theme != "light" or bounds is not None):
                 raise ValueError(f"Диагностике нужен один светлый вид с refresh = in_place и числом циклов {available_cycles}.")
             if view_only:
+                mode = "yandex_browser_check"
                 return check_page(args, profile, started)
             if args.two_level and (profile.detail_zoom is None or not profile.calibrations):
                 raise ValueError("Детальный LIVE-режим требует детального масштаба и проверенной калибровки.")
@@ -502,7 +523,7 @@ def main():
                               startup_ms=round((time.perf_counter() - started) * 1000, 2), **options)
         return int(bool(summary["delivery_errors"] or summary.get("stop_reason")))
     except KeyboardInterrupt:
-        emit({"kind": "stopped", "source": "local_canvas"})
+        emit({"kind": "stopped", "source": mode})
         return 130
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, PlaywrightError, cv.error) as error:
         print(f"Ошибка парсера: {error}", file=sys.stderr)

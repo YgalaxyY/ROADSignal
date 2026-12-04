@@ -40,7 +40,7 @@ python -m traffic_parser --channel chrome --pilot --zoom 15 --resume
 
 Локальный `captures/yandex-live.toml` использует светлый шаблон POC-004 из `captures/poc-004-detection/overview-template-1.png`. При восстановлении профиля из [примера](traffic_parser/yandex-live.example.toml) укажите `template = "poc-004-detection/overview-template-1.png"` относительно папки профиля. Таблица `[detector]` задаёт порог 0.70 и шесть масштабов для LIVE. При явной передаче `--threshold` или `--scale` CLI переопределяет соответствующее поле профиля. Для одной области оставьте `[grid]` отключённой и `refresh = "in_place"`. В журнале `application_ready` описывает готовность приложения, `frame_available` — пригодный кадр, `status` — итог обработки. `observed_at` относится ко времени захвата. Для обоих режимов обновления LIVE поле `data_freshness` имеет значение `unverified`.
 
-Профиль и адаптер принимают HTTPS-хосты `yandex.ru` и `yandex.com` с путями `/maps/35/krasnodar/probki/` и `/maps/35/krasnodar/traffic/`. Селекторы слоя учитывают «Дорожные события» и «Road events», а парсер распознаёт карточки «ДТП» и «Accident». Названия и поля сохраняются в языке источника. [Английская справка Яндекс Карт](https://www.yandex.com/support/maps/en/concept/stoppers)
+Профиль и адаптер принимают HTTPS-хосты `yandex.ru` и `yandex.com` с путями `/maps/35/krasnodar/probki/` и `/maps/35/krasnodar/traffic/`. Селекторы слоя учитывают «Дорожные события», «Road events» и «Traffic alerts». Парсер распознаёт карточки «ДТП» и «Accident». Названия и поля сохраняются в языке источника. [Английская справка Яндекс Карт](https://www.yandex.com/support/maps/en/concept/stoppers)
 
 Playwright запускает Chrome без явной настройки прокси. На Windows диагностический NetLog подтвердил наследование пользовательского системного прокси. Штатный профиль использует прежний исходный URL. [Документация Chromium о прокси](https://chromium.googlesource.com/chromium/src/+/HEAD/net/docs/proxy.md)
 
@@ -70,6 +70,18 @@ Playwright запускает Chrome без явной настройки про
 `--max-source-errors` ограничивает серию полностью неуспешных циклов. Цикл помечается `read_error`, если кадр есть и все кандидаты завершились ошибкой чтения. Остановка после серии таких циклов даёт `stop_reason: card_read_failed` и код 1. Прочитанная карточка среди ошибочных даёт `degraded`. Успешный пустой кадр сбрасывает счётчик отказов.
 
 Калибровка задаётся в `[[calibrations]]`. Для каждого вида указываются `center` в порядке широта, долгота, `zoom`, `size`, `viewport`, `dpr`, `box_origin`, `controls`, независимые `checks` и допустимый `max_error_m`. Строка точки имеет вид `[x, y, latitude, longitude]`, где `x` и `y` измеряются от левого верхнего угла снимка. Оценка возможна внутри опорной области при совпадении параметров снимка с калибровкой и подтверждённой ориентации севером вверх. LIVE-адаптер пока сообщает `rotation: null`, поэтому такая геопривязка не применяется. Число `held_out_error_m` характеризует только контрольные точки. У вычисленной координаты точность в метрах остаётся неизвестной.
+
+### Автономное наблюдение одного окна
+
+После подтверждения [условий возобновления](docs/PROJECT_STATE.md#штатное-возобновление-браузерного-пилота), включая допустимость непрерывного чтения и хранения, подготовьте `captures/yandex-live.toml` по [профилю-примеру](traffic_parser/yandex-live.example.toml). Установите допустимый `min_interval_ms`, укажите шаблон, оставьте `[grid]` отключённой и `refresh = "in_place"`. Передайте основание в `$LiveBasis`.
+
+```powershell
+.\.venv\Scripts\python.exe -m traffic_parser --source live --live-profile captures/yandex-live.toml `
+  --confirm-live-access $LiveBasis --channel chrome --headed --continuous --format text `
+  --state captures/yandex-one-window.db --timeout-ms 6000 --card-timeout-ms 1800
+```
+
+Процесс открывает собственную вкладку Chrome, сканирует один вид с интервалом из профиля и сохраняет прочитанные ID в SQLite. В терминале появляются сведения о каждом новом для этой базы ДТП, включая доступное место и ссылку на карточку. Повтор того же ID обновляет историю. Telegram для этого запуска не требуется. `Ctrl+C` завершает наблюдение. При явном ограничении доступа действуют [условия остановки](docs/PROJECT_STATE.md#штатное-возобновление-браузерного-пилота).
 
 ### Единый запуск LIVE и Telegram
 

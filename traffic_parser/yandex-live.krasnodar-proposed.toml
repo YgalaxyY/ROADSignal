@@ -19,8 +19,8 @@ zoom = 12.84
 [selectors]
 map = ".map-container"
 ready = "body._app_ready._vector_ready._map_ready"
-layer_enabled = '[role="checkbox"][aria-checked="true"]:text-matches("^(Дорожные события|Road events)$", "i")'
-layer_disabled = '[role="checkbox"][aria-checked="false"]:text-matches("^(Дорожные события|Road events)$", "i")'
+layer_enabled = '[role="checkbox"][aria-checked="true"]:text-matches("^(Дорожные события|Road events|Traffic alerts)$", "i")'
+layer_disabled = '[role="checkbox"][aria-checked="false"]:text-matches("^(Дорожные события|Road events|Traffic alerts)$", "i")'
 close = ".traffic-road-event-balloon__close button"
 flat = ".map-tilt-rotate-control__tilt:not(._tilted)"
 blocked = ""
