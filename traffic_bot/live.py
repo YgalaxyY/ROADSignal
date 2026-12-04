@@ -170,6 +170,7 @@ class LiveMonitor:
         catchup_enabled = self.complete_alerts and self.profile.overview is not None and not self.handlers.owner_only
         catchup_after = 0.0
         edit_after = 0.0
+        last_road_event_layer = None
 
         def refresh_for_new_subscribers():
             nonlocal catchup_after
@@ -204,6 +205,7 @@ class LiveMonitor:
 
         def publish(record):
             nonlocal source_issue, last_cycle, pilot_event, pilot_selection_cycle, edit_after, resuming
+            nonlocal last_road_event_layer
             if record["kind"] == "new_event":
                 event = {key: value for key, value in record.items() if key != "kind"}
                 event_key = f"live:{event['trfev']}"
@@ -229,6 +231,10 @@ class LiveMonitor:
                         pilot_selection_cycle = totals["cycles"] + 1
             elif record["kind"] == "cycle":
                 last_cycle = record
+                road_event_layer = record.get("road_event_layer")
+                if road_event_layer is not None and road_event_layer != last_road_event_layer:
+                    LOG.info("LIVE · слой дорожных событий %s · свежесть %s", road_event_layer, record["data_freshness"])
+                    last_road_event_layer = road_event_layer
                 successful = record["status"] in ("events", "empty")
                 can_publish = successful and not adapter.blocked and not self.stop_event.is_set()
                 if (resuming is not None and can_publish and record["application_ready"] is True

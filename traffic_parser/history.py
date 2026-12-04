@@ -2,13 +2,14 @@
 
 import json
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from experiments.traffic_canvas.core import MAX_MAP_PREVIEW_BYTES
 from experiments.traffic_canvas.state import SQLiteState
 
 
 MAX_DETAIL_ATTEMPTS = 3
+MAX_ABSENCE_OBSERVATION_GAP = timedelta(minutes=10)
 
 
 def utc_now():
@@ -169,7 +170,8 @@ class ParserState(SQLiteState):
         return (bounds.south + latitude_margin <= latitude <= bounds.north - latitude_margin
                 and bounds.west + longitude_margin <= longitude <= bounds.east - longitude_margin)
 
-    def record_presence(self, area_id, observed_at, observed_ids, bounds, removal_observations):
+    def record_presence(self, area_id, observed_at, observed_ids, bounds, removal_observations, *,
+                        generation=None, absence_visible=None):
         """Track absence only across fresh, complete observations of the same verified area."""
         if bounds is None or not isinstance(observed_at, str):
             self.absent.clear()
@@ -185,7 +187,15 @@ class ParserState(SQLiteState):
             return []
         if previous and previous[0] != area_id:
             self.absent.clear()
-        self.last_complete_observation = area_id, captured_at
+        elif previous and generation is not None and previous[2] is not None:
+            if generation == previous[2]:
+                return []
+            if generation < previous[2]:
+                self.absent.clear()
+                return []
+            if generation - previous[2] > MAX_ABSENCE_OBSERVATION_GAP:
+                self.absent.clear()
+        self.last_complete_observation = area_id, captured_at, generation
 
         absent = {}
         removed = []
@@ -198,6 +208,15 @@ class ParserState(SQLiteState):
                 if (event.get("area_id") != area_id or event.get("observation_valid") is not True
                         or not self.covers_location(bounds, event.get("location") or {})):
                     continue
+                if absence_visible is not None and not absence_visible(event):
+                    continue
+                if generation is not None:
+                    try:
+                        latest_seen = datetime.fromisoformat(event["observed_at"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if latest_seen.tzinfo is None or generation <= latest_seen:
+                        continue
                 missed = self.absent.get(identifier, 0) + 1
                 if missed < removal_observations:
                     absent[identifier] = missed

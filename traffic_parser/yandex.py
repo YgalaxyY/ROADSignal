@@ -7,6 +7,7 @@ import time
 from collections import deque
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from itertools import cycle
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -31,6 +32,7 @@ from .live_profile import (
     is_krasnodar_traffic_page,
 )
 from .osm_roads import OsmRoads
+from .road_event_tiles import RoadEventTiles, tiles_covering
 
 
 CARD_ERROR = {"status": "card_error", "trfev": None, "card": None}
@@ -51,6 +53,8 @@ GRID_PROBE_Y_CSS = 64
 OVERVIEW_MARKER_RECHECK_SECONDS = 120
 OVERVIEW_MARKER_SEPARATION_CSS = 24
 OVERVIEW_FOCUS_TOLERANCE_CSS = 6
+ROAD_EVENT_RENDER_SETTLE_SECONDS = 1
+ROAD_EVENT_MAX_AGE = timedelta(minutes=10)
 
 
 @dataclass(frozen=True)
@@ -206,6 +210,8 @@ class YandexMapAdapter:
         self.card_reader = FreshCardReader(profile.close_selector, self.check_access, self.perform_action)
         self.marker_lookup_host = None
         self.grid_projection_verified = False
+        self.road_event_tiles = RoadEventTiles()
+        self.road_event_view_changed_at = 0.0
 
     def validate_permit(self, permit):
         if not isinstance(permit, LivePermit) or permit.url != self.profile.url:
@@ -326,8 +332,23 @@ class YandexMapAdapter:
                 route.fallback()
 
         context.route("**/*", guard)
+        context.on("request", self.observe_road_event_request)
         context.on("response", self.observe_response)
         context.on("requestfailed", self.observe_request_failed)
+        context.on("response", self.road_event_tiles.response_received)
+        context.on("requestfinished", self.road_event_tiles.request_finished)
+        context.on("requestfailed", self.road_event_tiles.request_failed)
+
+    def observe_road_event_request(self, request):
+        if self.page is None or request.resource_type not in ("document", "image"):
+            return
+        with suppress(PlaywrightError):
+            if request.frame != self.page.main_frame:
+                return
+            if request.is_navigation_request():
+                self.road_event_tiles.reset()
+            else:
+                self.road_event_tiles.request_started(request)
 
     def check_access(self, page):
         self.check_halted()
@@ -341,6 +362,7 @@ class YandexMapAdapter:
 
     def open(self, page, timeout_ms):
         self.page = page
+        self.road_event_tiles.reset()
         if self.permit is not None:
             # Playwright routing handles other pages and resource requests, but skips redirect hops.
             session = page.context.new_cdp_session(page)
@@ -395,6 +417,7 @@ class YandexMapAdapter:
         self.blocked_request = None
         try:
             response = self.perform_action(page, operation, *args, wait_until="domcontentloaded")
+            self.road_event_view_changed_at = time.monotonic()
             self.check_halted()
             if response is not None and response.status >= 400:
                 raise NavigationHTTPError(response.status)
@@ -598,6 +621,7 @@ class YandexMapAdapter:
             current = camera_from_url(page.url)
             if current is not None and current.zoom == original.zoom and current == previous:
                 self.target = current
+                self.road_event_view_changed_at = time.monotonic()
                 return current
             previous = current
         raise ValueError("Камера не стабилизировалась после перемещения.")
@@ -780,6 +804,9 @@ class YandexMapsSource:
         self.overview_layout = None
         self.overview_fingerprints = {}
         self.confirmed_overview_markers: dict[tuple[int, int], ConfirmedOverviewMarker] = {}
+        self.road_event_layer = None
+        self.road_event_generation = None
+        self.road_event_batch = None
         self.osm_roads = None
         if profile.osm_roads is not None:
             try:
@@ -1126,6 +1153,75 @@ class YandexMapsSource:
         return (max(center_x - left, right - center_x) * scale <= box["width"] / 2 - GRID_EDGE_X_CSS
                 and max(center_y - top, bottom - center_y) * scale <= box["height"] / 2 - GRID_EDGE_Y_CSS)
 
+    def inspect_road_event_layer(self, overview, image):
+        self.road_event_layer = None
+        self.road_event_generation = None
+        self.road_event_batch = None
+        tiles = getattr(self.controller.adapter, "road_event_tiles", None)
+        if image is None or tiles is None or not overview.observed_at or overview.captured_monotonic is None:
+            return overview
+        bounds = self.profile.overview
+        if bounds is None and (window := self.profile.verified_window) is not None and window.matches(overview.camera):
+            bounds = window.bounds
+        zoom = overview.view.zoom
+        if bounds is None or int(zoom) != zoom:
+            return overview
+        required = tiles_covering(bounds, int(zoom))
+        coverage = tiles.inspect(required)
+        self.road_event_layer = {
+            "state": coverage.state, "required": coverage.required, "loaded": coverage.loaded,
+            "pending": coverage.pending, "failed": coverage.failed, "version": coverage.version,
+        }
+        if coverage.state != "complete":
+            return replace(overview, data_freshness=coverage.state)
+        last_change = max(coverage.finished_at, self.controller.adapter.road_event_view_changed_at)
+        if overview.captured_monotonic - last_change < ROAD_EVENT_RENDER_SETTLE_SECONDS:
+            self.road_event_layer["state"] = "settling"
+            return replace(overview, data_freshness="loading")
+        if coverage.version is None:
+            self.road_event_layer["state"] = "mixed"
+            return replace(overview, data_freshness="loading")
+        try:
+            generation = datetime.strptime(coverage.version, "%Y.%m.%d.%H.%M.%S").replace(tzinfo=timezone.utc)
+        except ValueError:
+            return overview
+        if not timedelta() <= datetime.fromisoformat(overview.observed_at) - generation <= ROAD_EVENT_MAX_AGE:
+            self.road_event_layer["state"] = "stale"
+            return replace(overview, data_freshness="stale")
+        self.road_event_generation = generation
+        self.road_event_batch = required, coverage.revision
+        return replace(overview, data_freshness="confirmed")
+
+    def road_event_batch_unchanged(self):
+        if self.road_event_batch is None:
+            return False
+        required, revision = self.road_event_batch
+        with suppress(PlaywrightError):
+            return (self.controller.camera_matches(self.snapshot)
+                    and self.controller.adapter.road_event_tiles.inspect(required).revision == revision)
+        return False
+
+    def absence_visible(self, event):
+        """Exclude hidden or overlapping markers around the last confirmed screen position."""
+        view = self.snapshot.view
+        box = self.snapshot.camera["capture_box_css"]
+        try:
+            previous = event["map_observation"]
+            if previous["zoom"] != view.zoom:
+                return False
+            center = previous["center"]
+            old_x, old_y = project(center["longitude"], center["latitude"])
+            new_x, new_y = project(view.longitude, view.latitude)
+            scale = 2 ** (view.zoom - 15)
+            old_box, marker = previous["capture_box_css"], previous["marker_css"]
+            x = marker["x"] + (old_x - new_x) * scale + (box["width"] - old_box["width"]) / 2
+            y = marker["y"] + (old_y - new_y) * scale + (box["height"] - old_box["height"]) / 2
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+        margin = OVERVIEW_MARKER_SEPARATION_CSS
+        return (margin <= x <= box["width"] - margin and margin <= y <= box["height"] - margin
+                and all(math.hypot(hit.x - x, hit.y - y) >= margin for hit in self.candidates))
+
     def select_candidates(self, hits, image, retry_details, *, force_reobserve=False):
         if self.profile.overview is None:
             return hits
@@ -1238,6 +1334,7 @@ class YandexMapsSource:
             if layout != self.overview_layout or layout is None:
                 self.confirmed_overview_markers.clear()
                 self.overview_layout = layout
+        overview = self.inspect_road_event_layer(overview, image)
         self.snapshot = overview
 
         def read_card(x, y):

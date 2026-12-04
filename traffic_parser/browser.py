@@ -57,6 +57,7 @@ class ViewSnapshot:
     source_state: str = "unavailable"
     application_ready: bool | None = None
     data_freshness: str = "not_applicable"
+    captured_monotonic: float | None = None
 
 
 class BrowserController:
@@ -92,6 +93,7 @@ class BrowserController:
             application_ready = camera.get("application_ready", application_ready)
             camera["url"] = self.page.url
             png = None
+            captured_monotonic = None
             if available or self.diagnostics:
                 timings.measure("geometry", self.region.scroll_into_view_if_needed, timeout=self.timeout_ms)
                 box = timings.measure("geometry", self.region.bounding_box, timeout=self.timeout_ms)
@@ -99,13 +101,15 @@ class BrowserController:
                     return ViewSnapshot(False, camera, view, error="MapRegionHidden", source_state="error",
                                         application_ready=application_ready, data_freshness=data_freshness)
                 camera["capture_box_css"] = box
+                captured_monotonic = time.monotonic()
                 png = timings.measure("capture", self.region.screenshot, scale="css", timeout=self.timeout_ms)
             if check_access is not None:
                 check_access(self.page)
             captured = datetime.now(timezone.utc).isoformat() if available else None
             return ViewSnapshot(available, camera, view, png, observed_at=captured,
                                 source_state="ready" if available else "unavailable",
-                                application_ready=application_ready, data_freshness=data_freshness)
+                                application_ready=application_ready, data_freshness=data_freshness,
+                                captured_monotonic=captured_monotonic)
         except PlaywrightError as error:
             if check_access is not None:
                 self.adapter.check_halted()

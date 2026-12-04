@@ -106,11 +106,14 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                "last_successful_frame_at": None, "consecutive_unavailable": 0, "consecutive_read_failures": 0,
                "consecutive_failed_cycles": 0, "startup_ms": startup_ms}
     measurements = defaultdict(lambda: deque(maxlen=256))
+    last_removal_attempt = None
 
     def detect(image):
         source.candidates = timings.measure("detect", detector, image)
         if isinstance(source, YandexMapsSource):
-            force = (on_reobserved is not None or source.snapshot.data_freshness == "confirmed"
+            generation = source.road_event_generation
+            fresh_batch = generation is not None and (source.area_id, generation) != last_removal_attempt
+            force = (on_reobserved is not None or fresh_batch
                      or (force_reobserve is not None and force_reobserve()))
             return source.select_candidates(
                 source.candidates, image, retry_details if retry_pending_details is not None else None,
@@ -169,18 +172,29 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             coverage_ids = source.coverage_ids if covered is not None else ()
             observed_ids = result["observed_ids"]
             removed_ids = []
+            road_event_layer = None
             if isinstance(source, YandexMapsSource):
-                evidence_bounds = None
-                if (bounds is None and status in ("empty", "events") and snapshot.application_ready is True
-                        and snapshot.data_freshness == "confirmed" and source.coverage_ids == {source.area_id}
-                        and not (cached_candidates or outside_candidates or result["invalidated_reads"]
-                                 or result["unknown"])):
-                    if source.profile.overview is not None and source.verify_overview_bounds(snapshot):
-                        evidence_bounds = source.profile.overview
-                    elif (window := source.profile.verified_window) is not None and window.matches(snapshot.camera):
-                        evidence_bounds = window.bounds
-                removed_ids = timings.measure("sqlite", state.record_presence, source.area_id, snapshot.observed_at,
-                                              observed_ids, evidence_bounds, source.profile.removal_observations)
+                road_event_layer = source.road_event_layer
+                generation = source.road_event_generation
+                complete_read = (bounds is None and status in ("empty", "events") and snapshot.application_ready is True
+                                 and source.coverage_ids == {source.area_id}
+                                 and not (outside_candidates or result["invalidated_reads"] or result["unknown"]))
+                if not complete_read or (generation is None and snapshot.data_freshness != "loading"):
+                    state.absent.clear()
+                if generation is not None and (source.area_id, generation) != last_removal_attempt:
+                    last_removal_attempt = source.area_id, generation
+                    confirmed_reads = sum(event.get("observation_valid") is True for event in result["events"])
+                    if (complete_read and not cached_candidates and confirmed_reads == len(observed_ids)
+                            and source.road_event_batch_unchanged()):
+                        evidence_bounds = source.profile.overview or source.profile.verified_window.bounds
+                        removed_ids = timings.measure(
+                            "sqlite", lambda: state.record_presence(source.area_id, snapshot.observed_at, observed_ids,
+                                                                    evidence_bounds, source.profile.removal_observations,
+                                                                    generation=generation,
+                                                                    absence_visible=source.absence_visible),
+                        )
+                    else:
+                        state.absent.clear()
             if output_directory is not None and cycle <= diagnostic_limit:
                 timings.measure("diagnostics", diagnostics, output_directory, cycle, source.snapshot, source.candidates)
             ms = timings.report()
@@ -205,6 +219,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 "source_state": snapshot.source_state, "frame_available": result["available"],
                 "application_ready": snapshot.application_ready, "data_freshness": snapshot.data_freshness,
                 "camera": snapshot.camera, "source_error": snapshot.error,
+                "road_event_layer": road_event_layer,
                 "candidates": [asdict(hit) for hit in source.candidates], "cached_candidates": cached_candidates,
                 "outside_candidates": outside_candidates, "rejected": source.rejected,
                 "detail_checks": getattr(source, "detail_checks", 0),
