@@ -64,13 +64,14 @@ class SQLiteState:
     def store_map_preview(self, identifier, image):
         """Optional snapshot storage provided by the parser history."""
 
-    def _fill_location(self, table, identifier, location):
+    def _fill_location(self, table, identifier, location, *, complete_address=False):
         row = self.database.execute(f"SELECT payload FROM {table} WHERE trfev = ?", (identifier,)).fetchone()
         if row is None:
             return location
         payload = json.loads(row[0])
-        if payload.get("location") is not None:
-            return payload["location"]
+        previous = payload.get("location")
+        if previous is not None and not (complete_address and not previous.get("address") and location.get("address")):
+            return previous
         payload["location"] = location
         self.database.execute(f"UPDATE {table} SET payload = ? WHERE trfev = ?",
                               (json.dumps(payload, ensure_ascii=False), identifier))

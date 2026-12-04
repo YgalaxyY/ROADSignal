@@ -41,6 +41,7 @@ class LiveMonitor:
         self.quiet_first_pass = quiet_first_pass
         self.single_event_pilot = single_event_pilot
         self.photo_pilot = single_event_pilot and profile.attach_map_preview
+        self.complete_alerts = handlers.delivery.require_complete_live_alerts
         self.resume_live = resume_live
         self.pilot_passed = False
         self.stop_event = Event()
@@ -111,7 +112,7 @@ class LiveMonitor:
         send_options = {"require_photo": True} if self.photo_pilot else {}
 
         def report_admin(title, state, detail):
-            if not self.single_event_pilot and not self.stop_event.is_set():
+            if not (self.single_event_pilot or self.complete_alerts or self.stop_event.is_set()):
                 success = last_success(store, last_cycle) or "Нет данных"
                 text = (f"<b>{title}</b>\n\nИсточник: Яндекс Карты\nСостояние: {state}\n"
                         f"Последний успешный цикл: {success}\n\n{detail}")
@@ -132,12 +133,17 @@ class LiveMonitor:
                 event = {key: value for key, value in record.items() if key != "kind"}
                 event_key = f"live:{event['trfev']}"
                 if not self.single_event_pilot:
-                    store.enqueue(event_key, event, recipient_id=recipient_id)
+                    if store.enqueue(event_key, event, recipient_id=recipient_id) and self.complete_alerts:
+                        reason = self.handlers.delivery.photo_rejection_reason(
+                            event_key, event, store.map_preview(event["trfev"]),
+                        )
+                        if reason:
+                            LOG.info("telegram_live_photo_waiting event_key=%s reason=%s", event_key, reason)
                 elif (totals["cycles"] < selection_cycles and pilot_event is None
                       and event.get("observed_at") == source.snapshot.observed_at):
                     if self.photo_pilot:
-                        reason = self.handlers.delivery.photo_pilot_rejection_reason(
-                            event_key, event, store.map_preview(event["trfev"]),
+                        reason = self.handlers.delivery.photo_rejection_reason(
+                            event_key, event, store.map_preview(event["trfev"]), require_approximate=True,
                         )
                         if reason:
                             LOG.info("LIVE фото-пилот · метка пропущена · %s", reason)
@@ -173,6 +179,10 @@ class LiveMonitor:
                          record["area_id"], record["observed_at"], (record["camera"] or {}).get("layer_enabled"),
                          record["last_success_at"], record["ms"]["total"], delivery_ms, record["source_error"],
                          record["read_errors"], failed)
+                if record["coverage"] is not None:
+                    visited, total = record["coverage"]
+                    LOG.info("LIVE обход · покрыто %s из %s · первый проход завершён %s",
+                             visited, total, visited == total)
                 failed_read = not record["frame_available"] or record["read_errors"] > 0
                 if failed_read and not source_issue:
                     reason = "кадр недоступен." if not record["frame_available"] else "возникли ошибки чтения карточек."
@@ -198,9 +208,12 @@ class LiveMonitor:
             elif cycle == 2:
                 pilot_reobserved = pilot_event["trfev"] in reobserved
 
+        def has_unattempted_delivery(identifier):
+            return store.has_unattempted_delivery(f"live:{identifier}", recipient_id)
+
         adapter = YandexMapAdapter(self.profile)
         try:
-            with open_controller(self.channel, 1280, 720, 22_000 if self.photo_pilot else 5_000,
+            with open_controller(self.channel, 1280, 720, 22_000 if self.profile.attach_map_preview else 5_000,
                                  headless=not self.headed, adapter=adapter,
                                  live_permit=self.permit) as ctl:
                 browser_ready = True
@@ -208,12 +221,14 @@ class LiveMonitor:
                     loop.call_soon_threadsafe(browser_started.set_result, None)
                 use_detail = (self.profile.lookup_marker_location or self.profile.attach_map_preview
                               or self.profile.center_marker_location)
-                source = YandexMapsSource(ctl, self.profile, card_timeout_ms=8_500 if self.photo_pilot else 2_000,
+                source = YandexMapsSource(ctl, self.profile,
+                                          card_timeout_ms=8_500 if self.profile.attach_map_preview else 2_000,
                                           detail_detector=self.detector if use_detail else None)
                 try:
                     summary = run(source, self.detector, self.cycle_config, store.live_parser_path, output=publish,
                                   stop_event=self.stop_event, quiet_first_pass=self.quiet_first_pass,
-                                  on_reobserved=verify_repeat if self.single_event_pilot else None)
+                                  on_reobserved=verify_repeat if self.single_event_pilot else None,
+                                  retry_pending_details=has_unattempted_delivery if self.complete_alerts else None)
                 finally:
                     if adapter.access_restriction is not None:
                         store.set_live_restriction(adapter.access_restriction)

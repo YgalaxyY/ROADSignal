@@ -93,7 +93,7 @@ def diagnostics(directory, sequence, snapshot, candidates):
 
 def run(source, detector, cycle_config, state_path, output_directory=None, output=emit, *, bounds=None,
         max_errors=5, diagnostic_limit=40, startup_ms=None, stop_event=None, quiet_first_pass=False,
-        on_reobserved=None):
+        on_reobserved=None, retry_pending_details=None):
     if output_directory is not None:
         output_directory.mkdir(parents=True, exist_ok=True)
     timings = source.timings
@@ -112,10 +112,15 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
         state = ParserState(db, timings, source.name)
         covered = state.successful_areas() if quiet_first_pass else None
 
+        def coverage_ready():
+            return covered is None or bool(source.coverage_ids and source.coverage_ids <= covered)
+
         def publish(event):
-            if covered is not None and (not source.coverage_ids or not source.coverage_ids <= covered):
-                return
-            timings.measure("terminal", output, {"kind": "new_event", "source": source.name, **event})
+            if coverage_ready():
+                timings.measure("terminal", output, {"kind": "new_event", "source": source.name, **event})
+
+        def retry_details(identifier):
+            return state.can_retry_details(identifier) and retry_pending_details(identifier)
 
         retry_delay = 0.0
         sleep = time.sleep if stop_event is None else stop_event.wait
@@ -129,7 +134,9 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             else:
                 sleep(delay)
 
-        processor = Processor(detect, state, publish, bounds, measure=timings.measure)
+        processor = Processor(detect, state, publish, bounds, measure=timings.measure,
+                              enrich_new=coverage_ready if retry_pending_details is not None else None,
+                              retry_details=retry_details if retry_pending_details is not None else None)
         for cycle, name, result in monitor(source, processor, cycle_config, sleep=wait, stop_event=stop_event):
             snapshot = source.snapshot
             candidate_count = len(source.candidates)
@@ -145,6 +152,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             timings.measure("sqlite", state.record_area, source.area_id, status)
             if covered is not None and status in ("empty", "events"):
                 covered.add(source.area_id)
+            coverage_ids = source.coverage_ids if covered is not None else ()
             if output_directory is not None and cycle <= diagnostic_limit:
                 timings.measure("diagnostics", diagnostics, output_directory, cycle, source.snapshot, source.candidates)
             ms = timings.report()
@@ -174,6 +182,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 "confirmed": len(result["events"]), "new": len(result["notified"]),
                 "duplicates": len(result["duplicates"]), "reobserved": len(reobserved), "unknown": result["unknown"],
                 "read_errors": result["read_errors"], "delivery_errors": result["delivery_errors"],
+                "coverage": [len(covered & coverage_ids), len(coverage_ids)] if coverage_ids else None,
                 "last_success_at": summary["last_success_at"],
                 "consecutive_unavailable": summary["consecutive_unavailable"],
                 "consecutive_read_failures": summary["consecutive_read_failures"],

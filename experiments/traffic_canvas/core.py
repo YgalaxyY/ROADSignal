@@ -150,12 +150,14 @@ def normalize_event(response: CardReply, estimate: Callable[[], Location | None]
 
 class Processor:
     def __init__(self, detector: Detector, state: State, notify: NotificationSink, bounds: Bounds | None = None,
-                 *, measure=None):
+                 *, measure=None, enrich_new=None, retry_details=None):
         self.detector = detector
         self.state = state
         self.notify = notify
         self.bounds = bounds
         self.measure = measure or (lambda _, operation, *args: operation(*args))
+        self.enrich_new = enrich_new
+        self.retry_details = retry_details
 
     def _lookup_location(self, lookup, event, x, y, fields, *, capture_map_preview):
         halt = None
@@ -173,7 +175,7 @@ class Processor:
             return
         if details is None:
             return
-        if details.location is not None and event["location"] is None:
+        if details.location is not None and (event["location"] is None or self.retry_details is not None):
             location = asdict(details.location)
             location["address"] = event["card"].get("address") or location["address"]
             try:
@@ -206,7 +208,7 @@ class Processor:
         hits = self.detector(frame.image) if frame.image is not None else []
         # A configured bounds filter must decide before registration.
         lookup = frame.lookup_location
-        location_lookups = []
+        location_lookups = {}
         if frame.image is None:
             LOG.warning("frame_unavailable", extra={"fields": fields})
         for hit in hits:
@@ -259,12 +261,16 @@ class Processor:
                 result["duplicates"].append(event["trfev"])
             elif new is None:
                 result["unknown"] += 1
-            elif (lookup is not None and (location is None or frame.capture_map_preview)
-                  and not response.get("view_invalidated")):
-                location_lookups.append((observed, hit.x, hit.y))
+            identifier = event["trfev"]
+            if (lookup is not None and identifier is not None and identifier not in location_lookups
+                    and not response.get("view_invalidated") and (location is None or frame.capture_map_preview)):
+                if new is True and (self.enrich_new is None or self.enrich_new()):
+                    location_lookups[identifier] = (observed, hit.x, hit.y)
+                elif new is False and self.retry_details is not None and self.retry_details(identifier):
+                    location_lookups[identifier] = (observed, hit.x, hit.y)
 
         if lookup is not None:
-            for observed, x, y in location_lookups:
+            for observed, x, y in location_lookups.values():
                 self._lookup_location(lookup, observed, x, y, fields,
                                       capture_map_preview=frame.capture_map_preview)
 

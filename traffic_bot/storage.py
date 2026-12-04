@@ -299,7 +299,7 @@ class TelegramStore:
             rows = db.execute("""
                 SELECT d.event_key, d.chat_id, e.payload
                 FROM telegram_deliveries AS d JOIN telegram_events AS e USING (event_key)
-                WHERE d.status = 'pending' OR (? AND d.status = 'failed')
+                WHERE d.status = 'pending' OR (? AND d.status = 'failed' AND d.last_error IS NOT 'delivery_unconfirmed')
                 ORDER BY e.rowid, d.chat_id
             """, (include_failed,)).fetchall()
         if not rows:
@@ -317,16 +317,29 @@ class TelegramStore:
                     latest[key] = row[0]
         return [(key, chat_id, latest.get(key, payload)) for key, chat_id, payload in rows]
 
-    def begin_attempt(self, event_key: str, chat_id: int) -> bool:
+    def has_unattempted_delivery(self, event_key: str, recipient_id: int | None) -> bool:
         with self.connection() as db:
+            return db.execute("""
+                SELECT 1 FROM telegram_deliveries AS d JOIN telegram_recipients AS r USING (chat_id)
+                WHERE d.event_key = ? AND d.status = 'pending' AND d.attempts = 0
+                AND r.active = 1 AND (? IS NULL OR d.chat_id = ?) LIMIT 1
+            """, (event_key, recipient_id, recipient_id)).fetchone() is not None
+
+    def begin_attempt(self, event_key: str, chat_id: int, *, single_attempt=False) -> bool:
+        with self.connection() as db:
+            # If the process stops after Telegram accepts the photo, its outcome stays uncertain.
+            # Reserve the sole attempt before moving any bytes over the network.
             changed = db.execute("""
-                UPDATE telegram_deliveries SET attempts = attempts + 1
-                WHERE event_key = ? AND chat_id = ? AND status IN ('pending', 'failed')
+                UPDATE telegram_deliveries SET attempts = attempts + 1,
+                    status = CASE WHEN :single_attempt THEN 'failed' ELSE status END,
+                    last_error = CASE WHEN :single_attempt THEN 'delivery_unconfirmed' ELSE last_error END
+                WHERE event_key = :event_key AND chat_id = :chat_id AND status IN ('pending', 'failed')
+                AND last_error IS NOT 'delivery_unconfirmed' AND (NOT :single_attempt OR attempts = 0)
                 AND EXISTS (
-                    SELECT 1 FROM telegram_recipients WHERE chat_id = ? AND active = 1
+                    SELECT 1 FROM telegram_recipients WHERE chat_id = :chat_id AND active = 1
                 )
                 AND (SELECT sending_enabled FROM telegram_settings WHERE slot = 1) = 1
-            """, (event_key, chat_id, chat_id)).rowcount
+            """, {"event_key": event_key, "chat_id": chat_id, "single_attempt": single_attempt}).rowcount
         return changed == 1
 
     def finish_attempt(self, event_key: str, chat_id: int, error: str | None, *, cancelled=False):

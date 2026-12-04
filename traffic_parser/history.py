@@ -7,6 +7,9 @@ from experiments.traffic_canvas.core import MAX_MAP_PREVIEW_BYTES
 from experiments.traffic_canvas.state import SQLiteState
 
 
+MAX_DETAIL_OBSERVATIONS = 3
+
+
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -101,7 +104,11 @@ class ParserState(SQLiteState):
             key: value if value is not None else previous_card.get(key)
             for key, value in event["card"].items()
         }
-        latest["location"] = event["location"] or previous.get("location")
+        location = event["location"]
+        previous_location = previous.get("location")
+        if location is None or (previous_location and previous_location.get("address") and not location.get("address")):
+            location = previous_location
+        latest["location"] = location
         latest["event_url"] = event.get("event_url") or previous.get("event_url")
         self.database.execute("""
             INSERT INTO parser_events (trfev, payload, first_seen_at, last_seen_at, observations)
@@ -112,7 +119,21 @@ class ParserState(SQLiteState):
         """, (identifier, json.dumps(latest, ensure_ascii=False), first, now, count))
 
     def record_observation_location(self, identifier, location):
-        return self._fill_location("parser_events", identifier, location)
+        return self._fill_location("parser_events", identifier, location, complete_address=True)
+
+    def can_retry_details(self, identifier):
+        row = self.database.execute("""
+            SELECT e.payload, p.trfev FROM parser_events AS e
+            LEFT JOIN parser_map_previews AS p USING (trfev)
+            WHERE e.trfev = ? AND e.observations <= ?
+        """, (identifier, MAX_DETAIL_OBSERVATIONS)).fetchone()
+        if row is None:
+            return False
+        payload, preview_id = row
+        event = json.loads(payload)
+        location = event.get("location") or {}
+        return (preview_id is None or not location.get("coordinates")
+                or not (location.get("address") or (event.get("card") or {}).get("address")))
 
     def successful_areas(self):
         return {area_id for (area_id,) in self.database.execute(

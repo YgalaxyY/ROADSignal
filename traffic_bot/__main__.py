@@ -19,6 +19,7 @@ from experiments.traffic_canvas.core import CycleConfig
 from experiments.traffic_canvas.coverage import Bounds
 from experiments.traffic_canvas.probe import decode_image
 from traffic_parser.live_profile import LiveProfile
+from traffic_parser.osm_roads import OsmRoads
 
 from .bot import TelegramHandlers, log_update_error, show_id, telegram_id
 from .live import PHOTO_PILOT_CYCLES, LiveBrowserStartupError, LiveMonitor
@@ -104,6 +105,8 @@ def main():
     parser.add_argument("--single-event-pilot", action="store_true",
                         help="Один вид, одна доставка владельцу и проверка повтора метки.")
     parser.add_argument("--quiet-first-pass", action="store_true", help="Сохранить первый полный проход без рассылки.")
+    parser.add_argument("--require-complete-live-alerts", action="store_true",
+                        help="Отправлять LIVE-ДТП только с улицей или ориентиром, точкой и снимком.")
     parser.add_argument("--owner-only", action="store_true", help="Изолировать LIVE-пилот в личном чате владельца.")
     parser.add_argument("--publication-config", type=Path, help="Читать дополнительные источники только для владельца.")
     parser.add_argument("--publication-once", action="store_true", help="Проверить RSS одним проходом без polling.")
@@ -120,7 +123,8 @@ def main():
         args.owner_only = True
     if not args.live_profile and (args.confirm_live_access is not None or args.resume_live or args.channel
                                   or args.headed or args.cycles is not None
-                                  or args.quiet_first_pass or (args.owner_only and args.publication_config is None)):
+                                  or args.quiet_first_pass or args.require_complete_live_alerts
+                                  or (args.owner_only and args.publication_config is None)):
         parser.error("Укажите --live-profile для параметров мониторинга.")
     if args.publication_config is not None:
         args.owner_only = True
@@ -168,6 +172,10 @@ def main():
                     raise ValueError("Для пилота задайте отдельную подготовленную TELEGRAM_DB_PATH.")
                 check_owner_database(db_path, admin_id)
             profile = LiveProfile.load(args.live_profile)
+            if args.require_complete_live_alerts and (args.single_event_pilot or not profile.attach_map_preview):
+                raise ValueError("Для полных LIVE-уведомлений нужен профиль со снимками вне разового пилота.")
+            if profile.osm_roads is not None:
+                OsmRoads.load(profile.osm_roads)
             if args.single_event_pilot and (profile.grid is not None or profile.refresh != "in_place"):
                 raise ValueError("Для --single-event-pilot задайте один вид без сетки с refresh = 'in_place'.")
             if args.single_event_pilot:
@@ -221,7 +229,8 @@ def main():
                     store.add(admin_id)
                 handlers = TelegramHandlers(admin_id, store, live_bounds, live_enabled=live_args is not None,
                                             owner_only=args.owner_only, publications_enabled=publications is not None,
-                                            attach_map_preview=live_args is not None and live_args[0].attach_map_preview)
+                                            attach_map_preview=live_args is not None and live_args[0].attach_map_preview,
+                                            require_complete_live_alerts=args.require_complete_live_alerts)
                 if live_args:
                     monitor = LiveMonitor(*live_args, handlers, channel=args.channel, headed=args.headed,
                                           quiet_first_pass=args.quiet_first_pass,

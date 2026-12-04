@@ -161,13 +161,15 @@ async def send_notification(bot, chat_id, event, *, map_preview: bytes | None = 
 
 class Delivery:
     def __init__(self, store: TelegramStore, live_bounds: Bounds | None = None, *, live_enabled=True,
-                 recipient_id: int | None = None, publications_enabled=False, attach_map_preview=False):
+                 recipient_id: int | None = None, publications_enabled=False, attach_map_preview=False,
+                 require_complete_live_alerts=False):
         self.store = store
         self.live_bounds = live_bounds
         self.live_enabled = live_enabled
         self.recipient_id = recipient_id
         self.publications_enabled = publications_enabled and recipient_id is not None
         self.attach_map_preview = live_enabled and attach_map_preview
+        self.require_complete_live_alerts = require_complete_live_alerts
         self.lock = asyncio.Lock()
 
     def rejection_reason(self, event_key: str, event: dict) -> str | None:
@@ -191,12 +193,14 @@ class Delivery:
             return None
         return "live_coordinates_missing"
 
-    def photo_pilot_rejection_reason(self, event_key: str, event: dict, map_preview: bytes | None) -> str | None:
+    def photo_rejection_reason(self, event_key: str, event: dict, map_preview: bytes | None, *,
+                               require_approximate=False) -> str | None:
         if reason := self.rejection_reason(event_key, event):
             return reason
         location = event.get("location") or {}
-        if (location.get("accuracy") != "approximate" or not location.get("coordinates")
-                or event_coordinates(event) is None):
+        if not location.get("coordinates") or event_coordinates(event) is None:
+            return "live_coordinates_missing"
+        if require_approximate and location.get("accuracy") != "approximate":
             return "approximate_point_missing"
         if not (short_text(location.get("address"), 300) or short_text((event.get("card") or {}).get("address"), 300)):
             return "street_or_landmark_missing"
@@ -235,21 +239,25 @@ class Delivery:
                         self.store.finish_attempt(event_key, chat_id, reason, cancelled=True)
                         LOG.info("telegram_delivery_cancelled reason=%s", reason)
                     continue
+                live_alert = is_live_alert(event_key, event)
+                strict_photo = require_photo or (self.require_complete_live_alerts and live_alert)
                 map_preview = None
-                if self.attach_map_preview and is_live_alert(event_key, event):
+                if self.attach_map_preview and live_alert:
                     if preview_event_key != event_key:
                         preview_event_key = event_key
                         preview = self.store.map_preview(event["trfev"])
                     map_preview = preview
-                if require_photo and (reason := self.photo_pilot_rejection_reason(event_key, event, map_preview)):
-                    self.store.finish_attempt(event_key, chat_id, reason, cancelled=True)
-                    LOG.warning("telegram_photo_pilot_cancelled reason=%s", reason)
-                    failed += 1
+                if strict_photo and (reason := self.photo_rejection_reason(
+                        event_key, event, map_preview, require_approximate=require_photo)):
+                    if require_photo:
+                        self.store.finish_attempt(event_key, chat_id, reason, cancelled=True)
+                        LOG.warning("telegram_photo_pilot_cancelled reason=%s", reason)
+                        failed += 1
                     continue
-                if not self.store.begin_attempt(event_key, chat_id):
+                if not self.store.begin_attempt(event_key, chat_id, single_attempt=strict_photo):
                     continue
                 try:
-                    if require_photo:
+                    if strict_photo:
                         message = await send_map_preview(bot, chat_id, map_preview, photo_caption(event))
                         if not message.photo:
                             raise TelegramError("Telegram did not return a photo message")
@@ -257,12 +265,14 @@ class Delivery:
                         await send_notification(bot, chat_id, event, map_preview=map_preview)
                 except TelegramError as error:
                     kind = type(error).__name__
-                    self.store.finish_attempt(event_key, chat_id, kind)
+                    if not strict_photo:
+                        self.store.finish_attempt(event_key, chat_id, kind)
                     LOG.warning("telegram_delivery_failed error=%s", kind)
                     failed += 1
                 else:
                     self.store.finish_attempt(event_key, chat_id, None)
-                    if require_photo:
-                        LOG.info("telegram_photo_pilot_sent event_key=%s message_id=%d", event_key, message.message_id)
+                    if strict_photo:
+                        action = "telegram_photo_pilot_sent" if require_photo else "telegram_live_photo_sent"
+                        LOG.info("%s event_key=%s message_id=%d", action, event_key, message.message_id)
                     sent += 1
         return sent, failed
