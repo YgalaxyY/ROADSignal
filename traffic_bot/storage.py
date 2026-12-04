@@ -29,6 +29,7 @@ class MessageEdit:
     previous_status: str
     event_status: str
     event: dict
+    details_pending: bool = False
 
 
 RECIPIENT_FIELDS = """
@@ -105,6 +106,8 @@ class TelegramStore:
                     ("message_kind", "TEXT CHECK (message_kind IN ('photo', 'text'))"),
                     ("message_event_status", "TEXT CHECK (message_event_status IN ('ACTIVE', 'REMOVED'))"),
                     ("message_edit_abandoned", "INTEGER NOT NULL DEFAULT 0 CHECK (message_edit_abandoned IN (0, 1))"),
+                    ("message_details_pending", "INTEGER NOT NULL DEFAULT 0 CHECK (message_details_pending IN (0, 1))"),
+                    ("message_details_at", "TEXT"),
                 )),
                 ("telegram_settings", (("live_restriction", "TEXT"),)),
             ):
@@ -411,7 +414,7 @@ class TelegramStore:
                     AND (? IS NULL OR chat_id <> ?)
             """, (observed_at, exclude_recipient_id, exclude_recipient_id))
 
-    def outstanding(self, include_failed: bool, *, observed_ids=()):
+    def outstanding(self, include_failed: bool, *, observed_ids=(), only_event_key: str | None = None):
         observed_keys = {f"live:{identifier}" for identifier in observed_ids}
         with self.connection() as db:
             rows = db.execute("""
@@ -419,8 +422,9 @@ class TelegramStore:
                 FROM telegram_deliveries AS d JOIN telegram_events AS e USING (event_key)
                 WHERE (d.status = 'pending' OR (? AND d.status = 'failed' AND d.last_error IS NOT 'delivery_unconfirmed'))
                     AND (d.observed_only = 0 OR ?)
+                    AND (? IS NULL OR d.event_key = ?)
                 ORDER BY e.rowid, d.chat_id
-            """, (include_failed, bool(observed_keys))).fetchall()
+            """, (include_failed, bool(observed_keys), only_event_key, only_event_key)).fetchall()
         rows = [row for row in rows if not row[3] or row[0] in observed_keys]
         queued = {key: json.loads(payload) for key, _, payload, _ in rows}
         latest = self._live_events(key for key, event in queued.items() if is_live_alert(key, event))
@@ -445,6 +449,17 @@ class TelegramStore:
                 AND r.active = 1 AND (? IS NULL OR d.chat_id = ?) LIMIT 1
             """, (event_key, recipient_id, recipient_id)).fetchone() is not None
 
+    def has_waiting_details(self, event_key: str, recipient_id: int | None) -> bool:
+        with self.connection() as db:
+            return db.execute("""
+                SELECT 1 FROM telegram_deliveries AS d JOIN telegram_recipients AS r USING (chat_id)
+                WHERE d.event_key = ? AND d.status = 'sent' AND d.message_kind = 'text'
+                    AND d.message_id > 0 AND d.message_details_pending = 1
+                    AND d.message_edit_abandoned = 0 AND r.active = 1
+                    AND (? IS NULL OR d.chat_id = ?)
+                LIMIT 1
+            """, (event_key, recipient_id, recipient_id)).fetchone() is not None
+
     def begin_attempt(self, event_key: str, chat_id: int, *, single_attempt=False) -> bool:
         with self.connection() as db:
             # If the process stops after Telegram accepts the photo, its outcome stays uncertain.
@@ -467,25 +482,29 @@ class TelegramStore:
 
     def finish_attempt(self, event_key: str, chat_id: int, error: str | None, *, cancelled=False,
                        message_id: int | None = None, message_kind: str | None = None,
-                       event_status: str | None = None):
+                       event_status: str | None = None, details_pending: bool = False):
         status = "cancelled" if cancelled else "failed" if error else "sent"
         if (status != "sent" or type(message_id) is not int or message_id <= 0
                 or message_kind not in ("photo", "text") or event_status not in ("ACTIVE", "REMOVED")):
             message_id = message_kind = event_status = None
+        details_pending = (details_pending and message_kind == "text" and event_status == "ACTIVE"
+                           and event_key.startswith("live:") and bool(event_key[5:].strip()))
         with self.connection() as db:
             db.execute("""
                 UPDATE telegram_deliveries SET status = ?, last_error = ?, sent_at = ?,
-                    message_id = ?, message_kind = ?, message_event_status = ?
+                    message_id = ?, message_kind = ?, message_event_status = ?,
+                    message_details_pending = CASE WHEN attempts = 1 THEN ? ELSE 0 END
                 WHERE event_key = ? AND chat_id = ?
                     AND (status IN ('pending', 'failed')
                          OR (status = 'cancelled' AND last_error = 'delivery_unconfirmed' AND ? IS NOT NULL))
             """, (status, error, utc_now() if status == "sent" else None,
-                  message_id, message_kind, event_status, event_key, chat_id, message_id))
+                  message_id, message_kind, event_status, int(details_pending), event_key, chat_id, message_id))
 
     def pending_message_edits(self, *, recipient_id: int | None = None) -> list[MessageEdit]:
         with self.connection() as db:
             rows = db.execute("""
-                SELECT d.event_key, d.chat_id, d.message_id, d.message_kind, d.message_event_status, d.observed_only
+                SELECT d.event_key, d.chat_id, d.message_id, d.message_kind, d.message_event_status,
+                    d.observed_only, d.message_details_pending
                 FROM telegram_deliveries AS d JOIN telegram_recipients AS r USING (chat_id)
                 WHERE d.status = 'sent' AND d.event_key GLOB 'live:*' AND d.message_id > 0
                     AND d.message_kind IS NOT NULL AND d.message_event_status IS NOT NULL
@@ -495,12 +514,16 @@ class TelegramStore:
             """, (recipient_id, recipient_id)).fetchall()
         latest = self._live_events(row[0] for row in rows)
         edits = []
-        for key, chat_id, message_id, message_kind, previous_status, observed_only in rows:
+        for key, chat_id, message_id, message_kind, previous_status, observed_only, details_pending in rows:
             event = latest.get(key)
-            if event is None or event["event_status"] == previous_status:
+            if event is None:
+                continue
+            event_status = event["event_status"]
+            if event_status == previous_status and not (event_status == "ACTIVE" and details_pending):
                 continue
             edits.append(MessageEdit(key, chat_id, message_id, message_kind, previous_status,
-                                     event["event_status"], dict(event, current_delivery=bool(observed_only))))
+                                     event_status, dict(event, current_delivery=bool(observed_only)),
+                                     details_pending=bool(details_pending)))
         return edits
 
     def can_edit_message(self, edit: MessageEdit) -> bool:
@@ -511,22 +534,38 @@ class TelegramStore:
             return db.execute("""
                 SELECT 1 FROM telegram_deliveries AS d JOIN telegram_recipients AS r USING (chat_id)
                 WHERE d.event_key = ? AND d.chat_id = ? AND d.message_id = ? AND d.message_kind = ?
-                    AND d.message_event_status = ? AND d.status = 'sent'
+                    AND d.message_event_status = ? AND d.message_details_pending = ? AND d.status = 'sent'
                     AND d.message_edit_abandoned = 0 AND r.active = 1
             """, (edit.event_key, edit.chat_id, edit.message_id,
-                  edit.message_kind, edit.previous_status)).fetchone() is not None
+                  edit.message_kind, edit.previous_status, int(edit.details_pending))).fetchone() is not None
 
-    def finish_message_edit(self, edit: MessageEdit) -> bool:
-        return self._record_message_edit(edit, abandoned=False)
+    def finish_message_edit(self, edit: MessageEdit, *, details_completed: bool = False) -> bool:
+        if details_completed and (not edit.details_pending or edit.message_kind != "text"):
+            return False
+        return self._record_message_edit(edit, abandoned=False, details_completed=details_completed)
 
     def abandon_message_edit(self, edit: MessageEdit) -> bool:
         return self._record_message_edit(edit, abandoned=True)
 
-    def _record_message_edit(self, edit: MessageEdit, *, abandoned: bool) -> bool:
+    def _record_message_edit(self, edit: MessageEdit, *, abandoned: bool, details_completed: bool = False) -> bool:
         with self.connection() as db:
             return db.execute("""
-                UPDATE telegram_deliveries SET message_event_status = ?, message_edit_abandoned = ?
-                WHERE event_key = ? AND chat_id = ? AND message_id = ? AND message_kind = ?
-                    AND message_event_status = ? AND status = 'sent' AND message_edit_abandoned = 0
-            """, (edit.previous_status if abandoned else edit.event_status, int(abandoned), edit.event_key,
-                  edit.chat_id, edit.message_id, edit.message_kind, edit.previous_status)).rowcount == 1
+                UPDATE telegram_deliveries SET message_event_status = :event_status, message_edit_abandoned = :abandoned,
+                    message_kind = CASE WHEN :details_completed THEN 'photo' ELSE message_kind END,
+                    message_details_pending = CASE WHEN :details_completed THEN 0 ELSE message_details_pending END,
+                    message_details_at = CASE WHEN :details_completed THEN :details_at ELSE message_details_at END
+                WHERE event_key = :event_key AND chat_id = :chat_id AND message_id = :message_id
+                    AND message_kind = :message_kind AND message_event_status = :previous_status
+                    AND message_details_pending = :details_pending AND status = 'sent' AND message_edit_abandoned = 0
+            """, {
+                "event_status": edit.previous_status if abandoned else edit.event_status,
+                "abandoned": int(abandoned),
+                "details_completed": int(details_completed),
+                "details_at": utc_now() if details_completed else None,
+                "event_key": edit.event_key,
+                "chat_id": edit.chat_id,
+                "message_id": edit.message_id,
+                "message_kind": edit.message_kind,
+                "previous_status": edit.previous_status,
+                "details_pending": int(edit.details_pending),
+            }).rowcount == 1

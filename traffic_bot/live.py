@@ -19,12 +19,12 @@ from traffic_parser.browser import open_controller
 from traffic_parser.history import utc_now
 from traffic_parser.yandex import YandexMapAdapter, YandexMapsSource
 
+from .delivery import OVERVIEW_CITY_MARGIN_M
 from .panel import last_success
 
 
 LOG = logging.getLogger(__name__)
 PHOTO_PILOT_CYCLES = 4
-OVERVIEW_CITY_MARGIN_M = 800
 CATCHUP_REFRESH_SECONDS = 120
 MESSAGE_EDIT_RECHECK_SECONDS = 45
 
@@ -167,10 +167,12 @@ class LiveMonitor:
         pilot_reported = False
         selection_cycles = self.cycle_config.cycles - 1 if self.photo_pilot else 1
         send_options = {"require_photo": True} if self.photo_pilot else {}
+        early_delivery_enabled = self.complete_alerts and self.profile.overview is not None
         catchup_enabled = self.complete_alerts and self.profile.overview is not None and not self.handlers.owner_only
         catchup_after = 0.0
         edit_after = 0.0
         last_road_event_layer = None
+        early_counts = Counter()
 
         def refresh_for_new_subscribers():
             nonlocal catchup_after
@@ -186,6 +188,19 @@ class LiveMonitor:
             if edit_existing and not self.stop_event.is_set():
                 await self.handlers.delivery.update_live_messages(bot)
             return counts
+
+        def deliver_confirmed(event):
+            if resuming is not None or adapter.blocked or self.stop_event.is_set():
+                return
+            event_key = f"live:{event['trfev']}"
+            if self.handlers.delivery.early_rejection_reason(event_key, event):
+                return
+            store.enqueue(event_key, event, recipient_id=recipient_id)
+            sent, failed = asyncio.run_coroutine_threadsafe(
+                self.handlers.delivery.send(bot, only_event_key=event_key, observed_ids=(event["trfev"],),
+                                            early=True), loop,
+            ).result()
+            early_counts.update(sent=sent, failed=failed)
 
         def report_admin(title, state, detail):
             if not (self.single_event_pilot or self.complete_alerts or self.stop_event.is_set()):
@@ -257,20 +272,23 @@ class LiveMonitor:
                             LOG.info("telegram_current_events_queued count=%d", queued)
                         if not (record["cached_candidates"] or record["invalidated_reads"] or record["unknown"]):
                             store.finish_observed_catchup(**catchup_options)
-                sent, failed = 0, 0
+                sent, failed = early_counts["sent"], early_counts["failed"]
+                early_counts.clear()
                 delivery_started = monotonic()
                 if (resuming is None and not adapter.blocked and not self.stop_event.is_set()
                         and (not self.single_event_pilot or pilot_event is not None)):
                     only_event_key = f"live:{pilot_event['trfev']}" if pilot_event is not None else None
                     now = monotonic()
                     edit_existing = (can_publish and not self.single_event_pilot
-                                     and (now >= edit_after or bool(record["removed_ids"])))
+                                     and (sent > 0 or now >= edit_after or bool(record["removed_ids"])))
                     if edit_existing:
                         edit_after = now + MESSAGE_EDIT_RECHECK_SECONDS
                     delivery = asyncio.run_coroutine_threadsafe(
                         deliver_cycle(only_event_key, observed_ids, edit_existing), loop,
                     )
-                    sent, failed = delivery.result()
+                    queued_sent, queued_failed = delivery.result()
+                    sent += queued_sent
+                    failed += queued_failed
                 delivery_ms = (monotonic() - delivery_started) * 1000
                 candidates = len(record["candidates"])
                 errors = record["read_errors"] + record["delivery_errors"] + failed + (not record["frame_available"])
@@ -319,8 +337,10 @@ class LiveMonitor:
             elif cycle == 2:
                 pilot_reobserved = pilot_event["trfev"] in reobserved
 
-        def has_unattempted_delivery(identifier):
-            return store.has_unattempted_delivery(f"live:{identifier}", recipient_id)
+        def details_needed(identifier):
+            event_key = f"live:{identifier}"
+            return (store.has_unattempted_delivery(event_key, recipient_id)
+                    or store.has_waiting_details(event_key, recipient_id))
 
         boundary = self.handlers.delivery.live_boundary
 
@@ -346,8 +366,9 @@ class LiveMonitor:
                     summary = run(source, self.detector, self.cycle_config, store.live_parser_path, output=publish,
                                   stop_event=self.stop_event, quiet_first_pass=self.quiet_first_pass,
                                   on_reobserved=verify_repeat if self.single_event_pilot else None,
+                                  on_confirmed=deliver_confirmed if early_delivery_enabled else None,
                                   force_reobserve=refresh_for_new_subscribers if catchup_enabled else None,
-                                  retry_pending_details=has_unattempted_delivery if self.complete_alerts else None)
+                                  retry_pending_details=details_needed if self.complete_alerts else None)
                 finally:
                     if adapter.access_restriction is not None:
                         store.set_live_restriction(adapter.access_restriction)

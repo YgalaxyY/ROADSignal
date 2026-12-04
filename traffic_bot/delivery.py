@@ -7,7 +7,7 @@ import math
 from html import unescape
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, LinkPreviewOptions
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, InputMediaPhoto, LinkPreviewOptions
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, TelegramError
 
@@ -29,6 +29,7 @@ from .ui import EVENT_TITLES, display_time, field, short_text
 LOG = logging.getLogger(__name__)
 MAP_PREVIEW_CAPTION_LIMIT = 1024
 CITY_BOUNDARY_MARGIN_M = 30
+OVERVIEW_CITY_MARGIN_M = 800
 OSM_ATTRIBUTION = "© OpenStreetMap contributors"
 
 
@@ -134,6 +135,9 @@ def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, In
             lines.append(f"📍 <b>{place}</b>")
         else:
             sections.append(f"📍 <b>{place}</b>")
+    elif source == "yandex_live" and event.get("details_pending") and not removed:
+        sections[0] += "\nКраснодар"
+        lines.append("📍 Место и снимок уточняются")
     elif source == "yandex_live" and url:
         sections.append("📍 Местоположение доступно по ссылке")
     shown_time = card.get("shown_time")
@@ -249,10 +253,22 @@ class Delivery:
             return "photo_caption_too_long"
         return None
 
+    def early_rejection_reason(self, event_key: str, event: dict) -> str | None:
+        if event.get("observation_valid") is not True or not live_event_url(event):
+            return "live_observation_unverified"
+        reason = self.rejection_reason(event_key, event)
+        point = event.get("overview_point")
+        if reason != "live_coordinates_missing" or self.live_boundary is None or not isinstance(point, dict):
+            return reason
+        projected_event = {**event, "location": {"coordinates": point, "accuracy_m": OVERVIEW_CITY_MARGIN_M}}
+        return self.rejection_reason(event_key, projected_event)
+
     async def send(self, bot, include_failed=False, *, only_event_key: str | None = None,
-                   require_photo=False, observed_ids=()) -> tuple[int, int]:
+                   require_photo=False, observed_ids=(), early=False) -> tuple[int, int]:
         if require_photo and (only_event_key is None or self.recipient_id is None or include_failed):
             raise ValueError("Фото-пилот использует одну выбранную отметку и чат владельца.")
+        if early and (not only_event_key or not only_event_key.startswith("live:") or require_photo or include_failed):
+            raise ValueError("Первичная доставка использует одну подтверждённую LIVE-отметку.")
         sent = failed = 0
         async with self.lock:
             live_available = self.live_enabled and self.store.live_restriction() is None
@@ -260,9 +276,8 @@ class Delivery:
                 return 0, 0
             preview_event_key = None
             preview = None
-            for event_key, chat_id, payload in self.store.outstanding(include_failed, observed_ids=observed_ids):
-                if only_event_key is not None and event_key != only_event_key:
-                    continue
+            for event_key, chat_id, payload in self.store.outstanding(
+                    include_failed, observed_ids=observed_ids, only_event_key=only_event_key):
                 if self.recipient_id is not None and chat_id != self.recipient_id:
                     continue
                 event = json.loads(payload)
@@ -273,17 +288,19 @@ class Delivery:
                 else:
                     if not live_available:
                         continue
-                    reason = ("event_removed" if event.get("event_status") == "REMOVED"
-                              else self.rejection_reason(event_key, event))
+                    check = self.early_rejection_reason if early else self.rejection_reason
+                    reason = "event_removed" if event.get("event_status") == "REMOVED" else check(event_key, event)
                 if reason:
+                    if early:
+                        continue
                     if reason not in ("live_coordinates_missing", "live_bounds_missing", "live_boundary_uncertain"):
                         self.store.finish_attempt(event_key, chat_id, reason, cancelled=True)
                         LOG.info("telegram_delivery_cancelled reason=%s", reason)
                     continue
                 live_alert = is_live_alert(event_key, event)
-                strict_photo = require_photo or (self.require_complete_live_alerts and live_alert)
+                strict_photo = not early and (require_photo or (self.require_complete_live_alerts and live_alert))
                 map_preview = None
-                if self.attach_map_preview and live_alert:
+                if not early and self.attach_map_preview and live_alert:
                     if preview_event_key != event_key:
                         preview_event_key = event_key
                         preview = self.store.map_preview(event["trfev"])
@@ -295,7 +312,8 @@ class Delivery:
                         LOG.warning("telegram_photo_pilot_cancelled reason=%s", reason)
                         failed += 1
                     continue
-                if not self.store.begin_attempt(event_key, chat_id, single_attempt=strict_photo):
+                single_attempt = strict_photo or early
+                if not self.store.begin_attempt(event_key, chat_id, single_attempt=single_attempt):
                     continue
                 try:
                     if strict_photo:
@@ -303,10 +321,11 @@ class Delivery:
                         if not message.photo:
                             raise TelegramError("Telegram did not return a photo message")
                     else:
-                        message = await send_notification(bot, chat_id, event, map_preview=map_preview)
+                        message = await send_notification(bot, chat_id, {**event, "details_pending": early},
+                                                          map_preview=map_preview)
                 except TelegramError as error:
                     kind = type(error).__name__
-                    if not strict_photo:
+                    if not single_attempt:
                         self.store.finish_attempt(event_key, chat_id, kind)
                     LOG.warning("telegram_delivery_failed error=%s", kind)
                     failed += 1
@@ -315,10 +334,13 @@ class Delivery:
                     if live_alert and type(message_id) is int:
                         kind = "photo" if getattr(message, "photo", None) else "text"
                         self.store.finish_attempt(event_key, chat_id, None, message_id=message_id,
-                                                  message_kind=kind, event_status="ACTIVE")
+                                                  message_kind=kind, event_status="ACTIVE", details_pending=early)
                     else:
                         self.store.finish_attempt(event_key, chat_id, None)
-                    if strict_photo:
+                    if early:
+                        LOG.info("telegram_live_initial_sent event_key=%s message_id=%d confirmed_at=%s",
+                                 event_key, message.message_id, event.get("confirmed_at"))
+                    elif strict_photo:
                         action = "telegram_photo_pilot_sent" if require_photo else "telegram_live_photo_sent"
                         LOG.info("%s event_key=%s message_id=%d", action, event_key, message.message_id)
                     sent += 1
@@ -332,20 +354,39 @@ class Delivery:
             for edit in self.store.pending_message_edits(recipient_id=self.recipient_id):
                 if not self.store.can_edit_message(edit):
                     continue
-                event = {**edit.event, "event_status": edit.event_status, "current_delivery": True}
-                common = {"chat_id": edit.chat_id, "message_id": edit.message_id, "parse_mode": ParseMode.HTML}
+                changed_status = edit.event_status != edit.previous_status
+                event = {**edit.event, "event_status": edit.event_status,
+                         "current_delivery": changed_status or not edit.details_pending}
+                photo = None
+                if edit.details_pending:
+                    preview = self.store.map_preview(event["trfev"])
+                    if self.photo_rejection_reason(edit.event_key, event, preview) is None:
+                        photo = preview
+                if photo is None and not changed_status:
+                    continue
+                common = {"chat_id": edit.chat_id, "message_id": edit.message_id}
                 try:
-                    if edit.message_kind == "photo":
+                    if photo is not None:
+                        caption, keyboard = photo_caption(event)
+                        media = InputMediaPhoto(InputFile(photo, filename="road-incident.jpg"),
+                                                caption=caption, parse_mode=ParseMode.HTML)
+                        message = await bot.edit_message_media(**common, media=media, reply_markup=keyboard)
+                        if (getattr(message, "message_id", None) != edit.message_id
+                                or not getattr(message, "photo", None)):
+                            raise TelegramError("Telegram did not return the original message with a photo")
+                    elif edit.message_kind == "photo":
                         content = photo_caption(event)
                         if content is None:
                             self.store.abandon_message_edit(edit)
                             LOG.warning("telegram_live_edit_unavailable reason=caption_too_long")
                             continue
                         caption, keyboard = content
-                        await bot.edit_message_caption(**common, caption=caption, reply_markup=keyboard)
+                        await bot.edit_message_caption(**common, caption=caption, reply_markup=keyboard,
+                                                       parse_mode=ParseMode.HTML)
                     else:
                         text, keyboard = notification(event)
                         await bot.edit_message_text(**common, text=text, reply_markup=keyboard,
+                                                    parse_mode=ParseMode.HTML,
                                                     link_preview_options=LinkPreviewOptions(is_disabled=True))
                 except BadRequest as error:
                     reason = str(error).casefold()
@@ -362,8 +403,12 @@ class Delivery:
                 except TelegramError as error:
                     LOG.warning("telegram_live_edit_failed error=%s", type(error).__name__)
                     continue
-                self.store.finish_message_edit(edit)
+                if not self.store.finish_message_edit(edit, details_completed=photo is not None):
+                    continue
                 updated += 1
-                LOG.info("telegram_live_status_updated event_key=%s state=%s message_id=%d",
-                         edit.event_key, edit.event_status, edit.message_id)
+                if photo is not None:
+                    LOG.info("telegram_live_details_added event_key=%s message_id=%d", edit.event_key, edit.message_id)
+                if changed_status:
+                    LOG.info("telegram_live_status_updated event_key=%s state=%s message_id=%d",
+                             edit.event_key, edit.event_status, edit.message_id)
         return updated

@@ -1508,6 +1508,8 @@ class YandexMapsSource:
             if reply["status"] != "ok":
                 return CARD_ERROR
             return {**reply, "view_invalidated": True, "verified_window_bounds": None}
+        if reply["status"] == "ok" and overview.camera.get("overview_projection_verified"):
+            reply["overview_point"] = asdict(self.overview_focus_hint(overview, x, y))
         if (reply["status"] != "ok" or self.profile.attach_map_preview or self.detail_detector is None
                 or self.profile.detail_zoom is None
                 or reply["card"].get("coordinates")):
@@ -1523,7 +1525,10 @@ class YandexMapsSource:
             if isinstance(error, SourceHalted):
                 reply["halt_after_record"] = error
             return reply
-        return {**detailed, "map_observation": reply["map_observation"]}
+        detailed["map_observation"] = reply["map_observation"]
+        if "overview_point" in reply:
+            detailed["overview_point"] = reply["overview_point"]
+        return detailed
 
     def read_detail(self, overview, point, original):
         coords = point.coordinates

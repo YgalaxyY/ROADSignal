@@ -5,6 +5,7 @@ import math
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from itertools import count
 from typing import Literal, NotRequired, Protocol, TypedDict
 
@@ -39,6 +40,7 @@ class CardReply(TypedDict):
     event_url: NotRequired[str | None]
     verified_window_bounds: NotRequired[dict | None]
     map_observation: NotRequired[dict]
+    overview_point: NotRequired[dict[str, float]]
     view_invalidated: NotRequired[bool]
     halt_after_record: NotRequired[SourceHalted]
 
@@ -150,7 +152,8 @@ def normalize_event(response: CardReply, estimate: Callable[[], Location | None]
 
 class Processor:
     def __init__(self, detector: Detector, state: State, notify: NotificationSink, bounds: Bounds | None = None,
-                 *, measure=None, enrich_new=None, retry_details=None, record_detail_attempt=None):
+                 *, measure=None, enrich_new=None, retry_details=None, record_detail_attempt=None,
+                 on_confirmed: NotificationSink | None = None):
         self.detector = detector
         self.state = state
         self.notify = notify
@@ -159,6 +162,7 @@ class Processor:
         self.enrich_new = enrich_new
         self.retry_details = retry_details
         self.record_detail_attempt = record_detail_attempt
+        self.on_confirmed = on_confirmed
 
     def _lookup_location(self, lookup, event, x, y, fields, *, capture_map_preview):
         halt = None
@@ -252,6 +256,12 @@ class Processor:
                     event["verified_window_bounds"] = response["verified_window_bounds"]
                 if "map_observation" in response:
                     event["map_observation"] = response["map_observation"]
+                if event["observation_valid"] and "overview_point" in response:
+                    event["overview_point"] = response["overview_point"]
+            confirmed_at = None
+            if (self.on_confirmed is not None and event.get("origin") == "live"
+                    and event.get("observation_valid") is True and event["trfev"] is not None):
+                confirmed_at = event["confirmed_at"] = datetime.now(timezone.utc).isoformat()
             try:
                 new = self.state.register(event)
             except Exception as error:
@@ -261,6 +271,16 @@ class Processor:
             if halt_after_record is not None:
                 raise halt_after_record
             observed = {**event, "new": new}
+            if confirmed_at is not None and event.get("confirmed_at") == confirmed_at:
+                try:
+                    self.measure("confirmed", self.on_confirmed, observed)
+                except SourceHalted:
+                    raise
+                except Exception as error:
+                    result["delivery_errors"] += 1
+                    LOG.error("early_notification_failed", extra={"fields": {
+                        **fields, "trfev": event["trfev"], "error_type": type(error).__name__,
+                    }})
             result["events"].append(observed)
             if response.get("view_invalidated"):
                 result["invalidated_reads"] += 1

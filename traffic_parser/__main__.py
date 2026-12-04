@@ -97,7 +97,7 @@ def diagnostics(directory, sequence, snapshot, candidates):
 
 def run(source, detector, cycle_config, state_path, output_directory=None, output=emit, *, bounds=None,
         max_errors=5, diagnostic_limit=40, startup_ms=None, stop_event=None, quiet_first_pass=False,
-        on_reobserved=None, retry_pending_details=None, force_reobserve=None):
+        on_reobserved=None, retry_pending_details=None, force_reobserve=None, on_confirmed=None):
     if output_directory is not None:
         output_directory.mkdir(parents=True, exist_ok=True)
     timings = source.timings
@@ -133,6 +133,10 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             if coverage_ready():
                 timings.measure("terminal", output, {"kind": "new_event", "source": source.name, **event})
 
+        def publish_confirmed(event):
+            if coverage_ready():
+                on_confirmed(event)
+
         def retry_details(identifier):
             return state.can_retry_details(identifier) and retry_pending_details(identifier)
 
@@ -151,7 +155,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
         processor = Processor(detect, state, publish, bounds, measure=timings.measure,
                               enrich_new=coverage_ready if retry_pending_details is not None else None,
                               retry_details=retry_details if retry_pending_details is not None else None,
-                              record_detail_attempt=state.record_detail_attempt if isinstance(source, YandexMapsSource) else None)
+                              record_detail_attempt=state.record_detail_attempt if isinstance(source, YandexMapsSource) else None,
+                              on_confirmed=publish_confirmed if on_confirmed is not None else None)
         for cycle, name, result in monitor(source, processor, cycle_config, sleep=wait, stop_event=stop_event):
             snapshot = source.snapshot
             candidate_count = len(source.candidates)

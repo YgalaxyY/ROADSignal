@@ -108,6 +108,11 @@ class ParserState(SQLiteState):
             return
         self.absent.pop(identifier, None)
         event.update(first_seen_at=first, last_seen_at=now, processed_at=now)
+        if "confirmed_at" in event and previous and previous.get("observation_valid") is not False:
+            if "confirmed_at" in previous:
+                event["confirmed_at"] = previous["confirmed_at"]
+            else:
+                event.pop("confirmed_at")
         latest = previous | event
         latest.pop("new", None)
         latest.pop("status", None)
