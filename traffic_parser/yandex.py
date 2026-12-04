@@ -1,7 +1,9 @@
 """Yandex Maps UI adapter with separate page checks and event access."""
 
+import logging
 import math
 import time
+from collections import deque
 from dataclasses import asdict, replace
 from email.utils import parsedate_to_datetime
 from itertools import cycle
@@ -14,13 +16,30 @@ from experiments.traffic_canvas.core import Frame, SourceHalted
 from experiments.traffic_canvas.coverage import coverage_plan
 from experiments.traffic_canvas.probe import BALLOON, FIELD, decode_image, parse_card, trfev_from_url
 
-from .browser import Measurements, click_point
-from .live_profile import Camera, LivePermit, is_krasnodar_traffic_page
+from .browser import Measurements, NavigationHTTPError, click_point, network_error_code
+from .live_profile import PUBLIC_MAP_HOSTS, ROUTES, Camera, LivePermit, is_krasnodar_traffic_page
 
 
 CARD_ERROR = {"status": "card_error", "trfev": None, "card": None}
 ACCESS_STATUSES = {401, 403, 407, 429, 451}
 CHALLENGE_PATHS = {"captcha", "showcaptcha", "checkcaptcha"}
+SOURCE_DOMAINS = PUBLIC_MAP_HOSTS | {"yandex.net", "yastatic.net"}
+LOG = logging.getLogger(__name__)
+
+
+def is_main_document(request):
+    if not request.is_navigation_request():
+        return False
+    try:
+        return request.frame.parent_frame is None
+    except PlaywrightError:
+        return None
+
+
+def network_location(url):
+    parts = urlsplit(url)
+    path = parts.path.rstrip("/")
+    return {"host": parts.hostname, "map_path": path if path in ROUTES else None}
 
 
 def camera_from_url(url):
@@ -99,7 +118,13 @@ class YandexMapAdapter:
         self.permit = None
         self.blocked = False
         self.halt_reason = None
+        self.access_restriction = None
         self.http_restriction = None
+        self.document_responses = deque(maxlen=24)
+        self.resource_http_errors = deque(maxlen=12)
+        self.failed_requests = deque(maxlen=12)
+        self.blocked_request = None
+        self.page = None
         self.last_action = None
         self.target = profile.camera
         self.card_reader = FreshCardReader(profile.close_selector, self.check_access, self.perform_action)
@@ -117,59 +142,90 @@ class YandexMapAdapter:
     def allowed_page(url):
         return is_krasnodar_traffic_page(urlsplit(url))
 
-    def halt(self, reason):
+    def halt(self, reason, *, access_restriction=None):
         if not self.blocked:
             self.blocked = True
             self.halt_reason = reason
+            self.access_restriction = access_restriction
 
     def check_halted(self):
         if self.blocked:
             raise SourceHalted(self.halt_reason or "Автоматический доступ остановлен после ограничения.")
 
-    def observe_http_restriction(self, response):
+    def network_report(self):
+        return {"document_responses": list(self.document_responses),
+                "resource_http_errors": list(self.resource_http_errors), "failed_requests": list(self.failed_requests),
+                "blocked_request": self.blocked_request}
+
+    def observe_response(self, response):
         status = response.status
-        if status not in ACCESS_STATUSES or self.blocked:
+        if status < 400:
             return
-        self.halt(f"Ограничение доступа HTTP {status}. Повторы остановлены.")
         request = response.request
-        main_document = False
-        if request.is_navigation_request():
-            try:
-                main_document = request.frame.parent_frame is None
-            except PlaywrightError:
-                main_document = None
-        retry_after = response.headers.get("retry-after", "").strip()
+        main_document = is_main_document(request)
+        location = network_location(response.url)
+        if not main_document:
+            self.resource_http_errors.append({**location, "status": status, "resource_type": request.resource_type})
+        if status in ACCESS_STATUSES and not self.blocked:
+            self.observe_restriction(status, location["host"], request.resource_type, main_document,
+                                     response.headers.get("retry-after", ""))
+
+    def observe_restriction(self, status, host, resource_type, main_document, retry_after):
+        host = host or ""
+        if (status in (401, 403) and main_document is False
+                and not any(host == domain or host.endswith("." + domain) for domain in SOURCE_DOMAINS)):
+            LOG.info("browser_resource_http_error host=%s resource_type=%s status=%s", host, resource_type, status)
+            return
+        self.halt(f"Ограничение доступа HTTP {status}. Повторы остановлены.",
+                  access_restriction=f"HTTP {status}")
+        retry_after = retry_after.strip()
         if retry_after and not (retry_after.isascii() and retry_after.isdecimal() and len(retry_after) <= 10):
             try:
                 retry_after = parsedate_to_datetime(retry_after).isoformat()
             except (TypeError, ValueError, OverflowError):
                 retry_after = ""
         self.http_restriction = {
-            "status": status, "host": urlsplit(response.url).hostname, "resource_type": request.resource_type,
+            "status": status, "host": host, "resource_type": resource_type,
             "main_document": main_document, "retry_after": retry_after or None,
         }
+
+    def observe_request_failed(self, request):
+        self.failed_requests.append({**network_location(request.url), "resource_type": request.resource_type,
+                                     "main_document": is_main_document(request),
+                                     "reason": network_error_code(request.failure)})
+
+    def guard_navigation(self, url, main_document):
+        if self.blocked:
+            return
+        if CHALLENGE_PATHS.intersection(urlsplit(url).path.lower().split("/")):
+            reason = "captcha"
+            self.halt("Карта открыла страницу CAPTCHA. Автоматический доступ остановлен.",
+                      access_restriction="CAPTCHA")
+        elif main_document is not False and not self.allowed_page(url):
+            reason = "outside_map_scope"
+            self.halt("Карта перенаправила страницу за пределы разрешённого адреса.")
+        else:
+            return
+        self.blocked_request = {**network_location(url), "main_document": main_document, "reason": reason}
 
     def configure_context(self, context):
         def guard(route):
             request = route.request
-            if request.is_navigation_request() and CHALLENGE_PATHS.intersection(
-                urlsplit(request.url).path.lower().split("/")
-            ):
-                self.halt("Карта открыла страницу CAPTCHA. Автоматический доступ остановлен.")
-            if not self.blocked and request.is_navigation_request() and not self.allowed_page(request.url):
-                try:
-                    main_frame = request.frame.parent_frame is None
-                except PlaywrightError:
-                    main_frame = True
-                if main_frame:
-                    self.halt("Карта перенаправила страницу за пределы разрешённого адреса.")
+            if request.is_navigation_request():
+                main_document = is_main_document(request)
+                self.guard_navigation(request.url, main_document)
+                if not self.blocked and (main_document is None or main_document and request.frame.page != self.page):
+                    self.blocked_request = {**network_location(request.url), "main_document": main_document,
+                                            "reason": "unexpected_page"}
+                    self.halt("Карта попыталась открыть другую вкладку. Автоматический доступ остановлен.")
             if self.blocked:
                 route.abort()
             else:
                 route.fallback()
 
         context.route("**/*", guard)
-        context.on("response", self.observe_http_restriction)
+        context.on("response", self.observe_response)
+        context.on("requestfailed", self.observe_request_failed)
 
     def check_access(self, page):
         self.check_halted()
@@ -177,10 +233,42 @@ class YandexMapAdapter:
         if not self.allowed_page(page.url):
             self.halt("Карта перенаправила страницу за пределы разрешённого адреса.")
         elif selector and page.locator(selector).filter(visible=True).count():
-            self.halt("Карта показала CAPTCHA или другое явное ограничение.")
+            self.halt("Карта показала CAPTCHA или другое явное ограничение.",
+                      access_restriction="Явное ограничение на странице")
         self.check_halted()
 
     def open(self, page, timeout_ms):
+        self.page = page
+        if self.permit is not None:
+            # Playwright routing handles other pages and resource requests, but skips redirect hops.
+            session = page.context.new_cdp_session(page)
+            frame_id = session.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
+
+            def guard_document(event):
+                url = event["request"]["url"]
+                main_document = event["frameId"] == frame_id
+                request_id = {"requestId": event["requestId"]}
+                if "responseStatusCode" in event:
+                    status = event["responseStatusCode"]
+                    location = network_location(url)
+                    if main_document:
+                        self.document_responses.append({**location, "status": status})
+                    if status in ACCESS_STATUSES and not self.blocked:
+                        retry_after = next((header["value"] for header in event.get("responseHeaders", ())
+                                            if header["name"].lower() == "retry-after"), "")
+                        self.observe_restriction(status, location["host"], "document", main_document, retry_after)
+                    # Continue the received response; subsequent request stages honor the stop.
+                    session.send("Fetch.continueRequest", request_id)
+                    return
+                self.guard_navigation(url, main_document)
+                if self.blocked:
+                    session.send("Fetch.failRequest", request_id | {"errorReason": "BlockedByClient"})
+                else:
+                    session.send("Fetch.continueRequest", request_id)
+
+            session.on("Fetch.requestPaused", guard_document)
+            session.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": stage}
+                                                       for stage in ("Request", "Response")]})
         return page.locator(self.profile.map_selector)
 
     def perform_action(self, page, operation, *args, **kwargs):
@@ -198,11 +286,25 @@ class YandexMapAdapter:
             self.last_action = time.monotonic()
 
     def navigate(self, page, operation, *args):
+        self.check_halted()
+        self.document_responses.clear()
+        self.resource_http_errors.clear()
+        self.failed_requests.clear()
+        self.blocked_request = None
         try:
-            return self.perform_action(page, operation, *args, wait_until="domcontentloaded")
-        except PlaywrightError:
+            response = self.perform_action(page, operation, *args, wait_until="domcontentloaded")
             self.check_halted()
+            if response is not None and response.status >= 400:
+                raise NavigationHTTPError(response.status)
+            self.check_access(page)
+            return response
+        except PlaywrightError as error:
+            self.check_halted()
+            if self.document_responses and (status := self.document_responses[-1]["status"]) >= 400:
+                raise NavigationHTTPError(status) from error
             raise
+        finally:
+            LOG.info("browser_navigation network=%s", self.network_report())
 
     def require_event_access(self):
         self.check_halted()
@@ -231,11 +333,7 @@ class YandexMapAdapter:
         else:
             query = urlencode({"ll": f"{camera.longitude:.8f},{camera.latitude:.8f}", "z": camera.zoom})
             response = self.navigate(page, page.goto, f"{self.profile.url}?{query}")
-        if response is not None:
-            self.observe_http_restriction(response)
         self.check_access(page)
-        if response and response.status >= 400:
-            raise PlaywrightError(f"Карта недоступна. HTTP {response.status}.")
         return response
 
     @staticmethod
@@ -294,20 +392,36 @@ class YandexMapAdapter:
         }
         return available, camera, current
 
-    def read_card(self, page, region, x, y, timeout_ms):
+    def read_card(self, page, region, x, y, timeout_ms, *, camera_matches=None):
         self.require_event_access()
+        verified_bounds = None
 
         def click():
+            nonlocal verified_bounds
+            if camera_matches is not None and not camera_matches():
+                raise ValueError("Вид карты изменился после захвата кадра.")
             box = region.bounding_box(timeout=timeout_ms)
             if box is None:
                 raise ValueError("Область карты исчезла перед кликом.")
+            window = self.profile.verified_window
+            if window is not None:
+                available, camera, view = self.inspect(page)
+                observed = urlsplit(page.url)
+                configured = urlsplit(self.profile.url)
+                if (available and view == self.profile.camera
+                        and (observed.netloc, observed.path.rstrip("/")) == (configured.netloc, configured.path.rstrip("/"))
+                        and window.matches(camera | {"capture_box_css": box})):
+                    verified_bounds = asdict(window.bounds)
             point = click_point(box, page.viewport_size, x, y)
             # Stop if a sidebar or overlay outside the map intercepts this pixel.
             if not region.evaluate("(el, p) => el.contains(document.elementFromPoint(...p))", point):
                 raise ValueError("Точка перекрыта элементом вне карты.")
             page.mouse.click(*point)
 
-        return self.card_reader.read(page, lambda: self.perform_action(page, click), timeout_ms)
+        reply = self.card_reader.read(page, lambda: self.perform_action(page, click), timeout_ms)
+        if reply["status"] == "ok":
+            reply["verified_window_bounds"] = verified_bounds
+        return reply
 
 
 class YandexMapsSource:
@@ -340,8 +454,12 @@ class YandexMapsSource:
             try:
                 image = self.timings.measure("decode", decode_image, overview.png)
                 box = overview.camera["capture_box_css"]
-                if any(abs(dim - box[key]) > 1 for dim, key in zip(image.shape[::-1], ("width", "height"))):
-                    raise ValueError("Размер снимка не совпадает с CSS-областью карты.")
+                for pixels, axis, dimension in zip(image.shape[::-1], ("x", "y"), ("width", "height")):
+                    start, length = box[axis], box[dimension]
+                    # The screenshot can enclose both fractional edges in whole CSS pixels.
+                    enclosed = math.ceil(start + length) - math.floor(start)
+                    if abs(pixels - length) > 1 and pixels != enclosed:
+                        raise ValueError("Размер снимка не совпадает с CSS-областью карты.")
                 overview.camera["region"] = dict(zip(("width", "height"), image.shape[::-1]))
             except ValueError:
                 image = None
@@ -383,7 +501,7 @@ class YandexMapsSource:
     def read_overview(self, overview, x, y):
         if not self.controller.camera_matches(overview):
             return CARD_ERROR
-        reply = self.controller.read_card(x, y, self.card_timeout_ms)
+        reply = self.controller.read_card(x, y, self.card_timeout_ms, snapshot=overview)
         if reply["status"] == "card_error":
             # A late DOM response from this click must not be reused for the next candidate.
             self.controller.reload_required = True
@@ -412,7 +530,7 @@ class YandexMapsSource:
                 cx, cy = image.shape[1] / 2, image.shape[0] / 2
                 hits = [hit for hit in self.detail_detector(image) if math.hypot(hit.x - cx, hit.y - cy) <= 24]
                 if len(hits) == 1 and self.controller.camera_matches(detail):
-                    reply = self.controller.read_card(hits[0].x, hits[0].y, self.card_timeout_ms)
+                    reply = self.controller.read_card(hits[0].x, hits[0].y, self.card_timeout_ms, snapshot=detail)
                     if (reply["status"] == "ok" and reply["trfev"] == original["trfev"]
                             and self.controller.camera_matches(detail)):
                         improved = {**reply, "card": original["card"] | {

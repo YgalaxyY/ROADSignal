@@ -18,7 +18,7 @@ from traffic_parser.__main__ import run
 from traffic_parser.live_profile import is_krasnodar_traffic_page
 from traffic_parser.sources import RecordedSource
 
-from .storage import TelegramStore, is_live_alert
+from .storage import TelegramStore, is_live_alert, is_publication_alert
 from .ui import EVENT_TITLES, display_time, field, short_text
 
 
@@ -80,6 +80,15 @@ def event_place(event: dict) -> str:
 def notification(event: dict) -> tuple[str, InlineKeyboardMarkup | None]:
     card = event.get("card") or {}
     source = event.get("source")
+    if is_publication_alert(event.get("publication_key", ""), event):
+        stamp = display_time(event.get("published_at"), require_offset=True)
+        lines = ["<b>🚨 Сообщение о ДТП</b>", f"📍 <b>{field(event_place(event), 340)}</b>"]
+        if stamp:
+            lines.append(f"🕒 Время публикации: {stamp}")
+        lines.append(f"Источник: {field(event['source_name'], 160)}")
+        return "\n\n".join(lines), InlineKeyboardMarkup([[InlineKeyboardButton(
+            "Открыть публикацию", url=event["event_url"],
+        )]])
     url = live_event_url(event) if source == "yandex_live" else None
     if url is None and (point := event_coordinates(event)):
         lon_lat = f"{point['longitude']:.6f},{point['latitude']:.6f}"
@@ -93,6 +102,8 @@ def notification(event: dict) -> tuple[str, InlineKeyboardMarkup | None]:
     sections = [f"<b>{title}</b>"]
     if place := field(event_place(event), 340):
         sections.append(f"📍 <b>{place}</b>")
+    elif source == "yandex_live" and url:
+        sections.append("📍 Местоположение доступно по ссылке")
     shown_time = card.get("shown_time")
     card_time = display_time(shown_time, require_offset=True) or field(shown_time, 120)
     description = field(card.get("description"), 1200)
@@ -116,10 +127,13 @@ async def send_notification(bot, chat_id, event):
 
 
 class Delivery:
-    def __init__(self, store: TelegramStore, live_bounds: Bounds | None = None, *, live_enabled=True):
+    def __init__(self, store: TelegramStore, live_bounds: Bounds | None = None, *, live_enabled=True,
+                 recipient_id: int | None = None, publications_enabled=False):
         self.store = store
         self.live_bounds = live_bounds
         self.live_enabled = live_enabled
+        self.recipient_id = recipient_id
+        self.publications_enabled = publications_enabled and recipient_id is not None
         self.lock = asyncio.Lock()
 
     def rejection_reason(self, event_key: str, event: dict) -> str | None:
@@ -128,20 +142,44 @@ class Delivery:
         if self.live_bounds is None:
             return "live_bounds_missing"
         point = event_coordinates(event)
-        if point is None:
+        if point is not None:
+            return None if self.live_bounds.contains(point) else "outside_live_bounds"
+        verified_bounds = event.get("verified_window_bounds")
+        if not isinstance(verified_bounds, dict) or not live_event_url(event):
             return "live_coordinates_missing"
-        return None if self.live_bounds.contains(point) else "outside_live_bounds"
+        try:
+            window = Bounds(**verified_bounds)
+        except (TypeError, ValueError):
+            return "live_coordinates_missing"
+        target = self.live_bounds
+        if (target.west <= window.west and window.east <= target.east
+                and target.south <= window.south and window.north <= target.north):
+            return None
+        return "live_coordinates_missing"
 
-    async def send(self, bot, include_failed=False) -> tuple[int, int]:
+    async def send(self, bot, include_failed=False, *, only_event_key: str | None = None) -> tuple[int, int]:
         sent = failed = 0
         async with self.lock:
-            if not self.live_enabled or not self.store.sending_enabled():
+            if not (self.live_enabled or self.publications_enabled) or not self.store.sending_enabled():
                 return 0, 0
             for event_key, chat_id, payload in self.store.outstanding(include_failed):
+                if only_event_key is not None and event_key != only_event_key:
+                    continue
+                if self.recipient_id is not None and chat_id != self.recipient_id:
+                    continue
                 event = json.loads(payload)
-                if reason := self.rejection_reason(event_key, event):
-                    self.store.finish_attempt(event_key, chat_id, reason, cancelled=True)
-                    LOG.info("telegram_delivery_cancelled reason=%s", reason)
+                if event_key.startswith("publication:"):
+                    if not self.publications_enabled:
+                        continue
+                    reason = None if is_publication_alert(event_key, event) else "invalid_publication"
+                else:
+                    if not self.live_enabled:
+                        continue
+                    reason = self.rejection_reason(event_key, event)
+                if reason:
+                    if reason not in ("live_coordinates_missing", "live_bounds_missing"):
+                        self.store.finish_attempt(event_key, chat_id, reason, cancelled=True)
+                        LOG.info("telegram_delivery_cancelled reason=%s", reason)
                     continue
                 if not self.store.begin_attempt(event_key, chat_id):
                     continue

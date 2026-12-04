@@ -1,5 +1,6 @@
-"""The web adapter is exercised against a local DOM response, without network access."""
+"""Exercise the web adapter with Playwright fixtures and a loopback HTTP server."""
 
+import json
 import os
 import sqlite3
 import sys
@@ -7,12 +8,16 @@ import tempfile
 import unittest
 from contextlib import closing, nullcontext
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from unittest.mock import Mock, patch
+from urllib.parse import urlsplit
 
 import cv2 as cv
 import numpy as np
 from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from experiments.traffic_canvas.core import CycleConfig, DetectorConfig, SourceHalted
 from experiments.traffic_canvas.coverage import Bounds
@@ -170,7 +175,9 @@ class YandexAdapterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             config, _ = pilot_fixture(directory)
-            config.write_text(config.read_text(encoding="utf-8").replace("min_interval_ms = 1", "min_interval_ms = 0"),
+            config.write_text(config.read_text(encoding="utf-8")
+                              .replace('template = "fixture.png"', '')
+                              .replace("min_interval_ms = 1", "min_interval_ms = 0"),
                               encoding="utf-8")
             state = directory / "existing.db"
             state.write_bytes(b"existing state")
@@ -224,6 +231,33 @@ class YandexAdapterTests(unittest.TestCase):
                 browser.read_card(80, 65, 200)
             self.assertEqual(run_browser_check(browser, result, 0), 1)
             self.assertEqual(len(requests), 1)
+
+    def test_explicit_page_check_keeps_headed_and_never_enters_event_processing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config, _ = pilot_fixture(Path(tmp))
+            config.write_text(config.read_text(encoding="utf-8").replace('template = "fixture.png"', '')
+                              .replace("min_interval_ms = 1", "min_interval_ms = 0"), encoding="utf-8")
+            argv = ["traffic_parser", "--source", "live", "--check-page", "--live-profile", str(config),
+                    "--channel", "chrome", "--headed", "--interval-ms", "15000"]
+            with (patch("traffic_parser.__main__.open_controller", return_value=nullcontext(None)) as browser,
+                  patch("traffic_parser.__main__.run_browser_check", return_value=0) as check,
+                  patch("traffic_parser.__main__.event_store") as store,
+                  patch("traffic_parser.__main__.decode_image") as decode,
+                  patch("traffic_parser.__main__.run_diagnostic_pilot") as read_events,
+                  patch.dict(os.environ, {"ROADSIGNAL_LIVE_BASIS": "unused"}), patch("sys.stderr")):
+                with patch.object(sys, "argv", argv + ["--confirm-live-access", "unused"]):
+                    self.assertEqual(main(), 1)
+                browser.assert_not_called()
+                with patch.object(sys, "argv", argv):
+                    self.assertEqual(main(), 0)
+            browser.assert_called_once()
+            self.assertEqual(browser.call_args.args[0], "chrome")
+            self.assertFalse(browser.call_args.kwargs["headless"])
+            self.assertTrue(browser.call_args.kwargs["live_permit"].view_only)
+            check.assert_called_once()
+            store.assert_not_called()
+            decode.assert_not_called()
+            read_events.assert_not_called()
 
     def test_diagnostic_pilot_reads_all_candidates_without_exporting_card(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -461,6 +495,21 @@ class YandexAdapterTests(unittest.TestCase):
         self.assertEqual(event["trfev"], "fresh")
         self.assertIsNone(event["location"])
 
+    def test_full_source_accepts_screenshot_enclosing_fractional_css_edges(self):
+        document = OBSERVED_DOM.replace("top:96px", "top:95.75px").replace("height:146px", "height:145.75px")
+        with tempfile.TemporaryDirectory() as temp:
+            path, _ = pilot_fixture(Path(temp))
+            setup = LiveProfile.load(path)
+            adapter = YandexMapAdapter(setup)
+            with open_controller(os.environ.get("PARSER_TEST_CHANNEL"), 700, 420, 1300, adapter=adapter) as browser:
+                requests = intercept(browser, adapter, document=document)
+                source = YandexMapsSource(browser, setup, 400)
+                frame, = source.frames()
+                self.assertEqual(len(requests), 1)
+        self.assertEqual(frame.image.shape, (147, 260))
+        self.assertTrue(source.snapshot.available)
+        self.assertEqual(source.snapshot.camera["capture_box_css"]["height"], 145.75)
+
     def test_rate_limit_stops_and_does_not_retry(self):
         adapter = YandexMapAdapter(profile())
         stats = Measurements()
@@ -485,6 +534,105 @@ class YandexAdapterTests(unittest.TestCase):
 
         with self.assertRaises(SourceHalted):
             adapter.navigate(Mock(url="about:blank"), cancelled)
+
+    def test_browser_check_separates_transport_exceptions_from_http_without_logging_exception_text(self):
+        adapter = YandexMapAdapter(profile())
+        browser = Mock(adapter=adapter)
+        for error, kind, reason in (
+            (PlaywrightTimeout("timeout at ?private=offline-secret"), "TimeoutError", "TimeoutError"),
+            (PlaywrightError("net::ERR_EMPTY_RESPONSE at ?private=offline-secret"),
+             "PlaywrightError", "net::ERR_EMPTY_RESPONSE"),
+        ):
+            with self.subTest(kind=kind), patch.object(adapter, "open_public_view", side_effect=error):
+                output = Mock()
+                self.assertEqual(run_browser_check(browser, output, 0), 1)
+                record = output.call_args.args[0]
+                self.assertEqual((record["error_kind"], record["reason"], record["http_status"]), (kind, reason, None))
+                self.assertNotIn("offline-secret", json.dumps(record))
+
+    def test_loopback_redirect_chain_and_http_errors_are_reported_without_query_parameters(self):
+        start = "/maps/35/krasnodar/probki/"
+        finish = "/maps/35/krasnodar/traffic/"
+        target, status = finish, 200
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                parsed = urlsplit(self.path)
+                requests.append(parsed.path)
+                if parsed.path == start:
+                    self.send_response(302)
+                    self.send_header("Location", f"{target}?{parsed.query}&private=offline-secret")
+                elif parsed.path == "/ancillary":
+                    self.send_response(403)
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                else:
+                    self.send_response(status if parsed.path == finish else 404)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                if parsed.path == finish and status == 200:
+                    self.wfile.write(LOCAL_DOM.encode())
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                port = server.server_port
+                setup = replace(profile(), url=f"http://127.0.0.1:{port}{start}", min_interval_ms=15_000)
+                for target, status, expected, error in (
+                    (finish, 200, [302, 200], None),
+                    ("/outside", 200, [302], "SourceHalted"),
+                    (finish, 429, [302, 429], "SourceHalted"),
+                    (finish, 503, [302, 503], "http_response"),
+                ):
+                    with self.subTest(target=target, status=status):
+                        requests.clear()
+                        adapter = YandexMapAdapter(setup)
+                        # Admit only two routes on the test server. The production allowlist stays HTTPS-only.
+                        adapter.allowed_page = lambda url: urlsplit(url).netloc == f"127.0.0.1:{port}" and (
+                            urlsplit(url).path in (start, finish)
+                        )
+                        result = Mock()
+                        with open_controller(os.environ.get("PARSER_TEST_CHANNEL"), 600, 420, 1300, adapter=adapter,
+                                             live_permit=setup.view_permit()) as browser:
+                            self.assertEqual(run_browser_check(browser, result, 0), int(error is not None))
+                            record = result.call_args.args[0]
+                            self.assertEqual(record.get("error_kind"), error)
+                            self.assertNotIn("offline-secret", json.dumps(record))
+                            self.assertEqual([row["status"] for row in record["network"]["document_responses"]], expected)
+                            self.assertEqual(record["http_status"], expected[-1] if len(expected) > 1 else None)
+                            if target == "/outside":
+                                self.assertNotIn("/outside", requests)
+                                self.assertEqual(record["network"]["blocked_request"]["reason"], "outside_map_scope")
+                            elif status == 429:
+                                self.assertTrue(record["access_restriction"]["main_document"])
+                                with self.assertRaises(SourceHalted):
+                                    adapter.open_public_view(browser.page)
+                                self.assertEqual(requests.count(finish), 1)
+                            elif status == 200:
+                                self.assertEqual(browser.page.evaluate("url => fetch(url).then(r => r.status)",
+                                                 f"http://localhost:{port}/ancillary?private=offline-secret"), 403)
+                                adapter.check_access(browser.page)
+                                failures = adapter.network_report()["resource_http_errors"]
+                                self.assertIn({"host": "localhost", "map_path": None,
+                                               "status": 403, "resource_type": "fetch"}, failures)
+                                browser.page.evaluate("""url => {
+                                    const link = document.createElement('a');
+                                    link.href = url;
+                                    link.target = '_blank';
+                                    link.textContent = 'Open popup';
+                                    document.body.prepend(link);
+                                }""", f"http://127.0.0.1:{port}{finish}?popup=1")
+                                with browser.context.expect_event("requestfailed", lambda request: "popup=1" in request.url):
+                                    browser.page.get_by_text("Open popup").click()
+                                self.assertEqual(adapter.blocked_request["reason"], "unexpected_page")
+                                self.assertEqual(requests.count(finish), 1)
+            finally:
+                server.shutdown()
+                worker.join()
 
     def test_http_restrictions_on_background_responses_stop_before_the_next_action(self):
         for status in (401, 403, 429, 451):
@@ -522,6 +670,8 @@ class YandexAdapterTests(unittest.TestCase):
                     with self.assertRaisesRegex(SourceHalted, "CAPTCHA"):
                         browser.capture(setup.camera, stats)
                     self.assertEqual(len(requests), 1)
+                    self.assertEqual(adapter.access_restriction,
+                                     "Явное ограничение на странице" if inline else "CAPTCHA")
 
     def test_navigation_and_card_actions_share_the_profile_interval(self):
         adapter = YandexMapAdapter(replace(profile(), min_interval_ms=100))
@@ -572,6 +722,34 @@ class YandexAdapterTests(unittest.TestCase):
             self.assertEqual(source.read_overview(overview, x, 20)["status"], "card_error")
         self.assertTrue(controller.reload_required)
         controller.read_card.assert_called_once()
+
+    def test_camera_shift_during_pacing_invalidates_the_candidate_before_click(self):
+        setup = profile()
+        adapter = YandexMapAdapter(setup)
+        with self.open_browser(adapter) as browser:
+            intercept(browser, adapter)
+            source = YandexMapsSource(browser, setup, 350)
+            frame = next(source.frames())
+            self.assertIsNotNone(frame.image)
+            shifted = """() => {
+                const url = new URL(location.href);
+                url.searchParams.set('ll', '39.1,45.1');
+                history.replaceState(null, '', url);
+            }"""
+            browser.page.evaluate("""() => area.addEventListener('click', () => {
+                const url = new URL(location.href);
+                url.searchParams.set('ll', '39.03,45.03');
+                history.replaceState(null, '', url);
+            })""")
+            adapter.profile = replace(setup, min_interval_ms=1000)
+            with (patch("traffic_parser.yandex.time.monotonic", return_value=100),
+                  patch.object(browser.page, "wait_for_timeout",
+                               side_effect=lambda _: browser.page.evaluate(shifted)) as wait):
+                adapter.last_action = 100
+                self.assertEqual(frame.read_card(80, 65)["status"], "card_error")
+                wait.assert_called_once()
+            self.assertIsNone(browser.page.evaluate("window.hit"))
+            self.assertTrue(browser.reload_required)
 
     def test_detail_cannot_replace_the_overview_with_another_id(self):
         setup = replace(profile(), detail_zoom=16)

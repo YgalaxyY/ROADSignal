@@ -27,6 +27,14 @@ close = ".traffic-road-event-balloon__close button"
 flat = ".map-tilt-rotate-control__tilt:not(._tilted)"
 blocked = ""
 
+# Optional link-only delivery for an independently verified single view.
+# The bounds must enclose the entire captured map, including any unverified rotation.
+# [verified_window]
+# bounds = [WEST, SOUTH, EAST, NORTH]
+# viewport = [WIDTH, HEIGHT]
+# capture_box_css = [X, Y, WIDTH, HEIGHT]
+# dpr = 1
+
 # Optional model traversal. The first test uses just the camera above.
 # [grid]
 # bounds = [39.012, 45.023, 39.048, 45.041]

@@ -3,7 +3,9 @@
 import asyncio
 import logging
 import sqlite3
+from collections import Counter
 from threading import Event
+from time import monotonic
 
 from playwright.sync_api import Error as PlaywrightError
 from telegram.constants import ParseMode
@@ -12,6 +14,7 @@ from telegram.error import TelegramError
 from experiments.traffic_canvas.core import SourceHalted
 from traffic_parser.__main__ import run
 from traffic_parser.browser import open_controller
+from traffic_parser.history import utc_now
 from traffic_parser.yandex import YandexMapAdapter, YandexMapsSource
 
 from .panel import last_success
@@ -20,28 +23,64 @@ from .panel import last_success
 LOG = logging.getLogger(__name__)
 
 
+class LiveBrowserStartupError(RuntimeError):
+    """The continuous monitor could not start a local Chromium context."""
+
+
 class LiveMonitor:
-    def __init__(self, profile, permit, detector, cycle_config, handlers, *, channel=None, quiet_first_pass=False):
+    def __init__(self, profile, permit, detector, cycle_config, handlers, *, channel=None, headed=False,
+                 quiet_first_pass=False, single_event_pilot=False, resume_live=False):
         self.profile = profile
         self.permit = permit
         self.detector = detector
         self.cycle_config = cycle_config
         self.handlers = handlers
         self.channel = channel
+        self.headed = headed
         self.quiet_first_pass = quiet_first_pass
+        self.single_event_pilot = single_event_pilot
+        self.resume_live = resume_live
+        self.pilot_passed = False
         self.stop_event = Event()
         self.task = None
 
     async def start(self, application):
-        await self.handlers.recover_pending(application)
+        restriction = self.handlers.store.live_restriction()
+        if restriction is not None:
+            if not self.resume_live:
+                self.handlers.set_monitor_status("failed")
+                LOG.error("Мониторинг остановлен · %s · %s. После штатного восстановления используйте --resume-live.",
+                          restriction["reason"], restriction["observed_at"])
+                return
+            self.handlers.store.set_live_restriction(None)
+        if not self.single_event_pilot:
+            await self.handlers.recover_pending(application)
         self.handlers.set_monitor_status("starting")
         loop = asyncio.get_running_loop()
-        self.task = asyncio.create_task(asyncio.to_thread(self.scan, application.bot, loop))
+        browser_started = loop.create_future() if self.cycle_config.cycles is None else None
+        self.task = asyncio.create_task(asyncio.to_thread(self.scan, application.bot, loop, browser_started))
+        if browser_started is not None:
+            await asyncio.wait((browser_started, self.task), return_when=asyncio.FIRST_COMPLETED)
+            if self.task.done() and self.task.result() and not self.stop_event.is_set():
+                # PTB can stop waiting for post_init on SIGTERM while its task still runs.
+                # Observe the exception even then. Normal startup still propagates it to main.
+                asyncio.current_task().add_done_callback(asyncio.Future.exception)
+                raise LiveBrowserStartupError
 
     async def stop(self, _application):
         self.stop_event.set()
         if self.task is not None:
             await self.task
+
+    async def run_pilot(self, application):
+        async with application:
+            try:
+                await self.start(application)
+                if self.task is not None:
+                    await asyncio.shield(self.task)
+            finally:
+                await self.stop(application)
+        return int(not self.pilot_passed)
 
     async def notify_admin(self, bot, text):
         try:
@@ -49,67 +88,137 @@ class LiveMonitor:
         except TelegramError as error:
             LOG.warning("admin_diagnostic_failed error=%s", type(error).__name__)
 
-    def scan(self, bot, loop):
+    def scan(self, bot, loop, browser_started=None):
+        """Return True if a continuous run failed locally before opening its browser context."""
         if self.stop_event.is_set():
             return
         store = self.handlers.store
         source_issue = False
         last_cycle = {}
+        started_at = utc_now()
+        started = monotonic()
+        totals = Counter()
+        stop_reason = "сбой приложения"
+        browser_ready = False
+        recipient_id = self.handlers.admin_id if self.handlers.owner_only else None
+        pilot_event = None
+        pilot_reobserved = False
+        pilot_completed = False
 
         def report_admin(title, state, detail):
-            if not self.stop_event.is_set():
+            if not self.single_event_pilot and not self.stop_event.is_set():
                 success = last_success(store, last_cycle) or "Нет данных"
                 text = (f"<b>{title}</b>\n\nИсточник: Яндекс Карты\nСостояние: {state}\n"
                         f"Последний успешный цикл: {success}\n\n{detail}")
                 asyncio.run_coroutine_threadsafe(self.notify_admin(bot, text), loop).result()
 
         def publish(record):
-            nonlocal source_issue, last_cycle
+            nonlocal source_issue, last_cycle, pilot_event
             if record["kind"] == "new_event":
                 event = {key: value for key, value in record.items() if key != "kind"}
-                store.enqueue(f"live:{event['trfev']}", event)
+                event_key = f"live:{event['trfev']}"
+                if not self.single_event_pilot:
+                    store.enqueue(event_key, event, recipient_id=recipient_id)
+                elif (totals["cycles"] == 0 and pilot_event is None
+                      and event.get("observed_at") == source.snapshot.observed_at
+                      and self.handlers.delivery.rejection_reason(event_key, event) is None
+                      and store.enqueue(event_key, event, recipient_id=recipient_id)):
+                    pilot_event = event
             elif record["kind"] == "cycle":
                 last_cycle = record
                 loop.call_soon_threadsafe(self.handlers.set_monitor_status, "running", record)
                 sent, failed = 0, 0
-                if not self.stop_event.is_set():
-                    delivery = asyncio.run_coroutine_threadsafe(self.handlers.delivery.send(bot), loop)
+                delivery_started = monotonic()
+                if not self.stop_event.is_set() and (not self.single_event_pilot or pilot_event is not None):
+                    only_event_key = f"live:{pilot_event['trfev']}" if pilot_event is not None else None
+                    delivery = asyncio.run_coroutine_threadsafe(
+                        self.handlers.delivery.send(bot, only_event_key=only_event_key), loop,
+                    )
                     sent, failed = delivery.result()
+                delivery_ms = (monotonic() - delivery_started) * 1000
+                candidates = len(record["candidates"])
+                successful = record["status"] in ("events", "empty")
                 errors = record["read_errors"] + record["delivery_errors"] + failed + (not record["frame_available"])
+                totals.update(cycles=1, successful=successful, candidates=candidates, confirmed=record["confirmed"],
+                              new=record["new"], duplicates=record["duplicates"], sent=sent, errors=errors,
+                              read_errors=record["read_errors"], send_errors=failed)
                 LOG.info("LIVE · цикл %s · источник %s/%s · свежесть %s · кандидатов %s · подтверждено %s · "
-                         "новых %s · дубликатов %s · доставлено %s · ошибок %s",
+                         "новых %s · дубликатов %s · доставлено %s · ошибок %s · "
+                         "область %s · кадр %s · дорожный слой %s · последний успешный цикл %s · "
+                         "обработка %.0f мс · очередь %.0f мс · ошибка источника %s · ошибок чтения %s · ошибок Telegram %s",
                          record["cycle"], record["source_state"], record["status"], record["data_freshness"],
-                         len(record["candidates"]), record["confirmed"], record["new"], record["duplicates"], sent, errors)
+                         candidates, record["confirmed"], record["new"], record["duplicates"], sent, errors,
+                         record["area_id"], record["observed_at"], (record["camera"] or {}).get("layer_enabled"),
+                         record["last_success_at"], record["ms"]["total"], delivery_ms, record["source_error"],
+                         record["read_errors"], failed)
                 failed_read = not record["frame_available"] or record["read_errors"] > 0
                 if failed_read and not source_issue:
                     reason = "кадр недоступен." if not record["frame_available"] else "возникли ошибки чтения карточек."
                     report_admin("⚠️ Проблема с источником", reason,
                                  "Повторная проверка зависит от настроенной политики восстановления.")
                     source_issue = True
-                elif source_issue and record["status"] in ("events", "empty"):
+                elif source_issue and successful:
                     detail = ("Свежесть дорожных данных подтверждена." if record["data_freshness"] == "confirmed"
                               else "Свежесть дорожных данных пока не подтверждена.")
                     report_admin("Чтение источника восстановлено", "цикл завершён успешно.", detail)
                     source_issue = False
 
+        def verify_repeat(cycle, area_id, reobserved):
+            nonlocal pilot_reobserved
+            if cycle == 2 and pilot_event is not None and area_id == pilot_event["area_id"]:
+                pilot_reobserved = pilot_event["trfev"] in reobserved
+
+        adapter = YandexMapAdapter(self.profile)
         try:
-            adapter = YandexMapAdapter(self.profile)
-            with open_controller(self.channel, 1280, 720, 5000, adapter=adapter, live_permit=self.permit) as ctl:
+            with open_controller(self.channel, 1280, 720, 5000, headless=not self.headed, adapter=adapter,
+                                 live_permit=self.permit) as ctl:
+                browser_ready = True
+                if browser_started is not None:
+                    loop.call_soon_threadsafe(browser_started.set_result, None)
                 source = YandexMapsSource(ctl, self.profile, card_timeout_ms=2000)
                 summary = run(source, self.detector, self.cycle_config, store.live_parser_path, output=publish,
-                              stop_event=self.stop_event, quiet_first_pass=self.quiet_first_pass)
-            if summary.get("stop_reason"):
+                              stop_event=self.stop_event, quiet_first_pass=self.quiet_first_pass,
+                              on_reobserved=verify_repeat if self.single_event_pilot else None)
+            stop_reason = summary.get("stop_reason")
+            pilot_completed = summary.get("cycles") == 2 and not stop_reason and not self.stop_event.is_set()
+            if stop_reason:
                 loop.call_soon_threadsafe(self.handlers.set_monitor_status, "failed")
-                report_admin("🔴 Мониторинг остановлен", "достигнут предел ошибок чтения.", "Подробности в журнале.")
+                report_admin("🔴 Мониторинг остановлен", "достигнут предел ошибок источника.", "Подробности в журнале.")
             else:
                 loop.call_soon_threadsafe(self.handlers.set_monitor_status, "stopped")
-            LOG.info("LIVE завершён · циклов %s · причина %s", summary["cycles"],
-                     summary.get("stop_reason") or ("остановка" if self.stop_event.is_set() else "лимит циклов"))
+                stop_reason = "остановка" if self.stop_event.is_set() else "лимит циклов"
         except SourceHalted as error:
+            restriction = adapter.http_restriction
+            if adapter.access_restriction is not None:
+                store.set_live_restriction(adapter.access_restriction)
+            stop_reason = "ограничение HTTP" if restriction else "защитная остановка"
             LOG.error("LIVE остановлен · %s", error)
+            if restriction:
+                LOG.info("LIVE HTTP · статус %s · хост %s · ресурс %s · основной документ %s · Retry-After %s",
+                         restriction["status"], restriction["host"], restriction["resource_type"],
+                         restriction["main_document"], restriction["retry_after"])
             loop.call_soon_threadsafe(self.handlers.set_monitor_status, "failed")
-            report_admin("🔴 Мониторинг остановлен", "источник ограничил доступ.", "Подробности в журнале.")
+            detail = "источник вернул ограничение HTTP." if restriction else "сработала защита сеанса."
+            report_admin("🔴 Мониторинг остановлен", detail, "Подробности в журнале.")
         except (OSError, PlaywrightError, ValueError, sqlite3.Error) as error:
+            stop_reason = type(error).__name__
             LOG.error("Сбой LIVE · %s", type(error).__name__)
             loop.call_soon_threadsafe(self.handlers.set_monitor_status, "failed")
+            if browser_started is not None and not browser_ready and isinstance(error, (OSError, PlaywrightError)):
+                stop_reason = "browser_start_failed"
+                return True
             report_admin("🔴 Мониторинг остановлен", "сбой источника или приложения.", "Подробности в журнале.")
+        finally:
+            if self.single_event_pilot:
+                self.pilot_passed = pilot_completed and totals["sent"] == 1 and pilot_reobserved
+                LOG.info("LIVE пилот · пройден %s · отметка выбрана %s · доставок %s · та же отметка повторена %s",
+                         self.pilot_passed, pilot_event is not None, totals["sent"], pilot_reobserved)
+            LOG.info("LIVE итог · начало %s · конец %s · длительность %.1f с · причина %s · "
+                     "циклов %s · успешных %s · прочих %s · свежесть %s · последний успешный цикл %s · "
+                     "кандидатов %s · подтверждено %s · новых %s · дубликатов %s · доставлено в циклах %s · "
+                     "ошибок в циклах %s · ошибок чтения %s · ошибок Telegram %s",
+                     started_at, utc_now(), monotonic() - started, stop_reason,
+                     totals["cycles"], totals["successful"], totals["cycles"] - totals["successful"],
+                     last_cycle.get("data_freshness"), last_cycle.get("last_success_at"), totals["candidates"],
+                     totals["confirmed"], totals["new"], totals["duplicates"], totals["sent"],
+                     totals["errors"], totals["read_errors"], totals["send_errors"])

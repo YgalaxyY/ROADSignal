@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from traffic_parser.history import utc_now
 
@@ -31,6 +32,23 @@ def is_live_alert(event_key: str, event: dict) -> bool:
     return (isinstance(identifier, str) and bool(identifier.strip()) and event_key == f"live:{identifier}"
             and event.get("source") == "yandex_live" and event.get("origin") == "live"
             and event.get("confirmed") is True)
+
+
+def is_publication_alert(event_key: str, event: dict) -> bool:
+    if (not isinstance(event_key, str) or not isinstance(event, dict) or event.get("origin") != "supplemental"
+            or event.get("source") not in ("regional_news", "telegram_channel")
+            or event.get("publication_key") != event_key or not event_key.startswith("publication:")
+            or event.get("reported_city") != "Краснодар" or not event.get("source_name")):
+        return False
+    url = event.get("event_url")
+    if not isinstance(url, str) or any(char.isspace() for char in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        return (parts.scheme == "https" and bool(parts.hostname) and parts.username is None
+                and (event["source"] != "telegram_channel" or parts.netloc == "t.me"))
+    except ValueError:
+        return False
 
 
 class TelegramStore:
@@ -68,6 +86,7 @@ class TelegramStore:
                     ("request_status", "TEXT CHECK (request_status IN ('pending', 'declined'))"),
                 )),
                 ("telegram_deliveries", (("sent_at", "TEXT"),)),
+                ("telegram_settings", (("live_restriction", "TEXT"),)),
             ):
                 columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
                 for name, definition in fields:
@@ -75,7 +94,14 @@ class TelegramStore:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
             db.execute("""
                 UPDATE telegram_deliveries SET status = 'cancelled', last_error = 'non_live_event'
-                WHERE event_key NOT GLOB 'live:*' AND status IN ('pending', 'failed')
+                WHERE event_key NOT GLOB 'live:*' AND event_key NOT GLOB 'publication:*'
+                AND status IN ('pending', 'failed')
+            """)
+            db.execute("""
+                UPDATE telegram_deliveries SET status = 'pending', last_error = NULL
+                WHERE status = 'cancelled' AND last_error IN ('live_coordinates_missing', 'live_bounds_missing')
+                AND event_key GLOB 'live:*'
+                AND chat_id IN (SELECT chat_id FROM telegram_recipients WHERE active = 1)
             """)
 
     @contextmanager
@@ -178,6 +204,16 @@ class TelegramStore:
         with self.connection() as db:
             db.execute("UPDATE telegram_settings SET sending_enabled = ? WHERE slot = 1", (enabled,))
 
+    def live_restriction(self) -> dict | None:
+        with self.connection() as db:
+            value, = db.execute("SELECT live_restriction FROM telegram_settings WHERE slot = 1").fetchone()
+        return json.loads(value) if value is not None else None
+
+    def set_live_restriction(self, reason: str | None):
+        value = json.dumps({"reason": reason, "observed_at": utc_now()}, ensure_ascii=False) if reason else None
+        with self.connection() as db:
+            db.execute("UPDATE telegram_settings SET live_restriction = ? WHERE slot = 1", (value,))
+
     def save_replay_summary(self, summary: dict):
         with self.connection() as db:
             db.execute("UPDATE telegram_settings SET last_replay = ? WHERE slot = 1", (json.dumps(summary),))
@@ -222,8 +258,9 @@ class TelegramStore:
         return [dict(json.loads(payload), first_seen_at=first, last_seen_at=last, status=status)
                 for payload, first, last, status in rows]
 
-    def enqueue(self, event_key: str, event: dict) -> bool:
-        if not is_live_alert(event_key, event):
+    def enqueue(self, event_key: str, event: dict, *, recipient_id: int | None = None) -> bool:
+        if not is_live_alert(event_key, event) and not (
+                recipient_id is not None and is_publication_alert(event_key, event)):
             return False
         payload = json.dumps(event, ensure_ascii=False)
         with self.connection() as db:
@@ -234,18 +271,33 @@ class TelegramStore:
             if inserted:
                 db.execute("""
                     INSERT INTO telegram_deliveries (event_key, chat_id, status)
-                    SELECT ?, chat_id, 'pending' FROM telegram_recipients WHERE active = 1
-                """, (event_key,))
+                    SELECT ?, chat_id, 'pending' FROM telegram_recipients
+                    WHERE active = 1 AND (? IS NULL OR chat_id = ?)
+                """, (event_key, recipient_id, recipient_id))
         return bool(inserted)
 
     def outstanding(self, include_failed: bool):
         with self.connection() as db:
-            return db.execute("""
+            rows = db.execute("""
                 SELECT d.event_key, d.chat_id, e.payload
                 FROM telegram_deliveries AS d JOIN telegram_events AS e USING (event_key)
                 WHERE d.status = 'pending' OR (? AND d.status = 'failed')
                 ORDER BY e.rowid, d.chat_id
             """, (include_failed,)).fetchall()
+        if not rows:
+            return rows
+        with self._live_history() as history:
+            if history is None:
+                return rows
+            latest = {}
+            queued = {key: payload for key, _, payload in rows}
+            for key, payload in queued.items():
+                if not is_live_alert(key, json.loads(payload)):
+                    continue
+                row = history.execute("SELECT payload FROM parser_events WHERE trfev = ?", (key[5:],)).fetchone()
+                if row is not None:
+                    latest[key] = row[0]
+        return [(key, chat_id, latest.get(key, payload)) for key, chat_id, payload in rows]
 
     def begin_attempt(self, event_key: str, chat_id: int) -> bool:
         with self.connection() as db:

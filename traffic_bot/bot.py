@@ -8,7 +8,7 @@ from functools import partial
 from telegram import Update
 from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, TelegramError
-from telegram.ext import CallbackQueryHandler, CommandHandler, filters
+from telegram.ext import ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, TypeHandler, filters
 
 from experiments.traffic_canvas.coverage import Bounds
 
@@ -75,10 +75,13 @@ def page_args(args, groups, default):
 
 
 class TelegramHandlers:
-    def __init__(self, admin_id: int, store: TelegramStore, live_bounds: Bounds | None = None, *, live_enabled=True):
+    def __init__(self, admin_id: int, store: TelegramStore, live_bounds: Bounds | None = None, *,
+                 live_enabled=True, owner_only=False, publications_enabled=False):
         self.admin_id = admin_id
         self.store = store
-        self.delivery = Delivery(store, live_bounds, live_enabled=live_enabled)
+        self.owner_only = owner_only
+        self.delivery = Delivery(store, live_bounds, live_enabled=live_enabled,
+                                 recipient_id=admin_id if owner_only else None, publications_enabled=publications_enabled)
         self.live_configured = live_enabled and live_bounds is not None
         self.monitor_phase = "off"
         self.latest_cycle = {}
@@ -101,11 +104,17 @@ class TelegramHandlers:
             self.latest_cycle = cycle
 
     def register(self, application):
+        if self.owner_only:
+            application.add_handler(TypeHandler(Update, self.require_owner), group=-1)
         application.add_handler(CommandHandler("start", self.start, filters=filters.UpdateType.MESSAGE))
         for action in ("admin", "status", "add", "disable", "remove", "demo", "replay", "test", "retry", "pause", "resume"):
             handler = partial(self.command, action)
             application.add_handler(CommandHandler(action, handler, filters=filters.UpdateType.MESSAGE))
         application.add_handler(CallbackQueryHandler(self.callback, pattern=r"\A(?:admin|user):"))
+
+    async def require_owner(self, update, _context):
+        if private_user_id(update) != self.admin_id:
+            raise ApplicationHandlerStop
 
     async def recover_pending(self, application):
         sent, failed = await self.delivery.send(application.bot)
@@ -215,6 +224,9 @@ class TelegramHandlers:
             text = f"Формат команды · /{action} ID" if action in ("add", "remove") else "Не удалось найти получателя."
             await respond(text, keyboard([back("recipients")]))
             return
+        if self.owner_only and chat_id != self.admin_id:
+            await respond("Пилот доступен только владельцу.", keyboard([back("recipients")]))
+            return
 
         record = self.store.recipient(chat_id)
         note = None
@@ -282,9 +294,11 @@ class TelegramHandlers:
         await respond(*self.view(page, note=heading + result))
 
 
-async def log_update_error(update, context):
+async def log_update_error(update, context, *, recipient_id=None):
     LOG.error("telegram_update_failed error=%s", type(context.error).__name__)
     if isinstance(update, Update) and (chat_id := private_user_id(update)) is not None:
+        if recipient_id is not None and chat_id != recipient_id:
+            return
         try:
             await context.bot.send_message(chat_id, "Не удалось выполнить действие. Попробуйте ещё раз.")
         except TelegramError as error:

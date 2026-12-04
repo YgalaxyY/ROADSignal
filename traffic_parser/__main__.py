@@ -4,7 +4,6 @@ import argparse
 import json
 import logging
 import math
-import re
 import sqlite3
 import statistics
 import sys
@@ -28,7 +27,7 @@ from experiments.traffic_canvas.replay import ReplaySource
 from experiments.traffic_canvas.stand import seeded_scenario
 from experiments.traffic_canvas.state import event_store
 
-from .browser import Measurements, open_controller
+from .browser import Measurements, NavigationHTTPError, network_error_code, open_controller
 from .canvas import BrowserSource
 from .history import ParserState, utc_now
 from .live_profile import VIEW_MIN_INTERVAL_MS, LiveProfile
@@ -74,7 +73,8 @@ def diagnostics(directory, sequence, snapshot, candidates):
 
 
 def run(source, detector, cycle_config, state_path, output_directory=None, output=emit, *, bounds=None,
-        max_errors=5, diagnostic_limit=40, startup_ms=None, stop_event=None, quiet_first_pass=False):
+        max_errors=5, diagnostic_limit=40, startup_ms=None, stop_event=None, quiet_first_pass=False,
+        on_reobserved=None):
     if output_directory is not None:
         output_directory.mkdir(parents=True, exist_ok=True)
     timings = source.timings
@@ -138,7 +138,9 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             summary["consecutive_failed_cycles"] = summary["consecutive_failed_cycles"] + 1 if failed else 0
             summary["data_freshness"] = snapshot.data_freshness
             first_reads = {event["trfev"] for event in result["events"] if event["new"] is True}
-            reobserved = len(set(result["duplicates"]) - first_reads)
+            reobserved = set(result["duplicates"]) - first_reads
+            if on_reobserved is not None:
+                on_reobserved(cycle, source.area_id, reobserved)
             output({
                 "kind": "cycle", "source": source.name, "cycle": cycle, "frame": name, "status": status,
                 "area_id": source.area_id, "observed_at": source.snapshot.observed_at,
@@ -148,7 +150,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 "candidates": [asdict(hit) for hit in source.candidates], "rejected": source.rejected,
                 "detail_checks": getattr(source, "detail_checks", 0),
                 "confirmed": len(result["events"]), "new": len(result["notified"]),
-                "duplicates": len(result["duplicates"]), "reobserved": reobserved, "unknown": result["unknown"],
+                "duplicates": len(result["duplicates"]), "reobserved": len(reobserved), "unknown": result["unknown"],
                 "read_errors": result["read_errors"], "delivery_errors": result["delivery_errors"],
                 "last_success_at": summary["last_success_at"],
                 "consecutive_unavailable": summary["consecutive_unavailable"],
@@ -243,23 +245,48 @@ def run_browser_check(controller, output, startup_ms):
                             state="visible", timeout=controller.timeout_ms)
             timings.measure("layer", adapter.wait_layer_enabled, page, controller.timeout_ms)
         except PlaywrightTimeout:
-            pass
+            result["error_kind"] = "TimeoutError"
         ready, camera, _ = timings.measure("inspect", adapter.inspect, page)
         adapter.check_access(page)
         result.update(status="ready" if ready else "not_ready",
                       application_ready=camera["application_ready"], layer_enabled=camera["layer_enabled"],
                       flat=camera["flat"], region_css=camera["region"], device_pixel_ratio=camera["device_pixel_ratio"])
     except SourceHalted as error:
-        result.update(status="stopped", reason=str(error))
+        result.update(status="stopped", error_kind="SourceHalted", reason=str(error))
         if restriction := adapter.http_restriction:
             result["access_restriction"] = restriction
             if restriction["main_document"] is True:
                 result["http_status"] = restriction["status"]
+    except NavigationHTTPError as error:
+        result.update(status="unavailable", error_kind="http_response", reason=f"HTTP {error.status}",
+                      http_status=error.status, page_opened=True)
+    except PlaywrightTimeout:
+        result.update(status="unavailable", error_kind="TimeoutError", reason="TimeoutError")
     except PlaywrightError as error:
-        failure = re.search(r"net::ERR_[A-Z0-9_]+|HTTP \d{3}", str(error))
-        result.update(status="unavailable", reason=failure[0] if failure else type(error).__name__)
+        result.update(status="unavailable", error_kind="PlaywrightError",
+                      reason=network_error_code(str(error)) or "PlaywrightError")
+    result["network"] = adapter.network_report()
+    if result["http_status"] is None:
+        for response in reversed(result["network"]["document_responses"]):
+            if not 300 <= response["status"] < 400:
+                result["http_status"] = response["status"]
+                break
     output({**result, "ms": timings.report()})
     return int(result["status"] != "ready")
+
+
+def check_page(args, profile, started):
+    permit = profile.view_permit()
+    if args.check_config:
+        emit({"kind": "config", "source": "yandex_browser_check", "valid": True, "state": None,
+              "scope": "page_only", "cycles": 1, "headed": args.headed, "network_used": False,
+              "local_interval_ms": profile.min_interval_ms, "profile": str(args.live_profile)})
+        return 0
+    output = emit_text if args.format == "text" else emit
+    with open_controller(args.channel, args.width, args.height, args.timeout_ms,
+                         headless=not args.headed, theme=args.theme, adapter=YandexMapAdapter(profile),
+                         live_permit=permit) as controller:
+        return run_browser_check(controller, output, round((time.perf_counter() - started) * 1000, 2))
 
 
 def prepare_pilot(state_path, steps, resume):
@@ -292,8 +319,11 @@ def main():
     parser.add_argument("--source", choices=("local", "replay", "live"), default="local")
     parser.add_argument("--live-profile", type=Path)
     parser.add_argument("--confirm-live-access", metavar="BASIS")
-    parser.add_argument("--diagnostic-pilot", action="store_true",
-                        help="проверить один публичный вид или дважды прочитать события при подтверждённом доступе")
+    diagnostic_mode = parser.add_mutually_exclusive_group()
+    diagnostic_mode.add_argument("--check-page", action="store_true",
+                                 help="однократно проверить страницу и дорожный слой без сбора событий")
+    diagnostic_mode.add_argument("--diagnostic-pilot", action="store_true",
+                                 help="дважды прочитать события при подтверждённом доступе")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--replay-speed", type=float, default=0)
     parser.add_argument("--state", type=Path)
@@ -331,10 +361,11 @@ def main():
         logging.basicConfig(level=args.log_level)
         live = args.source == "live"
         pilot = args.diagnostic_pilot
-        view_only = pilot and args.confirm_live_access is None
-        if pilot and not live:
-            raise ValueError("--diagnostic-pilot применяется только с --source live.")
-        if live and (args.live_profile is None or (not pilot and not args.check_config and not args.confirm_live_access)):
+        # Preserve the previous page-check invocation without a basis.
+        view_only = args.check_page or (pilot and args.confirm_live_access is None)
+        if (pilot or view_only) and not live:
+            raise ValueError("Диагностика страницы и пилот применяются только с --source live.")
+        if live and (args.live_profile is None or (not view_only and not args.check_config and not args.confirm_live_access)):
             raise ValueError("LIVE отключён. Нужны профиль карты и подтверждение допустимого режима доступа.")
         if live and args.plan:
             raise ValueError("Модельный расчёт --plan запускается отдельно от LIVE.")
@@ -359,6 +390,8 @@ def main():
             if args.manifest or args.pilot or args.resume or args.plan:
                 raise ValueError("Для LIVE используются камера и сетка профиля. Локальные сценарии неприменимы.")
             if view_only:
+                if args.confirm_live_access is not None:
+                    raise ValueError("--check-page не принимает --confirm-live-access. Для чтения событий используйте отдельный режим.")
                 if args.state is not None or args.diagnostics is not None:
                     raise ValueError("Проверка публичной страницы не сохраняет кадры и SQLite.")
                 if (args.interval_ms is None or not math.isfinite(args.interval_ms)
@@ -367,10 +400,12 @@ def main():
                                      "Это локальная пауза, а не лимит Яндекса.")
             profile = LiveProfile.load(args.live_profile, view_interval_ms=math.ceil(args.interval_ms) if view_only else None)
             available_cycles = 1 if view_only else 2
-            if pilot and (profile.grid is not None or profile.refresh != "in_place" or args.two_level
-                          or args.continuous or args.cycles not in (None, available_cycles) or args.theme != "light"
-                          or bounds is not None):
+            if (pilot or view_only) and (profile.grid is not None or profile.refresh != "in_place" or args.two_level
+                                         or args.continuous or args.cycles not in (None, available_cycles)
+                                         or args.theme != "light" or bounds is not None):
                 raise ValueError(f"Диагностике нужен один светлый вид с refresh = in_place и числом циклов {available_cycles}.")
+            if view_only:
+                return check_page(args, profile, started)
             if args.two_level and (profile.detail_zoom is None or not profile.calibrations):
                 raise ValueError("Детальный LIVE-режим требует детального масштаба и проверенной калибровки.")
             templates = [] if args.template else [decode_image(profile.template.read_bytes())]
@@ -397,18 +432,16 @@ def main():
         )
         detector = config.detector(templates)
         cycles = None if args.continuous else available_cycles if args.cycles is None else args.cycles
-        interval_ms = profile.min_interval_ms if view_only else (
-            args.interval_ms if args.interval_ms is not None else profile.min_interval_ms if live else 250
-        )
+        interval_ms = args.interval_ms if args.interval_ms is not None else profile.min_interval_ms if live else 250
         if live and interval_ms < profile.min_interval_ms:
             raise ValueError("Интервал цикла ниже согласованного минимума профиля.")
         cycle_config = CycleConfig(cycles, interval_ms)
-        if pilot and not view_only:
+        if pilot:
             profile = replace(profile, min_interval_ms=math.ceil(interval_ms))
         if live and not args.check_config:
-            permit = profile.view_permit() if view_only else profile.authorize(args.confirm_live_access)
+            permit = profile.authorize(args.confirm_live_access)
         if live:
-            mode = "yandex_browser_check" if view_only else "yandex_diagnostic" if pilot else "yandex_live"
+            mode = "yandex_diagnostic" if pilot else "yandex_live"
         elif replay_source is not None:
             mode = replay_source.source
         else:
@@ -426,9 +459,8 @@ def main():
                 for _ in replay_source.frames():
                     pass
             emit({"kind": "config", "source": mode, "valid": True,
-                  "state": None if view_only else str(state_path or ":memory:"),
+                  "state": str(state_path or ":memory:"),
                   "threshold": config.threshold, "scales": config.scales, "cycles": cycles,
-                  **({"scope": "page_only", "local_interval_ms": profile.min_interval_ms} if view_only else {}),
                   **({"network_used": False, "profile": str(args.live_profile)} if live else {})})
             return 0
         output = emit_text if args.format == "text" else emit
@@ -447,8 +479,6 @@ def main():
             with open_controller(args.channel, args.width, args.height, args.timeout_ms, bool(args.diagnostics),
                                  headless=not args.headed, theme=args.theme, adapter=YandexMapAdapter(profile),
                                  live_permit=permit) as ctl:
-                if view_only:
-                    return run_browser_check(ctl, output, round((time.perf_counter() - started) * 1000, 2))
                 source = YandexMapsSource(ctl, profile, args.card_timeout_ms, detector if args.two_level else None)
                 if pilot:
                     source.name = mode

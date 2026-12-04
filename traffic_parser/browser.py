@@ -8,6 +8,19 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from playwright.sync_api import Error as PlaywrightError, sync_playwright
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+
+class NavigationHTTPError(PlaywrightError):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"Карта недоступна. HTTP {status}.")
+
+
+def network_error_code(message):
+    code = re.search(r"\bnet::ERR_[A-Z0-9_]+\b", message or "")
+    return code[0] if code else None
+
 
 class Measurements:
     def reset(self):
@@ -86,24 +99,34 @@ class BrowserController:
                                 source_state="ready" if available else "unavailable",
                                 application_ready=application_ready, data_freshness=data_freshness)
         except PlaywrightError as error:
-            if check_access is not None and self.page is not None and self.page.url != "about:blank":
-                check_access(self.page)
-                with suppress(PlaywrightError):
-                    application_ready = self.adapter.application_ready(self.page)
+            if check_access is not None:
+                self.adapter.check_halted()
+                if self.page is not None and self.adapter.allowed_page(self.page.url):
+                    check_access(self.page)
+                    with suppress(PlaywrightError):
+                        application_ready = self.adapter.application_ready(self.page)
             self.reload_required = True
             png = None
             if self.diagnostics and self.page is not None and not self.page.is_closed():
                 with suppress(PlaywrightError):
                     png = timings.measure("capture_error", self.page.screenshot, scale="css", timeout=self.timeout_ms)
-                if check_access is not None and self.page.url != "about:blank":
-                    check_access(self.page)
-            name = type(error).__name__
+                if check_access is not None:
+                    self.adapter.check_halted()
+            if isinstance(error, NavigationHTTPError):
+                name = f"HTTP {error.status}"
+            elif isinstance(error, PlaywrightTimeout):
+                name = "TimeoutError"
+            else:
+                name = network_error_code(str(error)) or "PlaywrightError"
             return ViewSnapshot(False, png=png, error=name,
-                                source_state="loading" if name == "TimeoutError" else "error",
+                                source_state="loading" if isinstance(error, PlaywrightTimeout) else "error",
                                 application_ready=application_ready, data_freshness=data_freshness)
 
-    def read_card(self, x, y, timeout_ms):
-        return self.adapter.read_card(self.page, self.region, x, y, timeout_ms)
+    def read_card(self, x, y, timeout_ms, *, snapshot=None):
+        if snapshot is None:
+            return self.adapter.read_card(self.page, self.region, x, y, timeout_ms)
+        return self.adapter.read_card(self.page, self.region, x, y, timeout_ms,
+                                      camera_matches=lambda: self.camera_matches(snapshot))
 
     def camera_matches(self, snapshot):
         if self.reload_required or self.page is None or self.page.is_closed():

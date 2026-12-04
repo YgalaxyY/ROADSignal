@@ -7,14 +7,17 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import closing, contextmanager, redirect_stderr
+from contextlib import closing, contextmanager, nullcontext, redirect_stderr
 from datetime import datetime, timedelta
+from functools import partial
 from io import StringIO
 from pathlib import Path
-from unittest.mock import patch
+from threading import Event
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import cv2 as cv
+from playwright.sync_api import Error as PlaywrightError
 from telegram import Update
 from telegram.ext import Application
 from telegram.request import BaseRequest
@@ -23,6 +26,7 @@ from experiments.traffic_canvas.core import CycleConfig
 from experiments.traffic_canvas.coverage import Bounds
 from experiments.traffic_canvas.probe import scaled_templates
 from experiments.traffic_canvas.state import event_store
+from traffic_parser.__main__ import run as run_parser
 from traffic_parser.browser import open_controller
 from traffic_parser.history import ParserState
 from traffic_parser.live_profile import LiveProfile
@@ -104,21 +108,22 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.app.shutdown()
 
-    async def open_app(self, live_bounds=None):
+    async def open_app(self, live_bounds=None, *, owner_only=False):
         self.store = TelegramStore(self.path)
         self.api = MockTelegramAPI()
-        self.handlers = TelegramHandlers(ADMIN, self.store, live_bounds, live_enabled=live_bounds is not None)
+        self.handlers = TelegramHandlers(ADMIN, self.store, live_bounds, live_enabled=live_bounds is not None,
+                                         owner_only=owner_only)
         self.app = (Application.builder().token("12345:offline-mock")
                     .request(self.api).get_updates_request(self.api).concurrent_updates(False)
                     .post_init(self.handlers.recover_pending).build())
         self.handlers.register(self.app)
-        self.app.add_error_handler(log_update_error)
+        self.app.add_error_handler(partial(log_update_error, recipient_id=ADMIN if owner_only else None))
         await self.app.initialize()
         await self.app.post_init(self.app)
 
-    async def restart(self, live_bounds=None):
+    async def restart(self, live_bounds=None, *, owner_only=False):
         await self.app.shutdown()
-        await self.open_app(live_bounds)
+        await self.open_app(live_bounds, owner_only=owner_only)
 
     def enqueue_live(self, identifier, **fields):
         event = {
@@ -166,6 +171,116 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         await self.callback(ADMIN, "diagnostics")
         self.assertIn("admin:diagnostic_test", str(self.api.edits[-1]["reply_markup"]))
         self.assertIn("admin:diagnostic_replay", str(self.api.edits[-1]["reply_markup"]))
+
+    async def test_continuous_live_keeps_http_429_stop_across_restarts(self):
+        config, image = pilot_fixture(Path(self.directory.name))
+        profile = LiveProfile.load(config)
+        detector = profile.detector_config.detector([image])
+        handlers = TelegramHandlers(ADMIN, self.store, MOCK_LIVE_BOUNDS)
+        monitor = LiveMonitor(profile, profile.authorize("локальная фикстура"), detector,
+                              CycleConfig(None, profile.min_interval_ms), handlers)
+        calls = []
+
+        @contextmanager
+        def browser(_, width, height, wait_ms, *, headless, adapter, live_permit):
+            channel = os.environ.get("PARSER_TEST_CHANNEL")
+            with open_controller(channel, width, height, wait_ms, headless=headless, adapter=adapter) as controller:
+                calls.append(intercept(controller, adapter, status=429, headers={"Retry-After": "60"}))
+                yield controller
+
+        with (patch("traffic_bot.live.open_controller", side_effect=browser),
+              patch.object(Application, "stop_running", autospec=True) as stop_app,
+              self.assertLogs("traffic_bot.live", level="INFO") as logs):
+            await asyncio.wait_for(monitor.start(self.app), timeout=25)
+            await asyncio.wait_for(monitor.task, timeout=25)
+        stop_app.assert_not_called()
+        self.assertEqual([len(requests) for requests in calls], [1])
+        self.assertIn("LIVE HTTP · статус 429", "\n".join(logs.output))
+
+        reopened = TelegramStore(self.path)
+        self.assertEqual(reopened.live_restriction()["reason"], "HTTP 429")
+        handlers = TelegramHandlers(ADMIN, reopened, MOCK_LIVE_BOUNDS)
+        monitor = LiveMonitor(profile, profile.authorize("локальная фикстура"), detector,
+                              CycleConfig(None, profile.min_interval_ms), handlers)
+        with (patch("traffic_bot.live.open_controller") as launch,
+              self.assertLogs("traffic_bot.live", level="ERROR") as logs):
+            await monitor.start(self.app)
+        launch.assert_not_called()
+        self.assertIsNone(monitor.task)
+        self.assertEqual(handlers.monitor_phase, "failed")
+        self.assertIn("--resume-live", "\n".join(logs.output))
+
+        monitor = LiveMonitor(profile, profile.authorize("локальная фикстура после восстановления"), detector,
+                              CycleConfig(1, profile.min_interval_ms), handlers, resume_live=True)
+        with (patch("traffic_bot.live.open_controller", side_effect=browser),
+              self.assertLogs("traffic_bot.live", level="INFO")):
+            await monitor.start(self.app)
+            await asyncio.wait_for(monitor.task, timeout=25)
+        self.assertEqual([len(requests) for requests in calls], [1, 1])
+        self.assertEqual(reopened.live_restriction()["reason"], "HTTP 429")
+
+    async def test_shutdown_during_chromium_start_does_not_signal_a_restart(self):
+        config, image = pilot_fixture(Path(self.directory.name))
+        profile = LiveProfile.load(config)
+        detector = profile.detector_config.detector([image])
+        handlers = TelegramHandlers(ADMIN, self.store, MOCK_LIVE_BOUNDS)
+        monitor = LiveMonitor(profile, profile.authorize("локальная фикстура"), detector,
+                              CycleConfig(None, profile.min_interval_ms), handlers)
+        loop = asyncio.get_running_loop()
+        launch_entered = asyncio.Event()
+
+        def fail_launch(*args, **kwargs):
+            loop.call_soon_threadsafe(launch_entered.set)
+            if not monitor.stop_event.wait(5):
+                raise AssertionError("Monitor shutdown did not reach the browser worker")
+            raise PlaywrightError("browser stopped during startup")
+
+        with (patch("traffic_bot.live.open_controller", side_effect=fail_launch),
+              patch.object(Application, "stop_running", autospec=True) as stop_app,
+              self.assertLogs("traffic_bot.live", level="ERROR") as logs):
+            startup = asyncio.create_task(monitor.start(self.app))
+            await asyncio.wait_for(launch_entered.wait(), timeout=5)
+            await monitor.stop(self.app)
+            await startup
+        stop_app.assert_not_called()
+        self.assertEqual(self.api.messages, [])
+        self.assertNotIn("Служба завершится с кодом 1", "\n".join(logs.output))
+
+    async def test_owner_only_pilot_ignores_other_chats_and_never_delivers_to_them(self):
+        self.store.add(ADMIN)
+        self.store.add(RECIPIENT)
+        self.enqueue_live("before-restart")
+        await self.restart(MOCK_LIVE_BOUNDS, owner_only=True)
+        self.assertEqual([msg["chat_id"] for msg in self.api.notifications()], [ADMIN])
+
+        calls = list(self.api.calls)
+        await self.command(OTHER_RECIPIENT, "/start")
+        await self.command(RECIPIENT, "/admin")
+        await self.callback(RECIPIENT, "status", section="user")
+        await self.callback(ADMIN, "status", group=True)
+        self.assertEqual(self.api.calls, calls)
+        self.assertIsNone(self.store.recipient(OTHER_RECIPIENT))
+
+        await self.command(ADMIN, f"/add {OTHER_RECIPIENT}")
+        self.assertIn("только владельцу", self.api.messages[-1]["text"])
+        self.assertIsNone(self.store.recipient(OTHER_RECIPIENT))
+
+        self.enqueue_live("new-during-pilot")
+        self.assertEqual(await self.handlers.delivery.send(self.app.bot), (1, 0))
+        self.enqueue_live("retry-by-owner")
+        self.store.finish_attempt("live:retry-by-owner", ADMIN, "TimedOut")
+        await self.command(ADMIN, "/retry")
+        self.assertEqual([msg["chat_id"] for msg in self.api.notifications()], [ADMIN] * 3)
+        self.assertTrue(self.store.enqueue("live:owner-target", {
+            "trfev": "owner-target", "source": "yandex_live", "origin": "live", "confirmed": True,
+        }, recipient_id=ADMIN))
+        with self.store.connection() as db:
+            self.assertEqual(db.execute("SELECT chat_id FROM telegram_deliveries WHERE event_key = ?",
+                                        ("live:owner-target",)).fetchall(), [(ADMIN,)])
+            self.assertEqual(db.execute("""
+                SELECT count(*) FROM telegram_deliveries
+                WHERE chat_id = ? AND status = 'pending' AND attempts = 0
+            """, (RECIPIENT,)).fetchone(), (3,))
 
     async def test_recipient_cannot_run_commands_or_callbacks(self):
         self.store.add(RECIPIENT)
@@ -309,40 +424,55 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
             ("replay:pending", "pending"),
             ("demo:failed", "failed"),
             ("test:pending", "pending"),
+            ("live:reused-id", "pending"),
             ("demo:sent", "sent"),
         )
         with self.store.connection() as db:
             db.executemany("INSERT INTO telegram_events VALUES (?, '{}')", [(key,) for key, _ in old])
             db.executemany("INSERT INTO telegram_deliveries (event_key, chat_id, status) VALUES (?, ?, ?)",
                            [(key, RECIPIENT, status) for key, status in old])
+        with event_store(self.store.live_parser_path) as db, db:
+            ParserState(db, None, "yandex_live")
+            payload = json.dumps({
+                "trfev": "reused-id", "source": "yandex_live", "origin": "live", "confirmed": True,
+                "location": {"coordinates": {"latitude": 45.0349, "longitude": 38.9752}},
+            })
+            db.execute("INSERT INTO parser_events (trfev, payload) VALUES ('reused-id', ?)", (payload,))
         await self.restart(MOCK_LIVE_BOUNDS)
         self.assertTrue(self.store.is_active(RECIPIENT))
         self.assertEqual(self.api.notifications(), [])
-        self.assertEqual(self.store.counts(), {"cancelled": 3, "sent": 1})
+        self.assertEqual(self.store.counts(), {"cancelled": 4, "sent": 1})
         self.assertFalse(self.store.enqueue("replay:late", {"source": "replay"}))
         await self.command(ADMIN, "/retry")
         self.assertEqual(self.api.notifications(), [])
-        self.assertEqual(self.store.counts(), {"cancelled": 3, "sent": 1})
+        self.assertEqual(self.store.counts(), {"cancelled": 4, "sent": 1})
         with self.store.connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM telegram_events").fetchone()[0], len(old))
 
-    async def test_live_delivery_checks_bounds_and_requires_an_event_point(self):
+    async def test_live_delivery_checks_bounds_and_requires_geographic_evidence(self):
         self.store.add(RECIPIENT)
+        window = {"west": 38.93, "south": 45.01, "east": 39.03, "north": 45.08}
+        url = "https://yandex.ru/maps/35/krasnodar/probki/?ll=38.975200,45.034900&trfev="
         self.enqueue_live("inside")
-        self.enqueue_live("outside", location={"coordinates": {"latitude": 85.05, "longitude": -179.99}})
+        self.enqueue_live("outside", location={"coordinates": {"latitude": 85.05, "longitude": -179.99}},
+                          verified_window_bounds=window, event_url=url + "outside")
         self.enqueue_live("swapped", location={"coordinates": {"latitude": 38.9752, "longitude": 45.0349}})
-        self.enqueue_live("fixture-with-link", location=None, event_url=(
-            "https://yandex.ru/maps/35/krasnodar/probki/?ll=38.975200,45.034900&trfev=fixture-with-link"
-        ))
+        self.enqueue_live("unverified-link", location=None, event_url=url + "unverified-link")
+        self.enqueue_live("partial-window", location=None, event_url=url + "partial-window",
+                          verified_window_bounds=window | {"west": 38.89})
+        self.enqueue_live("wrong-id", location=None, event_url=url + "another-id", verified_window_bounds=window)
+        self.enqueue_live("verified-link", location=None, event_url=url + "verified-link", verified_window_bounds=window)
         self.assertFalse(self.enqueue_live("saved", source="real_capture", origin="real"))
         self.assertFalse(self.enqueue_live("unconfirmed", confirmed=False))
         await self.restart(MOCK_LIVE_BOUNDS)
-        received, = self.api.messages
-        self.assertEqual(received["chat_id"], RECIPIENT)
-        self.assertTrue(received["text"].startswith("<b>🚨 Новое ДТП</b>"))
+        with_point, with_link = self.api.messages
+        self.assertEqual([message["chat_id"] for message in self.api.messages], [RECIPIENT, RECIPIENT])
+        self.assertTrue(with_point["text"].startswith("<b>🚨 Новое ДТП</b>"))
+        self.assertEqual(with_link["reply_markup"]["inline_keyboard"][0][0]["url"], url + "verified-link")
+        self.assertNotIn("45.034900", with_link["text"])
         await self.callback(ADMIN, "demo_confirm")
         self.assertIn("<b>Диагностика</b>", self.api.edits[-1]["text"])
-        self.assertEqual(self.store.counts(), {"cancelled": 3, "sent": 1})
+        self.assertEqual(self.store.counts(), {"cancelled": 2, "pending": 3, "sent": 2})
 
     async def test_status_history_and_delivery_statistics(self):
         await self.restart(Bounds(38.9, 45, 39.1, 45.1))
@@ -420,15 +550,15 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
             ).replace(
                 '<div class="traffic-road-event-content-view__title"></div>',
                 '<div class="traffic-road-event-content-view__title"></div>'
-                '<div class="traffic-road-event-content-view__description">Тест (45.0349, 38.9752)</div>'
+                '<div class="traffic-road-event-content-view__description">Средний ряд (45.0349, 38.9752)</div>'
                 '<div class="traffic-road-event-content-view__time">1 января, 08:15</div>'
                 '<a class="traffic-road-event-content-view__source-link">Тестовый автор</a>',
             )
 
             @contextmanager
-            def browser(_, width, height, wait_ms, *, adapter, live_permit):
+            def browser(_, width, height, wait_ms, *, headless, adapter, live_permit):
                 channel = os.environ.get("PARSER_TEST_CHANNEL")
-                with open_controller(channel, width, height, wait_ms, adapter=adapter) as controller:
+                with open_controller(channel, width, height, wait_ms, headless=headless, adapter=adapter) as controller:
                     intercept(controller, adapter, status=response_status, document=document)
                     yield controller
 
@@ -449,6 +579,7 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(message["chat_id"], RECIPIENT)
             self.assertTrue(message["text"].startswith("<b>🚨 Новое ДТП</b>"))
             self.assertIn("Время в карточке: 1 января, 08:15", message["text"])
+            self.assertIn("Средний ряд", message["text"])
             self.assertIn("Источник: Яндекс Карты", message["text"])
             self.assertNotIn("Тестовый автор", message["text"])
             link = message["reply_markup"]["inline_keyboard"][0][0]["url"]
@@ -470,6 +601,7 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         for _, payload, _, _ in saved:
             event = json.loads(payload)
             self.assertIsNone(event["card"]["source"])
+            self.assertIn("Средний ряд", event["card"]["description"])
             self.assertLessEqual(event["first_seen_at"], event["last_seen_at"])
 
         await self.restart(scope)
@@ -479,6 +611,130 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Проблема с источником", diagnostic["text"])
         self.assertIn("Чтение источника восстановлено", recovery["text"])
         self.assertIn("Свежесть дорожных данных пока не подтверждена", recovery["text"])
+
+    async def test_single_event_pilot_isolates_delivery_and_checks_the_same_id(self):
+        path = Path(self.directory.name)
+        config, image = pilot_fixture(path)
+        profile = LiveProfile.load(config)
+        detector = profile.detector_config.detector([image])
+        height, width = image.shape
+        rgba = cv.cvtColor(image, cv.COLOR_GRAY2RGBA).ravel().tolist()
+        marks = [dict(x=x, y=65, title="ДТП", id=identifier, width=width, height=height, rgba=rgba)
+                 for x, identifier in ((80, "first"), (200, "second"))]
+        document = OBSERVED_DOM.replace(
+            "let marks = [{x:80, y:65, title:'ДТП', id:'fixture-trfev'}];", f"let marks = {json.dumps(marks)};",
+        ).replace(
+            '<div class="traffic-road-event-content-view__title"></div>',
+            '<div class="traffic-road-event-content-view__title"></div>'
+            '<div class="traffic-road-event-content-view__description">Средний ряд (45.0349, 38.9752)</div>',
+        )
+
+        for selected_repeat in (True, False):
+            with self.subTest(selected_repeat=selected_repeat):
+                store = TelegramStore(path / f"pilot-{selected_repeat}.db")
+                store.add(ADMIN)
+                store.enqueue("live:before-pilot", {
+                    "trfev": "before-pilot", "source": "yandex_live", "origin": "live", "confirmed": True,
+                    "location": {"coordinates": {"latitude": 45.0349, "longitude": 38.9752}},
+                }, recipient_id=ADMIN)
+                api = MockTelegramAPI()
+                app = Application.builder().token("12345:offline-mock").request(api).get_updates_request(api).build()
+                handlers = TelegramHandlers(ADMIN, store, MOCK_LIVE_BOUNDS, owner_only=True)
+                monitor = LiveMonitor(profile, profile.authorize("локальная фикстура"), detector,
+                                      CycleConfig(2, 1), handlers, single_event_pilot=True)
+
+                @contextmanager
+                def browser(_, width, height, wait_ms, *, headless, adapter, live_permit):
+                    channel = os.environ.get("PARSER_TEST_CHANNEL")
+                    with open_controller(channel, width, height, wait_ms, headless=headless, adapter=adapter) as ctl:
+                        intercept(ctl, adapter, document=document)
+                        yield ctl
+
+                def run(source, *args, output, **kwargs):
+                    def publish(record):
+                        output(record)
+                        if record["kind"] == "cycle" and record["cycle"] == 1 and not selected_repeat:
+                            message, = api.notifications()
+                            button = message["reply_markup"]["inline_keyboard"][0][0]
+                            selected, = parse_qs(urlsplit(button["url"]).query)["trfev"]
+                            remaining = [mark for mark in marks if mark["id"] != selected]
+                            source.controller.page.evaluate("(data) => { marks = data; paint(); }", remaining)
+
+                    return run_parser(source, *args, output=publish, **kwargs)
+
+                with (patch("traffic_bot.live.open_controller", side_effect=browser),
+                      patch("traffic_bot.live.run", side_effect=run)):
+                    result = await asyncio.wait_for(monitor.run_pilot(app), timeout=25)
+                self.assertEqual(result, int(not selected_repeat))
+                message, = api.messages
+                self.assertEqual(message["chat_id"], ADMIN)
+                self.assertIn("Средний ряд", message["text"])
+                self.assertEqual(store.counts(), {"pending": 1, "sent": 1})
+                self.assertNotIn("getUpdates", api.calls)
+
+    async def test_link_only_card_is_delivered_once_after_verified_window_is_observed(self):
+        config_path, image = pilot_fixture(Path(self.directory.name))
+        with config_path.open("a", encoding="utf-8") as config:
+            config.write("""
+[verified_window]
+bounds = [38.93, 45.01, 39.03, 45.08]
+viewport = [1280, 720]
+capture_box_css = [420, 96, 840, 146]
+dpr = 1
+""")
+        verified = LiveProfile.load(config_path)
+        detector = verified.detector_config.detector([image])
+        self.store.add(RECIPIENT)
+        height, width = image.shape
+        mark = {"x": 80, "y": 65, "title": "ДТП", "id": "fixture-trfev", "width": width, "height": height,
+                "rgba": cv.cvtColor(image, cv.COLOR_GRAY2RGBA).ravel().tolist()}
+
+        async def run_window(offset, cycles=1):
+            document = OBSERVED_DOM.replace("left:420px", f"left:{offset}px").replace(
+                "let marks = [{x:80, y:65, title:'ДТП', id:'fixture-trfev'}];",
+                f"let marks = [{json.dumps(mark)}];",
+            )
+
+            @contextmanager
+            def browser(_, browser_width, browser_height, wait_ms, *, headless, adapter, live_permit):
+                channel = os.environ.get("PARSER_TEST_CHANNEL")
+                with open_controller(channel, browser_width, browser_height, wait_ms, headless=headless,
+                                     adapter=adapter) as controller:
+                    intercept(controller, adapter, document=document)
+                    yield controller
+
+            handlers = TelegramHandlers(ADMIN, self.store, MOCK_LIVE_BOUNDS)
+            job = LiveMonitor(verified, verified.authorize("локальная фикстура"), detector,
+                              CycleConfig(cycles, 1), handlers)
+            with patch("traffic_bot.live.open_controller", side_effect=browser):
+                await job.start(self.app)
+                await asyncio.wait_for(job.task, timeout=25)
+
+        await run_window(offset=419)
+        self.assertEqual(self.api.notifications(), [])
+        with self.store.connection() as db:
+            row = db.execute("SELECT status, attempts FROM telegram_deliveries").fetchone()
+        self.assertEqual(row, ("pending", 0))
+        self.store.finish_attempt("live:fixture-trfev", RECIPIENT, "live_coordinates_missing", cancelled=True)
+        await self.restart(MOCK_LIVE_BOUNDS)
+        self.assertEqual(self.store.counts(), {"pending": 1})
+        self.assertEqual(self.api.notifications(), [])
+
+        await run_window(offset=420, cycles=2)
+        message, = self.api.notifications()
+        self.assertEqual(message["chat_id"], RECIPIENT)
+        button = message["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(parse_qs(urlsplit(button["url"]).query)["trfev"], ["fixture-trfev"])
+        self.assertNotIn("45.035470", message["text"])
+        self.assertIn("Местоположение доступно по ссылке", message["text"])
+        persisted, = self.store.incidents(0, 1)
+        self.assertIsNone(persisted["location"])
+        self.assertEqual(persisted["verified_window_bounds"], {
+            "west": 38.93, "south": 45.01, "east": 39.03, "north": 45.08,
+        })
+        with self.store.connection() as db:
+            row = db.execute("SELECT status, attempts FROM telegram_deliveries").fetchone()
+        self.assertEqual(row, ("sent", 1))
 
     async def test_pause_and_pending_recovery_after_restarts(self):
         await self.restart(MOCK_LIVE_BOUNDS)
@@ -527,6 +783,77 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
 
 
 class NotificationTests(unittest.TestCase):
+    def test_continuous_live_distinguishes_browser_failure_from_process_shutdown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            profile, _ = pilot_fixture(path)
+            argv = ["traffic_bot", "--live-profile", str(profile), "--confirm-live-access", "offline mock"]
+            original_shutdown = Application.shutdown
+            for interrupted, expected_code in ((False, 1), (True, 0)):
+                with self.subTest(interrupted=interrupted):
+                    api = MockTelegramAPI()
+                    builder = Application.builder().request(api).get_updates_request(api)
+                    loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(loop)
+                    shutdown_entered = Event()
+
+                    async def shutdown(application):
+                        if interrupted:
+                            shutdown_entered.set()
+                            await asyncio.wait_for(application.post_init.__self__.task, timeout=5)
+                            await asyncio.sleep(0)
+                        await original_shutdown(application)
+
+                    def interrupt_polling():
+                        raise SystemExit
+
+                    def fail_launch(*args, **kwargs):
+                        if interrupted:
+                            loop.call_soon_threadsafe(interrupt_polling)
+                            self.assertTrue(shutdown_entered.wait(5))
+                        raise PlaywrightError("missing browser")
+
+                    try:
+                        with (patch.object(sys, "argv", argv),
+                              patch("traffic_bot.__main__.Application.builder", return_value=builder),
+                              patch.object(Application, "shutdown", shutdown),
+                              patch("traffic_bot.__main__.polling_lock", return_value=nullcontext()),
+                              patch("traffic_bot.__main__.settings", return_value={
+                                  "TELEGRAM_BOT_TOKEN": "12345:offline-mock", "TELEGRAM_ADMIN_ID": str(ADMIN),
+                                  "TELEGRAM_DB_PATH": str(path / "state.db"),
+                                  "TELEGRAM_LIVE_BOUNDS": "38.9,45,39.1,45.1",
+                              }), patch("traffic_bot.live.open_controller", side_effect=fail_launch),
+                              self.assertLogs("traffic_bot", level="ERROR") as logs):
+                            self.assertEqual(main(), expected_code)
+                        self.assertEqual(asyncio.all_tasks(loop), set())
+                    finally:
+                        asyncio.set_event_loop(None)
+                        loop.close()
+                    self.assertEqual(api.calls, ["getMe"])
+                    self.assertEqual("Chromium не запустился" in "\n".join(logs.output), not interrupted)
+
+    def test_live_headed_flag_reaches_browser_controller(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, _ = pilot_fixture(Path(directory))
+            argv = ["traffic_bot", "--live-profile", str(config), "--confirm-live-access", "offline mock",
+                    "--channel", "chrome", "--headed"]
+            with (patch.object(sys, "argv", argv), patch("traffic_bot.__main__.Application.builder") as builder,
+                  patch("traffic_bot.__main__.polling_lock", return_value=nullcontext()),
+                  patch("traffic_bot.__main__.TelegramStore"), patch("traffic_bot.__main__.TelegramHandlers"),
+                  patch("traffic_bot.__main__.settings", return_value={
+                      "TELEGRAM_BOT_TOKEN": "12345:offline-mock", "TELEGRAM_ADMIN_ID": str(ADMIN),
+                      "TELEGRAM_DB_PATH": str(Path(directory) / "unused.db"),
+                      "TELEGRAM_LIVE_BOUNDS": "38.9,45,39.1,45.1",
+                  }), patch("traffic_bot.live.open_controller", return_value=nullcontext(None)) as browser,
+                  patch("traffic_bot.live.YandexMapsSource"), patch("traffic_bot.live.run", return_value={})):
+                self.assertEqual(main(), 0)
+                live_builder = builder.return_value.token.return_value.concurrent_updates.return_value
+                monitor = live_builder.post_init.call_args.args[0].__self__
+                monitor.scan(Mock(), Mock())
+            browser.assert_called_once()
+            self.assertEqual(browser.call_args.args[0], "chrome")
+            self.assertFalse(browser.call_args.kwargs["headless"])
+
     def test_live_launch_requires_access_before_starting_telegram_or_browser(self):
         with tempfile.TemporaryDirectory() as directory:
             config, _ = pilot_fixture(Path(directory))
@@ -540,6 +867,27 @@ class NotificationTests(unittest.TestCase):
             self.assertEqual(action.exception.code, 2)
             self.assertIn("подтверждение допустимого режима", stderr.getvalue())
             builder.assert_not_called()
+
+    def test_owner_pilot_checks_database_before_polling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, _ = pilot_fixture(Path(directory))
+            path = Path(directory) / "pilot.db"
+            store = TelegramStore(path)
+            store.add(ADMIN)
+            argv = ["traffic_bot", "--check-config", "--single-event-pilot", "--live-profile", str(config)]
+            with (patch.object(sys, "argv", argv), patch("traffic_bot.__main__.Application.builder") as builder,
+                  patch("traffic_bot.__main__.settings", return_value={
+                      "TELEGRAM_BOT_TOKEN": "12345:offline-mock", "TELEGRAM_ADMIN_ID": str(ADMIN),
+                      "TELEGRAM_DB_PATH": str(path), "TELEGRAM_LIVE_BOUNDS": "38.9,45,39.1,45.1",
+                  })):
+                with patch("builtins.print"):
+                    self.assertEqual(main(), 0)
+                store.add(RECIPIENT)
+                with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as action:
+                    main()
+                self.assertEqual(action.exception.code, 2)
+                self.assertIn("только активного получателя-владельца", stderr.getvalue())
+                builder.assert_not_called()
 
     def test_missing_fields(self):
         text, markup = notification({
@@ -581,7 +929,7 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(markup.inline_keyboard[0][0].url, event["event_url"])
 
         text, link_markup = notification({**event, "card": {"shown_time": "2026-12-02T14:41:00Z"}})
-        self.assertNotIn("📍", text)
+        self.assertIn("📍 Местоположение доступно по ссылке", text)
         self.assertEqual(link_markup.inline_keyboard[0][0].url, event["event_url"])
         self.assertIn("Время в карточке: 17:41 МСК", text)
         self.assertNotIn("45.04", text)

@@ -27,6 +27,7 @@ class CardReply(TypedDict):
     trfev: str | None
     card: dict | None
     event_url: NotRequired[str | None]
+    verified_window_bounds: NotRequired[dict | None]
 
 
 CardReader = Callable[[int, int], CardReply]
@@ -165,6 +166,8 @@ class Processor:
             if frame.observation is not None:
                 event.update(frame.observation, confirmed=True, source=frame.source,
                              event_url=response.get("event_url"))
+                if "verified_window_bounds" in response:
+                    event["verified_window_bounds"] = response["verified_window_bounds"]
             new = self.state.register(event)
             result["events"].append({**event, "new": new})
             if new is False:

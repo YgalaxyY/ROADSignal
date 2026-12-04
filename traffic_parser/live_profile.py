@@ -46,10 +46,34 @@ class LivePermit:
 
 
 @dataclass(frozen=True)
+class VerifiedWindow:
+    bounds: Bounds
+    viewport: tuple
+    capture_box_css: tuple
+    dpr: float
+
+    @classmethod
+    def load(cls, bounds, viewport, capture_box_css, dpr):
+        if (len(viewport) != 2 or len(capture_box_css) != 4
+                or any(type(value) not in (int, float) or not math.isfinite(value)
+                       for value in (*viewport, *capture_box_css, dpr))
+                or min(*viewport, *capture_box_css[2:], dpr) <= 0):
+            raise ValueError("Проверенному окну нужны размеры viewport, CSS-область и DPR.")
+        return cls(Bounds(*bounds), tuple(viewport), tuple(capture_box_css), dpr)
+
+    def matches(self, camera):
+        viewport = camera.get("viewport") or {}
+        box = camera.get("capture_box_css") or {}
+        return (camera.get("flat") is True and camera.get("device_pixel_ratio") == self.dpr
+                and (viewport.get("width"), viewport.get("height")) == self.viewport
+                and tuple(box.get(key) for key in ("x", "y", "width", "height")) == self.capture_box_css)
+
+
+@dataclass(frozen=True)
 class LiveProfile:
     url: str
     camera: Camera
-    template: Path
+    template: Path | None
     map_selector: str
     ready_selector: str
     layer_enabled_selector: str
@@ -64,6 +88,7 @@ class LiveProfile:
     min_interval_ms: int = 0
     detector_config: DetectorConfig = DetectorConfig()
     layer_disabled_selector: str | None = None
+    verified_window: VerifiedWindow | None = None
 
     @classmethod
     def load(cls, path, *, view_interval_ms=None):
@@ -88,14 +113,20 @@ class LiveProfile:
         if refresh not in ("in_place", "reload"):
             raise ValueError("refresh должен быть in_place или reload.")
         grid = raw.get("grid")
+        window = raw.get("verified_window")
+        if window is not None and grid:
+            raise ValueError("Проверенное окно задаётся для одного фиксированного вида.")
         overlap = grid.get("overlap", 0.25) if grid else 0.25
         if not 0 <= overlap < 1:
             raise ValueError("Перекрытие сетки должно быть от 0 до 1.")
         detail = raw.get("detail_zoom")
         if detail is not None and not (math.isfinite(detail) and camera.zoom < detail <= 24):
             raise ValueError("Детальный масштаб должен быть больше обзорного.")
-        if not isinstance(raw.get("template"), str) or not raw["template"].strip():
-            raise ValueError("Укажите реальный шаблон профиля.")
+        template = raw.get("template")
+        if not isinstance(template, str) or not template.strip():
+            if view_interval_ms is None:
+                raise ValueError("Укажите реальный шаблон профиля.")
+            template = None
         interval = raw.get("min_interval_ms")
         if type(interval) is not int or interval < 0 or (interval == 0 and view_interval_ms is None):
             raise ValueError("Укажите положительный min_interval_ms из условий разрешённого режима.")
@@ -111,12 +142,13 @@ class LiveProfile:
         if (type(threshold) not in (int, float) or not isinstance(scales, (list, tuple))
                 or any(type(scale) not in (int, float) for scale in scales)):
             raise ValueError("Для detector требуются числовой threshold и массив числовых scales.")
-        return cls(url, camera, (path.parent / raw["template"]).resolve(),
+        return cls(url, camera, (path.parent / template).resolve() if template is not None else None,
                    *(selectors[key] for key in required), selectors.get("blocked") or None,
                    refresh, Bounds(*grid["bounds"]) if grid else None, overlap, detail,
                    tuple(Calibration.fit(**item) for item in raw.get("calibrations", ())), interval,
                    DetectorConfig(threshold, tuple(scales)),
-                   layer_disabled_selector=selectors.get("layer_disabled") or None)
+                   layer_disabled_selector=selectors.get("layer_disabled") or None,
+                   verified_window=VerifiedWindow.load(**window) if window is not None else None)
 
     def authorize(self, basis):
         if not basis or not basis.strip() or self.min_interval_ms <= 0:
