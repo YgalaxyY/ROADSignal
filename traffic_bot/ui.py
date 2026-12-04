@@ -8,6 +8,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 KRASNODAR_TIME = timezone(timedelta(hours=3), "МСК")
 PAGE_SIZE = 5
+OSM_DATA_CREDIT = 'Улицы и граница города · <a href="https://www.openstreetmap.org/copyright">© OpenStreetMap</a>'
 SUBSCRIPTION = {
     "active": "🟢 Подписка активна",
     "pending": "🟡 Ожидает подключения",
@@ -103,4 +104,4 @@ def recipient_view(status, monitor_available, sending, *, monitor_starting=False
             "disabled": ("Подписка отключена", "Возобновить её может администратор."),
             "declined": ("Заявка отклонена", "Уточнить решение можно у администратора."),
         }.get(status, ("Подключение к ROADSignal", "Отправьте /start, чтобы подать заявку."))
-    return f"<b>{title}</b>\n\n{detail}", None
+    return f"<b>{title}</b>\n\n{detail}\n\n{OSM_DATA_CREDIT}", None

@@ -5,7 +5,7 @@ import logging
 import sqlite3
 from functools import partial
 
-from telegram import Update
+from telegram import LinkPreviewOptions, Update
 from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, TypeHandler, filters
@@ -51,7 +51,8 @@ async def show_id(update, context):
 
 
 async def show(bot, chat_id, text, markup=None, *, query=None, message_id=None):
-    options = {"chat_id": chat_id, "text": text, "reply_markup": markup, "parse_mode": ParseMode.HTML}
+    options = {"chat_id": chat_id, "text": text, "reply_markup": markup, "parse_mode": ParseMode.HTML,
+               "link_preview_options": LinkPreviewOptions(is_disabled=True)}
     if query is not None and query.message is not None:
         message_id = query.message.message_id
     if message_id is not None:

@@ -31,8 +31,6 @@ MAP_PREVIEW_CAPTION_LIMIT = 1024
 CITY_BOUNDARY_MARGIN_M = 30
 OVERVIEW_CITY_MARGIN_M = 800
 OSM_ADDRESS_SUFFIX = " (© OpenStreetMap contributors)"
-OSM_CREDIT = "© OpenStreetMap"
-OSM_CREDIT_LINK = f'<a href="https://www.openstreetmap.org/copyright">{OSM_CREDIT}</a>'
 
 
 def run_engineering_replay(store: TelegramStore) -> dict:
@@ -128,9 +126,8 @@ def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, In
     sections = [f"<b>{title}</b>"]
     lines = []
     place = event_place(event)
-    if source == "yandex_live" and OSM_ADDRESS_SUFFIX in place:
+    if source == "yandex_live":
         place = place.replace(OSM_ADDRESS_SUFFIX, "", 1)
-        footer += f"\n{OSM_CREDIT_LINK}"
     if place := field(place, 340):
         if source == "yandex_live":
             sections[0] += "\nКраснодар"
@@ -161,8 +158,8 @@ def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, In
 
 def photo_caption(event: dict) -> tuple[str, InlineKeyboardMarkup | None] | None:
     caption, keyboard = notification(event, description_limit=320)
-    # Count only the text Telegram displays, including the attribution link label.
-    plain = unescape(caption.replace(OSM_CREDIT_LINK, OSM_CREDIT).replace("<b>", "").replace("</b>", ""))
+    # The formatter generates only bold markup and escapes all dynamic text.
+    plain = unescape(caption.replace("<b>", "").replace("</b>", ""))
     if len(plain.encode("utf-16-le")) // 2 <= MAP_PREVIEW_CAPTION_LIMIT:
         return caption, keyboard
     return None

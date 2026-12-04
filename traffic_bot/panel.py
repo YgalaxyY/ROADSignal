@@ -5,7 +5,7 @@ import sqlite3
 
 from .delivery import event_place
 from .ui import (
-    EVENT_TITLES, PAGE_SIZE, SUBSCRIPTION, admin_menu, back, button,
+    EVENT_TITLES, OSM_DATA_CREDIT, PAGE_SIZE, SUBSCRIPTION, admin_menu, back, button,
     display_time, field, keyboard, paging, short_text, today_utc,
 )
 
@@ -96,6 +96,7 @@ def system_view(view, store, mode, phase, cycle, *, note=None):
         lines = ["<b>Источники</b>", "", "<b>Яндекс Карты</b>", "Тип · Дорожные события",
                  f"Состояние · {source}", f"Свежесть · {freshness(phase, cycle)}",
                  f"Последний успешный цикл · {success}", "",
+                 OSM_DATA_CREDIT, "",
                  "Telegram-каналы · Не подключены", "Региональные новости · Не подключены"]
     elif view == "settings":
         lines = ["<b>Настройки</b>", "", f"Рассылка · {sending_text}",
