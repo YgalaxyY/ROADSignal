@@ -19,7 +19,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeout
 from experiments.traffic_canvas.core import (
     MAX_MAP_PREVIEW_BYTES, Frame, LocationLookupHalted, MarkerDetails, SourceHalted,
 )
-from experiments.traffic_canvas.coverage import coverage_plan
+from experiments.traffic_canvas.coverage import coverage_plan, project
 from experiments.traffic_canvas.probe import (
     ACCIDENT_TITLES, BALLOON, FIELD, Coordinates, Location, decode_image, parse_card_fields, trfev_from_url,
 )
@@ -42,6 +42,12 @@ CENTER_TOLERANCE_CSS = 4
 CENTER_SEARCH_RADIUS_CSS = 72
 CENTER_ATTEMPTS = 3
 MIN_CENTERED_PREVIEW_ZOOM = 16
+GRID_EDGE_X_CSS = 32
+GRID_EDGE_Y_CSS = 64
+GRID_PAN_MARGIN_CSS = 80
+GRID_PAN_TOLERANCE_CSS = 4
+GRID_PROBE_X_CSS = 96
+GRID_PROBE_Y_CSS = 64
 
 
 def is_main_document(request):
@@ -77,6 +83,13 @@ def matches_camera(actual, expected):
         and abs(actual.longitude - expected.longitude) <= 0.000005
         and abs(actual.zoom - expected.zoom) <= 0.02
     )
+
+
+def camera_delta_css(first, second):
+    x1, y1 = project(first.longitude, first.latitude)
+    x2, y2 = project(second.longitude, second.latitude)
+    scale = 2 ** (first.zoom - 15)
+    return (x2 - x1) * scale, (y2 - y1) * scale
 
 
 def encode_map_preview(png, hit):
@@ -182,6 +195,7 @@ class YandexMapAdapter:
         self.target = profile.camera
         self.card_reader = FreshCardReader(profile.close_selector, self.check_access, self.perform_action)
         self.marker_lookup_host = None
+        self.grid_projection_verified = False
 
     def validate_permit(self, permit):
         if not isinstance(permit, LivePermit) or permit.url != self.profile.url:
@@ -410,7 +424,10 @@ class YandexMapAdapter:
             response = self.navigate(page, page.reload) if self.profile.refresh == "reload" else None
         else:
             query = urlencode({"ll": f"{camera.longitude:.8f},{camera.latitude:.8f}", "z": camera.zoom})
-            response = self.navigate(page, page.goto, f"{self.profile.url}?{query}")
+            parts = urlsplit(page.url)
+            base = (parts._replace(query="", fragment="").geturl()
+                    if self.profile.grid and is_krasnodar_traffic_page(parts) else self.profile.url)
+            response = self.navigate(page, page.goto, f"{base}?{query}")
         self.check_access(page)
         return response
 
@@ -435,13 +452,17 @@ class YandexMapAdapter:
         return (self.layer_control(page, self.profile.layer_enabled_selector, enabled=True).count() == 1,
                 self.visible_once(page, self.profile.flat_selector))
 
+    def regional_map_without_tilt(self, page):
+        return (urlsplit(page.url).netloc == REGIONAL_MAP_HOST
+                and not self.profile.calibrations and self.profile.verified_window is None
+                and page.locator(".map-tilt-rotate-control__tilt").count() == 0)
+
     def usable_view_mode(self, page, flat):
         if flat:
             return True
-        # This fixed view only uses pixels from the same capture and verifies the event ID.
-        return (urlsplit(page.url).netloc == REGIONAL_MAP_HOST and self.profile.grid is None
-                and not self.profile.calibrations and self.profile.verified_window is None
-                and page.locator(".map-tilt-rotate-control__tilt").count() == 0)
+        # A fixed view or a detail only reads pixels in its own frame and verifies the event ID.
+        fixed_view = self.profile.grid is None or self.target.zoom > self.profile.camera.zoom
+        return (fixed_view or self.grid_projection_verified) and self.regional_map_without_tilt(page)
 
     def ready(self, page):
         if not self.application_ready(page):
@@ -469,7 +490,11 @@ class YandexMapAdapter:
             page.locator(self.profile.ready_selector).wait_for(state="visible", timeout=timeout_ms)
             self.wait_layer_enabled(page, timeout_ms)
             if not self.usable_view_mode(page, self.visible_once(page, self.profile.flat_selector)):
-                page.locator(self.profile.flat_selector).wait_for(state="visible", timeout=timeout_ms)
+                if (self.profile.grid is not None and self.target.zoom == self.profile.camera.zoom
+                        and self.regional_map_without_tilt(page)):
+                    self.verify_grid_projection(page, timeout_ms)
+                else:
+                    page.locator(self.profile.flat_selector).wait_for(state="visible", timeout=timeout_ms)
         finally:
             self.check_access(page)
 
@@ -489,6 +514,8 @@ class YandexMapAdapter:
             "device_pixel_ratio": page.evaluate("() => window.devicePixelRatio"),
             "application_ready": ready, "layer_enabled": layer_enabled,
             "flat": flat, "rotation": None,
+            "grid_geometry": ("flat_control" if flat else "measured_regional")
+            if self.profile.grid is not None and self.target.zoom == self.profile.camera.zoom and available else None,
             "readiness": "ready" if available else "camera_or_layer_unverified",
         }
         return available, camera, current
@@ -500,21 +527,19 @@ class YandexMapAdapter:
             raise ValueError("Точка перекрыта элементом вне карты.")
         return point
 
-    def pan_to_marker(self, page, region, x, y, snapshot, timeout_ms, *, camera_matches):
-        original = snapshot.view
-
+    def drag_map(self, page, region, start, end, original, timeout_ms, *, camera_matches):
         def drag():
             if not camera_matches():
-                raise ValueError("Исходный вид изменился перед центровкой.")
+                raise ValueError("Исходный вид изменился перед перемещением карты.")
             box = region.bounding_box(timeout=timeout_ms)
             if box is None:
-                raise ValueError("Область карты исчезла перед центровкой.")
-            start = self.visible_map_point(page, region, box, x, y)
-            center = self.visible_map_point(page, region, box, round(box["width"] / 2), round(box["height"] / 2))
-            page.mouse.move(*start)
+                raise ValueError("Область карты исчезла перед перемещением.")
+            start_point = self.visible_map_point(page, region, box, *start)
+            end_point = self.visible_map_point(page, region, box, *end)
+            page.mouse.move(*start_point)
             page.mouse.down()
             try:
-                page.mouse.move(*center, steps=18)
+                page.mouse.move(*end_point, steps=18)
                 # Holding the pointer at the destination suppresses inertial scrolling.
                 page.wait_for_timeout(500)
                 self.check_halted()
@@ -535,7 +560,70 @@ class YandexMapAdapter:
                 self.target = current
                 return current
             previous = current
-        raise ValueError("Камера не стабилизировалась после центровки.")
+        raise ValueError("Камера не стабилизировалась после перемещения.")
+
+    def pan_to_marker(self, page, region, x, y, snapshot, timeout_ms, *, camera_matches):
+        box = snapshot.camera["capture_box_css"]
+        center = round(box["width"] / 2), round(box["height"] / 2)
+        return self.drag_map(page, region, (x, y), center, snapshot.view, timeout_ms, camera_matches=camera_matches)
+
+    def verify_grid_projection(self, page, timeout_ms):
+        region = page.locator(self.profile.map_selector)
+        box = region.bounding_box(timeout=timeout_ms)
+        original = camera_from_url(page.url)
+        if box is None or not matches_camera(original, self.target):
+            raise PlaywrightTimeout("Не подтверждён исходный вид для проверки сетки.")
+        center = round(box["width"] / 2), round(box["height"] / 2)
+        offset = center[0] + GRID_PROBE_X_CSS, center[1] + GRID_PROBE_Y_CSS
+
+        def still_at(camera):
+            return (matches_camera(camera_from_url(page.url), camera) and self.application_ready(page)
+                    and self.layer_control(page, self.profile.layer_enabled_selector, enabled=True).count() == 1)
+
+        try:
+            moved = self.drag_map(page, region, offset, center, original, timeout_ms,
+                                  camera_matches=lambda: still_at(original))
+            returned = self.drag_map(page, region, center, offset, moved, timeout_ms,
+                                     camera_matches=lambda: still_at(moved))
+        except SourceHalted:
+            raise
+        except (PlaywrightError, ValueError) as error:
+            raise PlaywrightTimeout("Не удалось проверить движение обзорной камеры.") from error
+        dx, dy = camera_delta_css(original, moved)
+        error_x, error_y = camera_delta_css(original, returned)
+        residual = max(abs(dx - GRID_PROBE_X_CSS), abs(dy - GRID_PROBE_Y_CSS), abs(error_x), abs(error_y))
+        self.grid_projection_verified = residual <= GRID_PAN_TOLERANCE_CSS
+        LOG.info("grid_projection verified=%s zoom=%g movement_css=(%.2f, %.2f) return_css=(%.2f, %.2f)",
+                 self.grid_projection_verified, returned.zoom, dx, dy, error_x, error_y)
+        if not self.grid_projection_verified:
+            raise PlaywrightTimeout("Движение карты не совпало с расчётом обзорной сетки.")
+
+    def pan_to_grid_view(self, page, region, camera, snapshot, timeout_ms, *, camera_matches):
+        original = snapshot.view
+        if original.zoom != camera.zoom or not snapshot.camera.get("grid_geometry"):
+            return None
+        dx, dy = camera_delta_css(original, camera)
+        if max(abs(dx), abs(dy)) <= GRID_PAN_TOLERANCE_CSS:
+            return original
+        box = snapshot.camera["capture_box_css"]
+        width, height = box["width"], box["height"]
+        if (abs(dx) > width - 2 * GRID_PAN_MARGIN_CSS or abs(dy) > height - 2 * GRID_PAN_MARGIN_CSS):
+            return None
+        start = round((width + dx) / 2), round((height + dy) / 2)
+        end = round((width - dx) / 2), round((height - dy) / 2)
+        try:
+            current = self.drag_map(page, region, start, end, original, timeout_ms, camera_matches=camera_matches)
+        except SourceHalted:
+            raise
+        except (PlaywrightError, ValueError) as error:
+            self.check_halted()
+            LOG.info("grid_pan_unavailable error=%s", type(error).__name__)
+            return None
+        residual_x, residual_y = camera_delta_css(current, camera)
+        matched = max(abs(residual_x), abs(residual_y)) <= GRID_PAN_TOLERANCE_CSS
+        LOG.info("grid_pan verified=%s zoom=%g residual_css=(%.2f, %.2f)",
+                 matched, camera.zoom, residual_x, residual_y)
+        return current if matched else None
 
     def lookup_marker(self, page, region, x, y, timeout_ms, *, camera_matches):
         self.require_event_access()
@@ -645,6 +733,7 @@ class YandexMapsSource:
         self.areas = None
         self.grid_size = None
         self.coverage_ids = set()
+        self.snapshot = None
         self.osm_roads = None
         if profile.osm_roads is not None:
             try:
@@ -725,7 +814,16 @@ class YandexMapsSource:
         except SourceHalted as error:
             raise LocationLookupHalted(str(error), location, preview) from error
 
-    def locate_centered_marker(self, overview, identifier, x, y):
+    def centered_location(self, camera, offset, meters_per_pixel):
+        point = Coordinates(camera.latitude, camera.longitude)
+        location = Location(None, point, "map_center", "approximate")
+        if self.osm_roads is not None and (meters_per_pixel is not None or camera.zoom >= MIN_CENTERED_PREVIEW_ZOOM):
+            radius = max(25, (offset + 4) * (meters_per_pixel or 0))
+            if place := self.osm_roads.place_near(point, radius):
+                location = replace(location, address=f"{place} (© OpenStreetMap contributors)")
+        return location
+
+    def locate_centered_marker(self, overview, identifier, x, y, *, restore_view=True):
         controller = self.controller
         if not controller.camera_matches(overview):
             return MarkerDetails(None)
@@ -762,12 +860,7 @@ class YandexMapsSource:
                 LOG.info("marker_center_check trfev=%s attempt=%d residual_css=%.2f zoom=%g",
                          identifier, attempt, offset, camera.zoom)
                 if offset <= CENTER_TOLERANCE_CSS:
-                    point = Coordinates(camera.latitude, camera.longitude)
-                    location = Location(None, point, "map_center", "approximate")
-                    if self.osm_roads is not None and meters_per_pixel is not None:
-                        radius = max(25, (offset + 4) * meters_per_pixel)
-                        if place := self.osm_roads.place_near(point, radius):
-                            location = replace(location, address=f"{place} (© OpenStreetMap contributors)")
+                    location = self.centered_location(camera, offset, meters_per_pixel)
                     if self.profile.attach_map_preview and camera.zoom >= MIN_CENTERED_PREVIEW_ZOOM:
                         with suppress(cv.error):
                             preview = encode_map_preview(centered.png, hit)
@@ -779,7 +872,7 @@ class YandexMapsSource:
         except (PlaywrightError, ValueError) as error:
             LOG.info("marker_center_unavailable trfev=%s error=%s", identifier, type(error).__name__)
         finally:
-            if moved and not adapter.blocked:
+            if moved and restore_view and not adapter.blocked:
                 try:
                     self.restore_overview(overview)
                 except SourceHalted as error:
@@ -843,7 +936,7 @@ class YandexMapsSource:
             match = self.match_centered_marker(detail, identifier, candidates)
             if match is None:
                 return MarkerDetails(location, preview)
-            hit, _ = match
+            hit, offset = match
             LOG.info("marker_detail_confirmed trfev=%s zoom=%g", identifier, detail.view.zoom)
             if self.profile.attach_map_preview:
                 with suppress(cv.error):
@@ -853,9 +946,20 @@ class YandexMapsSource:
                 if refined is not None:
                     LOG.info("marker_location_resolved zoom=%g method=%s", detail.view.zoom, refined.method)
                     location = refined
+            elif (self.profile.grid is not None and location.method == "map_center"
+                  and detail.view.zoom >= MIN_CENTERED_PREVIEW_ZOOM > overview.view.zoom):
+                if offset <= CENTER_TOLERANCE_CSS:
+                    location = self.centered_location(detail.view, offset, None)
+                    LOG.info("marker_detail_centered trfev=%s zoom=%g residual_css=%.2f", identifier,
+                             detail.view.zoom, offset)
+                else:
+                    centered = self.locate_centered_marker(detail, identifier, hit.x, hit.y, restore_view=False)
+                    if centered.location is not None:
+                        location = centered.location
+                        preview = centered.preview or preview
             return MarkerDetails(location, preview)
         except LocationLookupHalted as error:
-            raise LocationLookupHalted(str(error), error.location, preview) from error
+            raise LocationLookupHalted(str(error), error.location or location, error.preview or preview) from error
         except SourceHalted as error:
             raise LocationLookupHalted(str(error), location, preview) from error
         except (PlaywrightError, ValueError) as error:
@@ -878,43 +982,73 @@ class YandexMapsSource:
             pass
         controller.reload_required = True
 
+    def capture_overview(self, camera, previous):
+        controller = self.controller
+        if self.profile.grid is not None and self.profile.refresh == "in_place" and previous and previous.available:
+            def still_current():
+                return controller.camera_matches(previous)
+
+            if matches_camera(previous.view, camera):
+                return controller.capture(camera, self.timings)
+            with suppress(PlaywrightError):
+                if still_current():
+                    current = controller.adapter.pan_to_grid_view(
+                        controller.page, controller.region, camera, previous, self.card_timeout_ms,
+                        camera_matches=still_current,
+                    )
+                    if current is not None:
+                        return controller.capture(current, self.timings, current_view=True)
+        return controller.capture(camera, self.timings)
+
+    def decode_overview(self, overview):
+        if not overview.available:
+            return overview, None
+        try:
+            image = self.timings.measure("decode", decode_image, overview.png)
+            box = overview.camera["capture_box_css"]
+            for pixels, axis, dimension in zip(image.shape[::-1], ("x", "y"), ("width", "height")):
+                start, length = box[axis], box[dimension]
+                # The screenshot can enclose both fractional edges in whole CSS pixels.
+                enclosed = math.ceil(start + length) - math.floor(start)
+                if abs(pixels - length) > 1 and pixels != enclosed:
+                    raise ValueError("Размер снимка не совпадает с CSS-областью карты.")
+            overview.camera["region"] = dict(zip(("width", "height"), image.shape[::-1]))
+            return overview, image
+        except ValueError:
+            self.controller.reload_required = True
+            return replace(overview, available=False, source_state="error", error="InvalidImage"), None
+
     def frames(self):
         self.timings.reset()
         self.candidates = []
         self.rejected = self.detail_checks = 0
         self.area_id, camera = next(self.areas) if self.areas is not None else ("pilot", self.profile.camera)
-        overview = self.snapshot = self.controller.capture(camera, self.timings)
-        image = None
-        if overview.available:
-            try:
-                image = self.timings.measure("decode", decode_image, overview.png)
-                box = overview.camera["capture_box_css"]
-                for pixels, axis, dimension in zip(image.shape[::-1], ("x", "y"), ("width", "height")):
-                    start, length = box[axis], box[dimension]
-                    # The screenshot can enclose both fractional edges in whole CSS pixels.
-                    enclosed = math.ceil(start + length) - math.floor(start)
-                    if abs(pixels - length) > 1 and pixels != enclosed:
-                        raise ValueError("Размер снимка не совпадает с CSS-областью карты.")
-                overview.camera["region"] = dict(zip(("width", "height"), image.shape[::-1]))
-            except ValueError:
+        overview, image = self.decode_overview(self.capture_overview(camera, self.snapshot))
+        if image is not None and self.areas is None and self.profile.grid is not None:
+            self.grid_size = width, height = image.shape[::-1]
+            effective_size = width - 2 * GRID_EDGE_X_CSS, height - 2 * GRID_EDGE_Y_CSS
+            if min(effective_size) <= 0:
                 image = None
-                self.controller.reload_required = True
-                self.snapshot = replace(overview, available=False, source_state="error", error="InvalidImage")
+                overview = replace(overview, available=False, source_state="error", error="GridGeometryUnavailable")
+            else:
+                grid = coverage_plan(self.profile.grid, camera.zoom, self.profile.overlap, effective_size)
+                self.coverage_ids = {cell["area_id"] for cell in grid}
+                self.areas = cycle((cell["area_id"], Camera(**cell["center"], zoom=camera.zoom)) for cell in grid)
+                self.area_id, camera = next(self.areas)
+                if not matches_camera(overview.view, camera):
+                    overview, image = self.decode_overview(self.capture_overview(camera, overview))
+                LOG.info("grid_plan cells=%d zoom=%g viewport=%sx%s effective=%sx%s", len(grid), camera.zoom,
+                         width, height, *effective_size)
         if image is not None and self.areas is not None and image.shape[::-1] != self.grid_size:
             image = None
             self.areas = None
             self.coverage_ids.clear()
-            self.snapshot = replace(overview, available=False, source_state="error", error="GridGeometryChanged")
-        if image is not None and self.areas is None:
-            if self.profile.grid is None:
-                height, width = image.shape
-                self.area_id = f"pilot:{camera.latitude:.8f}:{camera.longitude:.8f}:z{camera.zoom:g}:{width}x{height}"
-                self.coverage_ids = {self.area_id}
-            else:
-                self.grid_size = image.shape[::-1]
-                grid = coverage_plan(self.profile.grid, camera.zoom, self.profile.overlap, self.grid_size)
-                self.coverage_ids = {cell["area_id"] for cell in grid}
-                self.areas = cycle((cell["area_id"], Camera(**cell["center"], zoom=camera.zoom)) for cell in grid)
+            overview = replace(overview, available=False, source_state="error", error="GridGeometryChanged")
+        if image is not None and self.profile.grid is None:
+            height, width = image.shape
+            self.area_id = f"pilot:{camera.latitude:.8f}:{camera.longitude:.8f}:z{camera.zoom:g}:{width}x{height}"
+            self.coverage_ids = {self.area_id}
+        self.snapshot = overview
 
         def read_card(x, y):
             try:
