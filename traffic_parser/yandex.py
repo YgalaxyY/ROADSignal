@@ -58,6 +58,7 @@ ROAD_EVENT_LOAD_WAIT_SECONDS = 8
 ROAD_EVENT_MAX_AGE = timedelta(minutes=10)
 ROAD_EVENT_RECHECK_SECONDS = 75
 ROAD_EVENT_CONTROL_RADIUS_CSS = 128
+ROAD_EVENT_LINK_SETTLE_SECONDS = 4
 
 
 @dataclass(frozen=True)
@@ -1301,21 +1302,31 @@ class YandexMapsSource:
             adapter.target = camera
             adapter.navigate(page, page.goto, url)
             adapter.wait_ready(page, controller.timeout_ms)
-            deadline = time.monotonic() + ROAD_EVENT_LOAD_WAIT_SECONDS
+            deadline = time.monotonic() + ROAD_EVENT_LOAD_WAIT_SECONDS + ROAD_EVENT_LINK_SETTLE_SECONDS
+            last_view = None
+            since = None
             while time.monotonic() < deadline:
                 adapter.check_access(page)
                 current = urlsplit(page.url)
+                current_id = trfev_from_url(page.url)
+                card_visible = bool(page.locator(BALLOON).filter(visible=True).count())
+                if current_id == identifier and card_visible:
+                    break
                 coverage = adapter.road_event_tiles.inspect(required)
-                if (not trfev_from_url(page.url) and is_krasnodar_traffic_page(current)
+                view = None
+                if (not current_id and is_krasnodar_traffic_page(current)
                         and current.hostname == parts.hostname and matches_camera(camera_from_url(page.url), camera)
-                        and not page.locator(BALLOON).filter(visible=True).count()
-                        and coverage.version is not None and coverage.finished_at is not None
-                        and time.monotonic() - coverage.finished_at >= ROAD_EVENT_RENDER_SETTLE_SECONDS):
+                        and not card_visible and coverage.version is not None and coverage.revision is not None):
                     with suppress(ValueError):
                         refreshed = datetime.strptime(coverage.version, "%Y.%m.%d.%H.%M.%S").replace(tzinfo=timezone.utc)
-                        confirmed = generation <= refreshed <= datetime.now(timezone.utc)
-                    if confirmed:
-                        break
+                        if generation <= refreshed <= datetime.now(timezone.utc):
+                            view = current.geturl(), coverage.revision, coverage.version
+                now = time.monotonic()
+                if view is None or view != last_view:
+                    last_view, since = view, now
+                elif now - since >= ROAD_EVENT_LINK_SETTLE_SECONDS:
+                    confirmed = True
+                    break
                 page.wait_for_timeout(250)
         except PlaywrightError:
             adapter.check_access(page)
