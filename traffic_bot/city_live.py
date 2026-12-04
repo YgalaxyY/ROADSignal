@@ -37,12 +37,16 @@ def saved_restriction():
         return row is not None and row[0] is not None
 
 
-def worker_command():
-    return [
-        sys.executable, "-m", "traffic_bot", "--owner-only", "--quiet-first-pass",
+def worker_command(*, subscribers=False):
+    command = [
+        sys.executable, "-m", "traffic_bot", "--quiet-first-pass",
         "--require-complete-live-alerts", "--live-profile", "traffic_parser/yandex-live.krasnodar.toml",
         "--live-boundary", str(CAPTURES / "krasnodar-city-boundary.geojson"), "--channel", "chrome", "--headed",
+        "--managed-stop-file", str(STOP_FILE),
     ]
+    if not subscribers:
+        command.append("--owner-only")
+    return command
 
 
 def stop_city():
@@ -63,10 +67,10 @@ def run_worker(command):
                 LOG.info("Запрошена штатная остановка городского монитора")
 
 
-def supervise(resume_live):
+def supervise(resume_live, *, subscribers=False):
     STOP_FILE.unlink(missing_ok=True)
     delay = START_DELAY
-    command = [*worker_command(), "--managed-stop-file", str(STOP_FILE)]
+    command = worker_command(subscribers=subscribers)
     while not STOP_FILE.exists():
         if not resume_live and saved_restriction():
             LOG.warning("LIVE приостановлен из-за сохранённого ограничения доступа")
@@ -96,10 +100,14 @@ def main():
     mode.add_argument("--check-config", action="store_true")
     mode.add_argument("--resume-live", action="store_true")
     mode.add_argument("--stop", action="store_true")
+    parser.add_argument("--subscribers", action="store_true",
+                        help="Принимать заявки и отправлять ДТП всем активным получателям.")
     args = parser.parse_args()
+    if args.stop and args.subscribers:
+        parser.error("Для остановки достаточно --stop.")
     os.environ.update(TELEGRAM_DB_PATH=str(DATABASE), TELEGRAM_LIVE_BOUNDS="38.76,44.96,39.16,45.19")
     if args.check_config:
-        return subprocess.call([*worker_command(), "--check-config"])
+        return subprocess.call([*worker_command(subscribers=args.subscribers), "--check-config"])
 
     CAPTURES.mkdir(exist_ok=True)
     log = RotatingFileHandler(CAPTURES / "city-live-supervisor.log", maxBytes=512 * 1024, backupCount=1,
@@ -111,7 +119,8 @@ def main():
             stop_city()
             return ManagedLiveExit.STOPPED
         with polling_lock(INSTANCE):
-            return supervise(args.resume_live)
+            LOG.info("Аудитория LIVE · %s", "активные получатели" if args.subscribers else "чат владельца")
+            return supervise(args.resume_live, subscribers=args.subscribers)
     except PollingInUse:
         LOG.info("Городской монитор уже запущен")
         return ManagedLiveExit.IN_USE

@@ -14,7 +14,7 @@ from experiments.traffic_canvas.coverage import Bounds
 from traffic_parser.city_boundary import CityBoundary
 
 from .delivery import Delivery, run_engineering_replay, send_notification
-from .panel import RECIPIENT_GROUPS, SYSTEM_VIEWS, history_view, recipient_view, recipients_view, source_is_ready, system_view
+from .panel import RECIPIENT_GROUPS, SYSTEM_VIEWS, history_view, recipient_view, recipients_view, source_can_read, system_view
 from .storage import TelegramStore
 from .ui import back, keyboard, recipient_view as subscription_view, short_text
 
@@ -97,7 +97,7 @@ class TelegramHandlers:
         return "OFFLINE"
 
     def subscription_screen(self, action, status):
-        available = self.live_configured and source_is_ready(self.monitor_phase, self.latest_cycle)
+        available = self.live_configured and source_can_read(self.monitor_phase, self.latest_cycle)
         return subscription_view(action, status, available, self.store.sending_enabled())
 
     def set_monitor_status(self, phase, cycle=None):

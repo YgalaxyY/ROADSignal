@@ -33,8 +33,13 @@ SETTING_NAMES = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_ADMIN_ID", "TELEGRAM_DB_PATH", 
 PUBLICATION_DB_PATH = Path("captures/telegram-publications-owner-test.db")
 
 
-def check_owner_database(path: Path, admin_id: int):
+def check_owner_database(path: Path, admin_id: int, *, allow_other_recipients=False):
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        if allow_other_recipients:
+            recipient = db.execute("SELECT active FROM telegram_recipients WHERE chat_id = ?", (admin_id,)).fetchone()
+            if recipient != (1,):
+                raise ValueError("В городской базе должна быть активная запись владельца.")
+            return
         recipients = db.execute("SELECT chat_id, active FROM telegram_recipients LIMIT 2").fetchall()
     if recipients != [(admin_id, 1)]:
         raise ValueError("База пилота должна содержать только активного получателя-владельца.")
@@ -110,7 +115,7 @@ def main():
     parser.add_argument("--quiet-first-pass", action="store_true", help="Сохранить первый полный проход без рассылки.")
     parser.add_argument("--require-complete-live-alerts", action="store_true",
                         help="Отправлять LIVE-ДТП только с улицей или ориентиром, точкой и снимком.")
-    parser.add_argument("--owner-only", action="store_true", help="Изолировать LIVE-пилот в личном чате владельца.")
+    parser.add_argument("--owner-only", action="store_true", help="Ограничить доступ и рассылку чатом владельца.")
     parser.add_argument("--publication-config", type=Path, help="Читать дополнительные источники только для владельца.")
     parser.add_argument("--publication-once", action="store_true", help="Проверить RSS одним проходом без polling.")
     args = parser.parse_args()
@@ -172,12 +177,13 @@ def main():
             parser.error(str(error))
     live_args = None
     live_boundary = None
+    managed_live = args.managed_stop_file is not None
     if args.live_profile:
         try:
-            if args.owner_only:
+            if args.owner_only or managed_live:
                 if not config["TELEGRAM_DB_PATH"]:
-                    raise ValueError("Для пилота задайте отдельную подготовленную TELEGRAM_DB_PATH.")
-                check_owner_database(db_path, admin_id)
+                    raise ValueError("Укажите подготовленную базу LIVE в TELEGRAM_DB_PATH.")
+                check_owner_database(db_path, admin_id, allow_other_recipients=managed_live)
             profile = LiveProfile.load(args.live_profile)
             if args.require_complete_live_alerts and (args.single_event_pilot or not profile.attach_map_preview):
                 raise ValueError("Для полных LIVE-уведомлений нужен профиль со снимками вне разового пилота.")
@@ -195,7 +201,7 @@ def main():
                 else:
                     args.cycles = 2
             basis = args.confirm_live_access
-            if args.owner_only and basis is None:
+            if (args.owner_only or managed_live) and basis is None:
                 basis = os.environ.get("ROADSIGNAL_LIVE_BASIS")
             permit = None if args.check_config else profile.authorize(basis)
             if live_bounds is None:
@@ -215,7 +221,7 @@ def main():
         except (OSError, ValueError, KeyError, TypeError) as error:
             parser.error(str(error))
         except sqlite3.Error:
-            parser.error("Не удалось прочитать существующую SQLite получателя пилота.")
+            parser.error("Не удалось прочитать существующую базу получателей LIVE.")
     if args.check_config:
         if publications is not None:
             print(f"Дополнительные источники: RSS {len(feeds)}, Telegram {len(channels)}. Сетевых запросов не было.")
@@ -229,7 +235,7 @@ def main():
         logging.getLogger(logger).setLevel(logging.CRITICAL + 1)
     try:
         with polling_lock(bot_id), ExitStack() as cleanup:
-            if args.owner_only:
+            if args.owner_only or managed_live:
                 db_path.parent.mkdir(parents=True, exist_ok=True)
                 log = RotatingFileHandler(db_path.with_suffix(".log"), maxBytes=1024 * 1024, backupCount=2, encoding="utf-8")
                 log.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))

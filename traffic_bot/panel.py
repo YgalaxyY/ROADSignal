@@ -15,9 +15,13 @@ RECIPIENT_GROUPS = {"active": "Активные", "pending": "Запросы", "
 SYSTEM_VIEWS = {"home", "status", "sources", "settings", "stats", "diagnostics"}
 
 
-def source_is_ready(phase, cycle):
+def source_can_read(phase, cycle):
     return (phase == "running" and cycle.get("frame_available") is True and cycle.get("application_ready") is True
-            and cycle.get("data_freshness") == "confirmed" and cycle.get("status") in ("events", "empty"))
+            and cycle.get("status") in ("events", "empty"))
+
+
+def source_is_ready(phase, cycle):
+    return source_can_read(phase, cycle) and cycle.get("data_freshness") == "confirmed"
 
 
 def source_status(phase, cycle):
