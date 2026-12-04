@@ -150,7 +150,7 @@ def normalize_event(response: CardReply, estimate: Callable[[], Location | None]
 
 class Processor:
     def __init__(self, detector: Detector, state: State, notify: NotificationSink, bounds: Bounds | None = None,
-                 *, measure=None, enrich_new=None, retry_details=None):
+                 *, measure=None, enrich_new=None, retry_details=None, record_detail_attempt=None):
         self.detector = detector
         self.state = state
         self.notify = notify
@@ -158,9 +158,12 @@ class Processor:
         self.measure = measure or (lambda _, operation, *args: operation(*args))
         self.enrich_new = enrich_new
         self.retry_details = retry_details
+        self.record_detail_attempt = record_detail_attempt
 
     def _lookup_location(self, lookup, event, x, y, fields, *, capture_map_preview):
         halt = None
+        if self.record_detail_attempt is not None:
+            self.record_detail_attempt(event["trfev"])
         try:
             details = self.measure("location", lookup, event, x, y)
         except LocationLookupHalted as error:
@@ -204,6 +207,7 @@ class Processor:
         result = {
             "available": frame.image is not None, "notified": [], "duplicates": [],
             "unknown": 0, "read_errors": 0, "delivery_errors": 0, "events": [],
+            "observed_ids": set(), "invalidated_reads": 0,
         }
         hits = self.detector(frame.image) if frame.image is not None else []
         # A configured bounds filter must decide before registration.
@@ -243,6 +247,7 @@ class Processor:
             if frame.observation is not None:
                 event.update(frame.observation, confirmed=True, source=frame.source,
                              event_url=response.get("event_url"))
+                event["observation_valid"] = not response.get("view_invalidated") and halt_after_record is None
                 if "verified_window_bounds" in response:
                     event["verified_window_bounds"] = response["verified_window_bounds"]
                 if "map_observation" in response:
@@ -257,6 +262,10 @@ class Processor:
                 raise halt_after_record
             observed = {**event, "new": new}
             result["events"].append(observed)
+            if response.get("view_invalidated"):
+                result["invalidated_reads"] += 1
+            elif event["trfev"] is not None:
+                result["observed_ids"].add(event["trfev"])
             if new is False:
                 result["duplicates"].append(event["trfev"])
             elif new is None:

@@ -25,6 +25,8 @@ from .panel import last_success
 LOG = logging.getLogger(__name__)
 PHOTO_PILOT_CYCLES = 4
 OVERVIEW_CITY_MARGIN_M = 800
+CATCHUP_REFRESH_SECONDS = 120
+MESSAGE_EDIT_RECHECK_SECONDS = 45
 
 
 class LiveBrowserStartupError(RuntimeError):
@@ -164,6 +166,24 @@ class LiveMonitor:
         pilot_reported = False
         selection_cycles = self.cycle_config.cycles - 1 if self.photo_pilot else 1
         send_options = {"require_photo": True} if self.photo_pilot else {}
+        catchup_enabled = self.complete_alerts and self.profile.overview is not None and not self.handlers.owner_only
+        catchup_after = 0.0
+        edit_after = 0.0
+
+        def refresh_for_new_subscribers():
+            nonlocal catchup_after
+            now = monotonic()
+            if now < catchup_after or not store.has_pending_observed_catchup(exclude_recipient_id=self.handlers.admin_id):
+                return False
+            catchup_after = now + CATCHUP_REFRESH_SECONDS
+            return True
+
+        async def deliver_cycle(only_event_key, observed_ids, edit_existing):
+            counts = await self.handlers.delivery.send(bot, only_event_key=only_event_key,
+                                                       observed_ids=observed_ids, **send_options)
+            if edit_existing and not self.stop_event.is_set():
+                await self.handlers.delivery.update_live_messages(bot)
+            return counts
 
         def report_admin(title, state, detail):
             if not (self.single_event_pilot or self.complete_alerts or self.stop_event.is_set()):
@@ -182,7 +202,7 @@ class LiveMonitor:
             pilot_reported = True
 
         def publish(record):
-            nonlocal source_issue, last_cycle, pilot_event, pilot_selection_cycle
+            nonlocal source_issue, last_cycle, pilot_event, pilot_selection_cycle, edit_after
             if record["kind"] == "new_event":
                 event = {key: value for key, value in record.items() if key != "kind"}
                 event_key = f"live:{event['trfev']}"
@@ -209,17 +229,35 @@ class LiveMonitor:
             elif record["kind"] == "cycle":
                 last_cycle = record
                 loop.call_soon_threadsafe(self.handlers.set_monitor_status, "running", record)
+                successful = record["status"] in ("events", "empty")
+                can_publish = successful and not adapter.blocked and not self.stop_event.is_set()
+                observed_ids = ()
+                if (catchup_enabled and can_publish and record["observed_at"] and record["application_ready"] is True
+                        and (record["camera"] or {}).get("overview_projection_verified")):
+                    observed_ids = record["observed_ids"]
+                    catchup_options = {"observed_at": record["observed_at"],
+                                       "exclude_recipient_id": self.handlers.admin_id}
+                    if store.has_pending_observed_catchup(exclude_recipient_id=self.handlers.admin_id):
+                        if queued := store.enqueue_observed(observed_ids, **catchup_options):
+                            LOG.info("telegram_current_events_queued count=%d", queued)
+                        if not (record["cached_candidates"] or record["invalidated_reads"] or record["unknown"]):
+                            store.finish_observed_catchup(**catchup_options)
                 sent, failed = 0, 0
                 delivery_started = monotonic()
-                if not self.stop_event.is_set() and (not self.single_event_pilot or pilot_event is not None):
+                if (not adapter.blocked and not self.stop_event.is_set()
+                        and (not self.single_event_pilot or pilot_event is not None)):
                     only_event_key = f"live:{pilot_event['trfev']}" if pilot_event is not None else None
+                    now = monotonic()
+                    edit_existing = (can_publish and not self.single_event_pilot
+                                     and (now >= edit_after or bool(record["removed_ids"])))
+                    if edit_existing:
+                        edit_after = now + MESSAGE_EDIT_RECHECK_SECONDS
                     delivery = asyncio.run_coroutine_threadsafe(
-                        self.handlers.delivery.send(bot, only_event_key=only_event_key, **send_options), loop,
+                        deliver_cycle(only_event_key, observed_ids, edit_existing), loop,
                     )
                     sent, failed = delivery.result()
                 delivery_ms = (monotonic() - delivery_started) * 1000
                 candidates = len(record["candidates"])
-                successful = record["status"] in ("events", "empty")
                 errors = record["read_errors"] + record["delivery_errors"] + failed + (not record["frame_available"])
                 totals.update(cycles=1, successful=successful, candidates=candidates, confirmed=record["confirmed"],
                               new=record["new"], duplicates=record["duplicates"], sent=sent, errors=errors,
@@ -293,6 +331,7 @@ class LiveMonitor:
                     summary = run(source, self.detector, self.cycle_config, store.live_parser_path, output=publish,
                                   stop_event=self.stop_event, quiet_first_pass=self.quiet_first_pass,
                                   on_reobserved=verify_repeat if self.single_event_pilot else None,
+                                  force_reobserve=refresh_for_new_subscribers if catchup_enabled else None,
                                   retry_pending_details=has_unattempted_delivery if self.complete_alerts else None)
                 finally:
                     if adapter.access_restriction is not None:

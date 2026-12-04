@@ -102,6 +102,7 @@ class LiveProfile:
     overview: Bounds | None = None
     overview_detector_threshold: float | None = None
     overview_frame_interval_ms: int | None = None
+    removal_observations: int = 3
 
     @property
     def overview_detector_config(self) -> DetectorConfig:
@@ -166,6 +167,9 @@ class LiveProfile:
         osm_roads = raw.get("osm_roads")
         if osm_roads is not None and (not isinstance(osm_roads, str) or not osm_roads.strip()):
             raise ValueError("osm_roads должен содержать путь к локальной выгрузке дорог.")
+        removal_observations = raw.get("removal_observations", cls.removal_observations)
+        if type(removal_observations) is not int or removal_observations < 3:
+            raise ValueError("removal_observations должно быть целым числом не меньше трёх.")
         if window is not None and grid:
             raise ValueError("Проверенное окно задаётся для одного фиксированного вида.")
         overlap = grid.get("overlap", 0.25) if grid else 0.25
@@ -209,7 +213,7 @@ class LiveProfile:
                    center_marker_location=center_marker_location,
                    osm_roads=(path.parent / osm_roads).resolve() if osm_roads is not None else None,
                    overview=overview, overview_detector_threshold=overview_threshold,
-                   overview_frame_interval_ms=overview_interval)
+                   overview_frame_interval_ms=overview_interval, removal_observations=removal_observations)
 
     def authorize(self, basis):
         if not basis or not basis.strip() or self.min_interval_ms <= 0:

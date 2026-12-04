@@ -1126,7 +1126,7 @@ class YandexMapsSource:
         return (max(center_x - left, right - center_x) * scale <= box["width"] / 2 - GRID_EDGE_X_CSS
                 and max(center_y - top, bottom - center_y) * scale <= box["height"] / 2 - GRID_EDGE_Y_CSS)
 
-    def select_candidates(self, hits, image, retry_details):
+    def select_candidates(self, hits, image, retry_details, *, force_reobserve=False):
         if self.profile.overview is None:
             return hits
         self.overview_fingerprints.clear()
@@ -1144,7 +1144,8 @@ class YandexMapsSource:
             if fingerprint is not None:
                 self.overview_fingerprints[position] = fingerprint
                 marker = self.confirmed_overview_markers.get(position)
-                if (marker is not None and self.overview_marker_matches(marker.fingerprint, fingerprint)
+                if (not force_reobserve and marker is not None
+                        and self.overview_marker_matches(marker.fingerprint, fingerprint)
                         and (retry_details is None or not retry_details(marker.identifier))):
                     observed[position] = marker
                     if now - marker.checked_at >= OVERVIEW_MARKER_RECHECK_SECONDS:

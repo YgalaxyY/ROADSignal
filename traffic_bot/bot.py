@@ -50,20 +50,23 @@ async def show_id(update, context):
         await context.bot.send_message(user_id, f"Ваш Telegram ID · {user_id}")
 
 
-async def show(bot, chat_id, text, markup=None, *, query=None):
+async def show(bot, chat_id, text, markup=None, *, query=None, message_id=None):
     options = {"chat_id": chat_id, "text": text, "reply_markup": markup, "parse_mode": ParseMode.HTML}
     if query is not None and query.message is not None:
+        message_id = query.message.message_id
+    if message_id is not None:
         try:
-            await bot.edit_message_text(message_id=query.message.message_id, **options)
-            return
+            await bot.edit_message_text(message_id=message_id, **options)
+            return message_id
         except BadRequest as error:
             reason = str(error).casefold()
             if "message is not modified" in reason:
-                return
+                return message_id
             if not any(value in reason for value in ("message to edit not found", "message can't be edited",
                                                      "there is no text in the message to edit")):
                 raise
-    await bot.send_message(**options)
+    message = await bot.send_message(**options)
+    return message.message_id
 
 
 def page_args(args, groups, default):
@@ -96,13 +99,20 @@ class TelegramHandlers:
             return "LIVE"
         return "OFFLINE"
 
-    def subscription_screen(self, action, status):
+    def subscription_screen(self, status):
         phase, cycle = self.monitor_phase, self.latest_cycle
         degraded = (phase == "running" and cycle.get("status") == "degraded"
                     and cycle.get("frame_available") is True and cycle.get("application_ready") is True)
         available = self.live_configured and (source_can_read(phase, cycle) or degraded)
         starting = self.live_configured and phase == "starting"
-        return subscription_view(action, status, available, self.store.sending_enabled(), monitor_starting=starting)
+        return subscription_view(status, available, self.store.sending_enabled(), monitor_starting=starting)
+
+    async def show_subscription(self, bot, chat_id, status, *, legacy_message_id=None):
+        current = self.store.subscription_message_id(chat_id)
+        message_id = await show(bot, chat_id, *self.subscription_screen(status),
+                                message_id=current or legacy_message_id)
+        if message_id != current:
+            self.store.set_subscription_message_id(chat_id, message_id)
 
     def set_monitor_status(self, phase, cycle=None):
         self.monitor_phase = phase
@@ -145,7 +155,7 @@ class TelegramHandlers:
                 LOG.warning("subscription_request_notice_failed error=%s", type(error).__name__)
             else:
                 self.store.mark_request_notified(user_id)
-        await show(bot, user_id, *self.subscription_screen("home", record.status))
+        await self.show_subscription(bot, user_id, record.status)
 
     async def command(self, action, update, context):
         user_id = private_user_id(update)
@@ -172,8 +182,16 @@ class TelegramHandlers:
             await self.admin_action(action, context.bot, args, respond)
         elif payload in ("home", "status", "about"):
             record = self.store.recipient(user_id)
-            status = record.status if record else "unknown"
-            await respond(*self.subscription_screen(payload, status))
+            if record is None:
+                return
+            message = query.message
+            markup = getattr(message, "reply_markup", None)
+            sender = getattr(message, "from_user", None)
+            if (markup is not None and sender is not None and sender.id == context.bot.id
+                    and any(button.callback_data == query.data
+                            for row in markup.inline_keyboard for button in row)):
+                await self.show_subscription(context.bot, user_id, record.status,
+                                             legacy_message_id=message.message_id)
 
     def view(self, name, *, note=None):
         return system_view(name, self.store, self.mode, self.monitor_phase, self.latest_cycle, note=note)
@@ -215,13 +233,13 @@ class TelegramHandlers:
         else:
             await respond("Действие недоступно.", keyboard([back()]))
 
-    async def subscription_notice(self, bot, record, action, status, note):
+    async def subscription_notice(self, bot, record, status, note):
         if record is None or record.chat_id == self.admin_id or not (record.requested_at or record.display_name):
             return note
         try:
-            await show(bot, record.chat_id, *self.subscription_screen(action, status))
+            await self.show_subscription(bot, record.chat_id, status)
         except TelegramError as error:
-            LOG.warning("subscription_notice_failed action=%s error=%s", action, type(error).__name__)
+            LOG.warning("subscription_notice_failed status=%s error=%s", status, type(error).__name__)
             return f"{note} Telegram не подтвердил доставку сообщения получателю."
         return note
 
@@ -244,23 +262,22 @@ class TelegramHandlers:
             self.store.add(chat_id)
             note = "Получатель подключён."
             if record and record.status != "active":
-                notice = "enabled" if record.status == "disabled" else "approved"
-                note = await self.subscription_notice(bot, record, notice, "active", note)
+                note = await self.subscription_notice(bot, record, "active", note)
         elif action in ("approve", "decline"):
             if not self.store.decide_request(chat_id, approve=action == "approve"):
                 note = "Запрос уже обработан."
             elif action == "approve":
-                note = await self.subscription_notice(bot, record, "approved", "active", "Получатель подключён.")
+                note = await self.subscription_notice(bot, record, "active", "Получатель подключён.")
             else:
-                note = await self.subscription_notice(bot, record, "declined", "declined", "Запрос отклонён.")
+                note = await self.subscription_notice(bot, record, "declined", "Запрос отклонён.")
         elif action == "enable":
             if self.store.enable(chat_id):
-                note = await self.subscription_notice(bot, record, "enabled", "active", "Подписка включена.")
+                note = await self.subscription_notice(bot, record, "active", "Подписка включена.")
             else:
                 note = "Состояние подписки уже изменилось."
         elif action == "disable_confirm":
             if self.store.disable(chat_id):
-                note = await self.subscription_notice(bot, record, "disabled", "disabled", "Получатель отключён.")
+                note = await self.subscription_notice(bot, record, "disabled", "Получатель отключён.")
             else:
                 note = "Получатель уже отключён."
         if action in ("recipient", "disable", "remove"):

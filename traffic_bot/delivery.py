@@ -5,11 +5,11 @@ import json
 import logging
 import math
 from html import unescape
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, LinkPreviewOptions
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError
 
 from experiments.traffic_canvas.core import CycleConfig, DetectorConfig
 from experiments.traffic_canvas.coverage import Bounds
@@ -70,6 +70,21 @@ def live_event_url(event: dict) -> str | None:
     return None
 
 
+def notification_map_url(event: dict) -> str | None:
+    status = event.get("event_status") or event.get("status")
+    event_url = live_event_url(event) if event.get("source") == "yandex_live" and status != "REMOVED" else None
+    point = event_coordinates(event)
+    if point is None:
+        return event_url
+    lon_lat = f"{point['longitude']:.6f},{point['latitude']:.6f}"
+    if event_url:
+        url = urlsplit(event_url)
+        query = [(key, value) for key, value in parse_qsl(url.query) if key not in {"ll", "z"}]
+        query.extend([("ll", lon_lat), ("z", "17")])
+        return url._replace(query=urlencode(query)).geturl()
+    return "https://yandex.ru/maps/?" + urlencode({"ll": lon_lat, "pt": lon_lat, "z": 17})
+
+
 def event_place(event: dict) -> str:
     card = event.get("card") or {}
     location = event.get("location") or {}
@@ -98,21 +113,13 @@ def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, In
         return "\n\n".join(lines), InlineKeyboardMarkup([[InlineKeyboardButton(
             "Открыть публикацию", url=event["event_url"],
         )]])
-    event_url = live_event_url(event) if source == "yandex_live" else None
-    point_url = None
-    if point := event_coordinates(event):
-        lon_lat = f"{point['longitude']:.6f},{point['latitude']:.6f}"
-        point_url = "https://yandex.ru/maps/?" + urlencode({"ll": lon_lat, "pt": lon_lat, "z": 17})
-    url = event_url or point_url
-    buttons = [[InlineKeyboardButton("📍 Открыть на карте", url=url)]] if url else []
-    if event_url and point_url:
-        location = event.get("location") or {}
-        label = "Приблизительная точка" if location.get("accuracy") == "approximate" else "Точка на карте"
-        buttons.append([InlineKeyboardButton(label, url=point_url)])
-    markup = InlineKeyboardMarkup(buttons) if buttons else None
+    url = notification_map_url(event)
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("Открыть в Яндекс Картах", url=url)]]) if url else None
 
+    removed = source == "yandex_live" and (event.get("event_status") or event.get("status")) == "REMOVED"
     if source == "yandex_live":
-        title, footer = EVENT_TITLES.get(event.get("status"), EVENT_TITLES["new"]), "Источник: Яндекс Карты"
+        label = "REMOVED" if removed else "ACTIVE" if event.get("current_delivery") else event.get("status")
+        title, footer = EVENT_TITLES.get(label, EVENT_TITLES["new"]), "Источник: Яндекс Карты"
     else:
         title, footer = "🧪 Проверка доставки", "Тестовое сообщение ROADSignal."
     sections = [f"<b>{title}</b>"]
@@ -136,6 +143,8 @@ def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, In
         lines.append(f"🕒 Время в карточке: {card_time}")
     if description:
         lines.append(f"📝 {description}")
+    if removed and (removed_at := display_time(event.get("removed_at"), date=True, require_offset=True)):
+        lines.append(f"Снятие отметки обнаружено · {removed_at}")
     if lines:
         sections.append("\n".join(lines))
     sections.append(footer)
@@ -162,13 +171,11 @@ async def send_map_preview(bot, chat_id, map_preview, content):
 async def send_notification(bot, chat_id, event, *, map_preview: bytes | None = None):
     if map_preview is not None and (content := photo_caption(event)) is not None:
         try:
-            await send_map_preview(bot, chat_id, map_preview, content)
+            return await send_map_preview(bot, chat_id, map_preview, content)
         except BadRequest:
             LOG.info("map_preview_rejected sending_text=true")
-        else:
-            return
     text, keyboard = notification(event)
-    await bot.send_message(
+    return await bot.send_message(
         chat_id=chat_id, text=text, reply_markup=keyboard, parse_mode=ParseMode.HTML,
         link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
@@ -241,7 +248,7 @@ class Delivery:
         return None
 
     async def send(self, bot, include_failed=False, *, only_event_key: str | None = None,
-                   require_photo=False) -> tuple[int, int]:
+                   require_photo=False, observed_ids=()) -> tuple[int, int]:
         if require_photo and (only_event_key is None or self.recipient_id is None or include_failed):
             raise ValueError("Фото-пилот использует одну выбранную отметку и чат владельца.")
         sent = failed = 0
@@ -250,7 +257,7 @@ class Delivery:
                 return 0, 0
             preview_event_key = None
             preview = None
-            for event_key, chat_id, payload in self.store.outstanding(include_failed):
+            for event_key, chat_id, payload in self.store.outstanding(include_failed, observed_ids=observed_ids):
                 if only_event_key is not None and event_key != only_event_key:
                     continue
                 if self.recipient_id is not None and chat_id != self.recipient_id:
@@ -263,7 +270,8 @@ class Delivery:
                 else:
                     if not self.live_enabled:
                         continue
-                    reason = self.rejection_reason(event_key, event)
+                    reason = ("event_removed" if event.get("event_status") == "REMOVED"
+                              else self.rejection_reason(event_key, event))
                 if reason:
                     if reason not in ("live_coordinates_missing", "live_bounds_missing", "live_boundary_uncertain"):
                         self.store.finish_attempt(event_key, chat_id, reason, cancelled=True)
@@ -292,7 +300,7 @@ class Delivery:
                         if not message.photo:
                             raise TelegramError("Telegram did not return a photo message")
                     else:
-                        await send_notification(bot, chat_id, event, map_preview=map_preview)
+                        message = await send_notification(bot, chat_id, event, map_preview=map_preview)
                 except TelegramError as error:
                     kind = type(error).__name__
                     if not strict_photo:
@@ -300,9 +308,59 @@ class Delivery:
                     LOG.warning("telegram_delivery_failed error=%s", kind)
                     failed += 1
                 else:
-                    self.store.finish_attempt(event_key, chat_id, None)
+                    message_id = getattr(message, "message_id", None)
+                    if live_alert and type(message_id) is int:
+                        kind = "photo" if getattr(message, "photo", None) else "text"
+                        self.store.finish_attempt(event_key, chat_id, None, message_id=message_id,
+                                                  message_kind=kind, event_status="ACTIVE")
+                    else:
+                        self.store.finish_attempt(event_key, chat_id, None)
                     if strict_photo:
                         action = "telegram_photo_pilot_sent" if require_photo else "telegram_live_photo_sent"
                         LOG.info("%s event_key=%s message_id=%d", action, event_key, message.message_id)
                     sent += 1
         return sent, failed
+
+    async def update_live_messages(self, bot) -> int:
+        updated = 0
+        async with self.lock:
+            if not self.live_enabled or not self.store.sending_enabled():
+                return updated
+            for edit in self.store.pending_message_edits(recipient_id=self.recipient_id):
+                if not self.store.can_edit_message(edit):
+                    continue
+                event = {**edit.event, "event_status": edit.event_status, "current_delivery": True}
+                common = {"chat_id": edit.chat_id, "message_id": edit.message_id, "parse_mode": ParseMode.HTML}
+                try:
+                    if edit.message_kind == "photo":
+                        content = photo_caption(event)
+                        if content is None:
+                            self.store.abandon_message_edit(edit)
+                            LOG.warning("telegram_live_edit_unavailable reason=caption_too_long")
+                            continue
+                        caption, keyboard = content
+                        await bot.edit_message_caption(**common, caption=caption, reply_markup=keyboard)
+                    else:
+                        text, keyboard = notification(event)
+                        await bot.edit_message_text(**common, text=text, reply_markup=keyboard,
+                                                    link_preview_options=LinkPreviewOptions(is_disabled=True))
+                except BadRequest as error:
+                    reason = str(error).casefold()
+                    if "message is not modified" not in reason:
+                        if any(part in reason for part in ("message to edit not found", "message can't be edited",
+                                                           "message cannot be edited")):
+                            self.store.abandon_message_edit(edit)
+                        LOG.warning("telegram_live_edit_failed error=BadRequest")
+                        continue
+                except Forbidden:
+                    self.store.abandon_message_edit(edit)
+                    LOG.warning("telegram_live_edit_failed error=Forbidden")
+                    continue
+                except TelegramError as error:
+                    LOG.warning("telegram_live_edit_failed error=%s", type(error).__name__)
+                    continue
+                self.store.finish_message_edit(edit)
+                updated += 1
+                LOG.info("telegram_live_status_updated event_key=%s state=%s message_id=%d",
+                         edit.event_key, edit.event_status, edit.message_id)
+        return updated

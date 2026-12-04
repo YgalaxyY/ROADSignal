@@ -1,13 +1,14 @@
 """Parser history with SQLite transactions shared by detection and deduplication."""
 
 import json
+import math
 from datetime import datetime, timezone
 
 from experiments.traffic_canvas.core import MAX_MAP_PREVIEW_BYTES
 from experiments.traffic_canvas.state import SQLiteState
 
 
-MAX_DETAIL_OBSERVATIONS = 3
+MAX_DETAIL_ATTEMPTS = 3
 
 
 def utc_now():
@@ -18,6 +19,8 @@ class ParserState(SQLiteState):
     def __init__(self, database, timings, source):
         super().__init__(database)
         self.timings = timings
+        self.absent = {}
+        self.last_complete_observation = None
         with database:
             database.execute("BEGIN IMMEDIATE")
             database.execute("""
@@ -28,13 +31,16 @@ class ParserState(SQLiteState):
                     first_seen_at TEXT,
                     last_seen_at TEXT,
                     observations INTEGER NOT NULL DEFAULT 1,
-                    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REMOVED'))
+                    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REMOVED')),
+                    removed_at TEXT,
+                    detail_attempts INTEGER NOT NULL DEFAULT 0
                 )
             """)
             columns = {row[1] for row in database.execute("PRAGMA table_info(parser_events)")}
             for column, definition in (("first_seen_at", "TEXT"), ("last_seen_at", "TEXT"),
                                        ("observations", "INTEGER NOT NULL DEFAULT 1"),
-                                       ("status", "TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REMOVED'))")):
+                                       ("status", "TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REMOVED'))"),
+                                       ("removed_at", "TEXT"), ("detail_attempts", "INTEGER NOT NULL DEFAULT 0")):
                 if column not in columns:
                     database.execute(f"ALTER TABLE parser_events ADD COLUMN {column} {definition}")
             database.execute("""
@@ -96,9 +102,15 @@ class ParserState(SQLiteState):
         previous = json.loads(row[0]) if row else {}
         first = row[1] if row else now
         count = row[2] + 1 if row else 1
+        if event.get("observation_valid") is False and row:
+            self.database.execute("UPDATE parser_events SET observations = ? WHERE trfev = ?", (count, identifier))
+            return
+        self.absent.pop(identifier, None)
         event.update(first_seen_at=first, last_seen_at=now, processed_at=now)
         latest = previous | event
         latest.pop("new", None)
+        latest.pop("status", None)
+        latest.pop("removed_at", None)
         previous_card = previous.get("card") or {}
         latest["card"] = previous_card | {
             key: value if value is not None else previous_card.get(key)
@@ -115,18 +127,24 @@ class ParserState(SQLiteState):
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT (trfev) DO UPDATE SET payload = excluded.payload,
                 first_seen_at = excluded.first_seen_at, last_seen_at = excluded.last_seen_at,
-                observations = excluded.observations, status = excluded.status
+                observations = excluded.observations, status = excluded.status, removed_at = NULL
         """, (identifier, json.dumps(latest, ensure_ascii=False), first, now, count))
 
     def record_observation_location(self, identifier, location):
         return self._fill_location("parser_events", identifier, location, complete_address=True)
 
+    def record_detail_attempt(self, identifier):
+        with self.database:
+            self.timings.measure("sqlite", self.database.execute, """
+                UPDATE parser_events SET detail_attempts = detail_attempts + 1 WHERE trfev = ?
+            """, (identifier,))
+
     def can_retry_details(self, identifier):
         row = self.database.execute("""
             SELECT e.payload, p.trfev FROM parser_events AS e
             LEFT JOIN parser_map_previews AS p USING (trfev)
-            WHERE e.trfev = ? AND e.observations <= ?
-        """, (identifier, MAX_DETAIL_OBSERVATIONS)).fetchone()
+            WHERE e.trfev = ? AND e.detail_attempts < ?
+        """, (identifier, MAX_DETAIL_ATTEMPTS)).fetchone()
         if row is None:
             return False
         payload, preview_id = row
@@ -134,6 +152,65 @@ class ParserState(SQLiteState):
         location = event.get("location") or {}
         return (preview_id is None or not location.get("coordinates")
                 or not (location.get("address") or (event.get("card") or {}).get("address")))
+
+    @staticmethod
+    def covers_location(bounds, location):
+        latitude = (location.get("coordinates") or {}).get("latitude")
+        longitude = (location.get("coordinates") or {}).get("longitude")
+        if not (type(latitude) in (int, float) and type(longitude) in (int, float)
+                and bounds.south <= latitude <= bounds.north and bounds.west <= longitude <= bounds.east):
+            return False
+        accuracy = location.get("accuracy_m")
+        if type(accuracy) not in (int, float) or not math.isfinite(accuracy) or accuracy <= 0:
+            return True
+        # Use a conservative latitude scale and the latitude with the smallest longitude scale in this view.
+        latitude_margin = accuracy / 110_000
+        longitude_margin = latitude_margin / math.cos(math.radians(max(abs(bounds.south), abs(bounds.north))))
+        return (bounds.south + latitude_margin <= latitude <= bounds.north - latitude_margin
+                and bounds.west + longitude_margin <= longitude <= bounds.east - longitude_margin)
+
+    def record_presence(self, area_id, observed_at, observed_ids, bounds, removal_observations):
+        """Track absence only across fresh, complete observations of the same verified area."""
+        if bounds is None or not isinstance(observed_at, str):
+            self.absent.clear()
+            return []
+        try:
+            captured_at = datetime.fromisoformat(observed_at)
+        except ValueError:
+            self.absent.clear()
+            return []
+        previous = self.last_complete_observation
+        if captured_at.tzinfo is None or (previous and captured_at <= previous[1]):
+            self.absent.clear()
+            return []
+        if previous and previous[0] != area_id:
+            self.absent.clear()
+        self.last_complete_observation = area_id, captured_at
+
+        absent = {}
+        removed = []
+        with self.database:
+            rows = self.database.execute("SELECT trfev, payload FROM parser_events WHERE status = 'ACTIVE'").fetchall()
+            for identifier, payload in rows:
+                if identifier in observed_ids:
+                    continue
+                event = json.loads(payload)
+                if (event.get("area_id") != area_id or event.get("observation_valid") is not True
+                        or not self.covers_location(bounds, event.get("location") or {})):
+                    continue
+                missed = self.absent.get(identifier, 0) + 1
+                if missed < removal_observations:
+                    absent[identifier] = missed
+                    continue
+                event.update(status="REMOVED", removed_at=observed_at)
+                changed = self.database.execute("""
+                    UPDATE parser_events SET status = 'REMOVED', removed_at = ?, payload = ?
+                    WHERE trfev = ? AND status = 'ACTIVE'
+                """, (observed_at, json.dumps(event, ensure_ascii=False), identifier)).rowcount
+                if changed:
+                    removed.append(identifier)
+        self.absent = absent
+        return sorted(removed)
 
     def successful_areas(self):
         return {area_id for (area_id,) in self.database.execute(

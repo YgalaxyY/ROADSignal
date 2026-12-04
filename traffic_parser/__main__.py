@@ -96,7 +96,7 @@ def diagnostics(directory, sequence, snapshot, candidates):
 
 def run(source, detector, cycle_config, state_path, output_directory=None, output=emit, *, bounds=None,
         max_errors=5, diagnostic_limit=40, startup_ms=None, stop_event=None, quiet_first_pass=False,
-        on_reobserved=None, retry_pending_details=None):
+        on_reobserved=None, retry_pending_details=None, force_reobserve=None):
     if output_directory is not None:
         output_directory.mkdir(parents=True, exist_ok=True)
     timings = source.timings
@@ -109,9 +109,13 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
 
     def detect(image):
         source.candidates = timings.measure("detect", detector, image)
-        if isinstance(source, YandexMapsSource) and on_reobserved is None:
-            return source.select_candidates(source.candidates, image,
-                                            retry_details if retry_pending_details is not None else None)
+        if isinstance(source, YandexMapsSource):
+            force = (on_reobserved is not None or source.snapshot.data_freshness == "confirmed"
+                     or (force_reobserve is not None and force_reobserve()))
+            return source.select_candidates(
+                source.candidates, image, retry_details if retry_pending_details is not None else None,
+                force_reobserve=force,
+            )
         return source.candidates
 
     with event_store(state_path) as db:
@@ -142,7 +146,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
 
         processor = Processor(detect, state, publish, bounds, measure=timings.measure,
                               enrich_new=coverage_ready if retry_pending_details is not None else None,
-                              retry_details=retry_details if retry_pending_details is not None else None)
+                              retry_details=retry_details if retry_pending_details is not None else None,
+                              record_detail_attempt=state.record_detail_attempt if isinstance(source, YandexMapsSource) else None)
         for cycle, name, result in monitor(source, processor, cycle_config, sleep=wait, stop_event=stop_event):
             snapshot = source.snapshot
             candidate_count = len(source.candidates)
@@ -162,6 +167,20 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             if covered is not None and status in ("empty", "events"):
                 covered.add(source.area_id)
             coverage_ids = source.coverage_ids if covered is not None else ()
+            observed_ids = result["observed_ids"]
+            removed_ids = []
+            if isinstance(source, YandexMapsSource):
+                evidence_bounds = None
+                if (bounds is None and status in ("empty", "events") and snapshot.application_ready is True
+                        and snapshot.data_freshness == "confirmed" and source.coverage_ids == {source.area_id}
+                        and not (cached_candidates or outside_candidates or result["invalidated_reads"]
+                                 or result["unknown"])):
+                    if source.profile.overview is not None and source.verify_overview_bounds(snapshot):
+                        evidence_bounds = source.profile.overview
+                    elif (window := source.profile.verified_window) is not None and window.matches(snapshot.camera):
+                        evidence_bounds = window.bounds
+                removed_ids = timings.measure("sqlite", state.record_presence, source.area_id, snapshot.observed_at,
+                                              observed_ids, evidence_bounds, source.profile.removal_observations)
             if output_directory is not None and cycle <= diagnostic_limit:
                 timings.measure("diagnostics", diagnostics, output_directory, cycle, source.snapshot, source.candidates)
             ms = timings.report()
@@ -177,7 +196,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             summary["consecutive_failed_cycles"] = summary["consecutive_failed_cycles"] + 1 if failed else 0
             summary["data_freshness"] = snapshot.data_freshness
             first_reads = {event["trfev"] for event in result["events"] if event["new"] is True}
-            reobserved = set(result["duplicates"]) - first_reads
+            reobserved = (set(result["duplicates"]) - first_reads) & observed_ids
             if on_reobserved is not None:
                 on_reobserved(cycle, source.area_id, reobserved)
             output({
@@ -189,6 +208,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 "candidates": [asdict(hit) for hit in source.candidates], "cached_candidates": cached_candidates,
                 "outside_candidates": outside_candidates, "rejected": source.rejected,
                 "detail_checks": getattr(source, "detail_checks", 0),
+                "observed_ids": sorted(observed_ids), "removed_ids": removed_ids,
+                "invalidated_reads": result["invalidated_reads"],
                 "confirmed": len(result["events"]), "new": len(result["notified"]),
                 "duplicates": len(result["duplicates"]), "reobserved": len(reobserved), "unknown": result["unknown"],
                 "read_errors": result["read_errors"], "delivery_errors": result["delivery_errors"],

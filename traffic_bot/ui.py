@@ -19,10 +19,6 @@ EVENT_TITLES = {
     "ACTIVE": "🔴 Активная отметка ДТП",
     "REMOVED": "🟢 Отметка снята с карты",
 }
-SERVICE = (
-    "Новые отметки ДТП в Краснодаре по данным Яндекс Карт.\n\n"
-    "В уведомлении есть улица или ориентир, точка на карте и крупный снимок места."
-)
 
 
 def short_text(value, limit):
@@ -90,43 +86,21 @@ def admin_menu(sending):
     )
 
 
-def recipient_button(label, action):
-    return InlineKeyboardButton(label, callback_data=f"user:{action}")
-
-
-def recipient_view(action, status, monitor_available, sending, *, monitor_starting=False):
+def recipient_view(status, monitor_available, sending, *, monitor_starting=False):
     if status == "active":
+        title = "Подписка активна"
         if not sending:
-            detail = "Рассылка временно приостановлена. Ваша подписка остаётся активной."
+            detail = "Рассылка временно приостановлена."
         elif monitor_available:
-            detail = "Уведомления будут поступать автоматически в этот чат."
+            detail = "Подтверждённые ДТП будут появляться в этом чате."
         elif monitor_starting:
-            detail = "Мониторинг запускается. Ваша подписка остаётся активной."
+            detail = "Мониторинг запускается. Действующие отметки появятся после сверки карты."
         else:
-            detail = "Мониторинг временно недоступен. Ваша подписка остаётся активной."
+            detail = "Получение данных с карты на паузе. Действующие отметки появятся после возобновления и сверки."
     else:
-        detail = {
-            "pending": "Заявка передана на рассмотрение. Проверить решение можно в статусе подписки.",
-            "disabled": "Уведомления в этот чат приостановлены. Возобновить подписку может администратор.",
-            "declined": "Если хотите уточнить решение, обратитесь к администратору.",
-            "unknown": "Отправьте /start, чтобы запросить подключение.",
-        }.get(status, "Отправьте /start, чтобы запросить подключение.")
-    subscription = f"<b>{SUBSCRIPTION.get(status, '⚪ Подписка не оформлена')}</b>\n{detail}"
-    status_button = recipient_button("Статус подписки", "status")
-    home_button = recipient_button("‹ В меню", "home")
-    if action == "home":
-        return (
-            f"<b>ROADSignal · Краснодар</b>\n\n{SERVICE}\n\n{subscription}",
-            keyboard([status_button, recipient_button("О сервисе", "about")]),
-        )
-    if action == "about":
-        return f"<b>О сервисе</b>\n\n{SERVICE}\n\nПодписку одобряет администратор.", keyboard([home_button])
-    if action == "status":
-        return f"<b>Статус подписки</b>\n\n{subscription}", keyboard([home_button])
-    headings = {
-        "approved": "Подключение к ROADSignal подтверждено",
-        "declined": "Заявка отклонена",
-        "disabled": "Подписка отключена",
-        "enabled": "Подписка возобновлена",
-    }
-    return f"<b>{headings[action]}</b>\n\n{detail}", keyboard([status_button, home_button])
+        title, detail = {
+            "pending": ("Заявка отправлена", "Администратор рассмотрит её. Решение появится здесь."),
+            "disabled": ("Подписка отключена", "Возобновить её может администратор."),
+            "declined": ("Заявка отклонена", "Уточнить решение можно у администратора."),
+        }.get(status, ("Подключение к ROADSignal", "Отправьте /start, чтобы подать заявку."))
+    return f"<b>{title}</b>\n\n{detail}", None

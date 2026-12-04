@@ -20,6 +20,17 @@ class Recipient:
     request_notified_at: str | None
 
 
+@dataclass(frozen=True)
+class MessageEdit:
+    event_key: str
+    chat_id: int
+    message_id: int
+    message_kind: str
+    previous_status: str
+    event_status: str
+    event: dict
+
+
 RECIPIENT_FIELDS = """
     chat_id, CASE WHEN active = 1 THEN 'active' ELSE COALESCE(request_status, 'disabled') END AS status,
     display_name, requested_at, request_notified_at
@@ -85,14 +96,28 @@ class TelegramStore:
                 ("telegram_recipients", (
                     ("display_name", "TEXT"), ("requested_at", "TEXT"), ("request_notified_at", "TEXT"),
                     ("request_status", "TEXT CHECK (request_status IN ('pending', 'declined'))"),
+                    ("catchup_requested_at", "TEXT"), ("subscription_message_id", "INTEGER"),
                 )),
-                ("telegram_deliveries", (("sent_at", "TEXT"),)),
+                ("telegram_deliveries", (
+                    ("sent_at", "TEXT"),
+                    ("observed_only", "INTEGER NOT NULL DEFAULT 0 CHECK (observed_only IN (0, 1))"),
+                    ("message_id", "INTEGER"),
+                    ("message_kind", "TEXT CHECK (message_kind IN ('photo', 'text'))"),
+                    ("message_event_status", "TEXT CHECK (message_event_status IN ('ACTIVE', 'REMOVED'))"),
+                    ("message_edit_abandoned", "INTEGER NOT NULL DEFAULT 0 CHECK (message_edit_abandoned IN (0, 1))"),
+                )),
                 ("telegram_settings", (("live_restriction", "TEXT"),)),
             ):
                 columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
                 for name, definition in fields:
                     if name not in columns:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+                        if name == "catchup_requested_at":
+                            # Existing subscribers with an approved /start get one current overview.
+                            db.execute("""
+                                UPDATE telegram_recipients SET catchup_requested_at = ?
+                                WHERE active = 1 AND requested_at IS NOT NULL
+                            """, (utc_now(),))
             db.execute("""
                 UPDATE telegram_deliveries SET status = 'cancelled', last_error = 'non_live_event'
                 WHERE event_key NOT GLOB 'live:*' AND event_key NOT GLOB 'publication:*'
@@ -114,9 +139,11 @@ class TelegramStore:
     def add(self, chat_id: int):
         with self.connection() as db:
             db.execute("""
-                INSERT INTO telegram_recipients (chat_id, active) VALUES (?, 1)
-                ON CONFLICT (chat_id) DO UPDATE SET active = 1, request_status = NULL
-            """, (chat_id,))
+                INSERT INTO telegram_recipients (chat_id, active, catchup_requested_at) VALUES (?, 1, ?)
+                ON CONFLICT (chat_id) DO UPDATE SET active = 1, request_status = NULL,
+                    catchup_requested_at = CASE WHEN active = 0 THEN excluded.catchup_requested_at
+                                                ELSE catchup_requested_at END
+            """, (chat_id, utc_now()))
 
     def register_start(self, chat_id: int, display_name: str | None) -> Recipient:
         with self.connection() as db:
@@ -139,16 +166,30 @@ class TelegramStore:
     def decide_request(self, chat_id: int, *, approve: bool) -> bool:
         with self.connection() as db:
             return db.execute("""
-                UPDATE telegram_recipients SET active = ?, request_status = ?
+                UPDATE telegram_recipients SET active = ?, request_status = ?, catchup_requested_at = ?
                 WHERE chat_id = ? AND active = 0 AND request_status = 'pending'
-            """, (int(approve), None if approve else "declined", chat_id)).rowcount == 1
+            """, (int(approve), None if approve else "declined", utc_now() if approve else None, chat_id)).rowcount == 1
 
     def enable(self, chat_id: int) -> bool:
         with self.connection() as db:
             return db.execute("""
-                UPDATE telegram_recipients SET active = 1
+                UPDATE telegram_recipients SET active = 1, catchup_requested_at = ?
                 WHERE chat_id = ? AND active = 0 AND request_status IS NULL
-            """, (chat_id,)).rowcount == 1
+            """, (utc_now(), chat_id)).rowcount == 1
+
+    def subscription_message_id(self, chat_id: int) -> int | None:
+        with self.connection() as db:
+            row = db.execute("SELECT subscription_message_id FROM telegram_recipients WHERE chat_id = ?",
+                             (chat_id,)).fetchone()
+        return row[0] if row is not None else None
+
+    def set_subscription_message_id(self, chat_id: int, message_id: int) -> bool:
+        if type(message_id) is not int or message_id <= 0:
+            return False
+        with self.connection() as db:
+            return db.execute("""
+                UPDATE telegram_recipients SET subscription_message_id = ? WHERE chat_id = ?
+            """, (message_id, chat_id)).rowcount == 1
 
     def recipient(self, chat_id: int) -> Recipient | None:
         with self.connection() as db:
@@ -167,7 +208,8 @@ class TelegramStore:
     def disable(self, chat_id: int) -> bool:
         with self.connection() as db:
             changed = db.execute("""
-                UPDATE telegram_recipients SET active = 0 WHERE chat_id = ? AND active = 1
+                UPDATE telegram_recipients SET active = 0, catchup_requested_at = NULL
+                WHERE chat_id = ? AND active = 1
             """, (chat_id,)).rowcount
             db.execute("""
                 UPDATE telegram_deliveries SET status = 'cancelled'
@@ -239,6 +281,30 @@ class TelegramStore:
             is_live = metadata.fetchone() and db.execute("SELECT name FROM parser_source").fetchone() == ("yandex_live",)
             yield db if is_live else None
 
+    def _live_events(self, event_keys):
+        identifiers = list(dict.fromkeys(key[5:] for key in event_keys if key.startswith("live:")))
+        if not identifiers:
+            return {}
+        events = {}
+        with self._live_history() as db:
+            if db is None:
+                return events
+            columns = {row[1] for row in db.execute("PRAGMA table_info(parser_events)")}
+            removed_column = "removed_at" if "removed_at" in columns else "NULL"
+            for start in range(0, len(identifiers), 500):
+                chunk = identifiers[start:start + 500]
+                variables = ",".join("?" for _ in chunk)
+                rows = db.execute(f"""
+                    SELECT trfev, payload, status, {removed_column} FROM parser_events
+                    WHERE trfev IN ({variables})
+                """, chunk)
+                for identifier, payload, status, removed_at in rows:
+                    event_key = f"live:{identifier}"
+                    event = json.loads(payload)
+                    if is_live_alert(event_key, event):
+                        events[event_key] = dict(event, event_status=status, removed_at=removed_at)
+        return events
+
     def map_preview(self, identifier: str) -> bytes | None:
         try:
             with self._live_history() as db:
@@ -294,28 +360,74 @@ class TelegramStore:
                 """, (event_key, recipient_id, recipient_id))
         return bool(inserted)
 
-    def outstanding(self, include_failed: bool):
+    def has_pending_observed_catchup(self, *, exclude_recipient_id: int | None = None) -> bool:
+        with self.connection() as db:
+            return db.execute("""
+                SELECT 1 FROM telegram_recipients
+                WHERE active = 1 AND catchup_requested_at IS NOT NULL
+                    AND (? IS NULL OR chat_id <> ?)
+                LIMIT 1
+            """, (exclude_recipient_id, exclude_recipient_id)).fetchone() is not None
+
+    def enqueue_observed(self, identifiers, *, observed_at: str, exclude_recipient_id: int | None = None) -> int:
+        """Add current cards to chats awaiting catch-up, without replacing existing delivery records."""
+        identifiers = tuple(identifiers)
+        if not identifiers or not self.has_pending_observed_catchup(exclude_recipient_id=exclude_recipient_id):
+            return 0
+        events = self._live_events(f"live:{identifier}" for identifier in identifiers)
+        inserted = 0
+        with self.connection() as db:
+            for event_key, event in events.items():
+                if event.get("observed_at") != observed_at or event["event_status"] != "ACTIVE":
+                    continue
+                db.execute("""
+                    INSERT INTO telegram_events (event_key, payload) VALUES (?, ?)
+                    ON CONFLICT (event_key) DO NOTHING
+                """, (event_key, json.dumps(event, ensure_ascii=False)))
+                inserted += db.execute("""
+                    INSERT INTO telegram_deliveries (event_key, chat_id, status, observed_only)
+                    SELECT ?, chat_id, 'pending', 1 FROM telegram_recipients
+                    WHERE active = 1 AND julianday(catchup_requested_at) <= julianday(?)
+                        AND (? IS NULL OR chat_id <> ?)
+                    ON CONFLICT (event_key, chat_id) DO UPDATE SET status = 'pending', observed_only = 1
+                    WHERE telegram_deliveries.status = 'cancelled'
+                        AND telegram_deliveries.attempts = 0 AND telegram_deliveries.last_error IS NULL
+                """, (event_key, observed_at, exclude_recipient_id, exclude_recipient_id)).rowcount
+        return inserted
+
+    def finish_observed_catchup(self, observed_at: str, *, exclude_recipient_id: int | None = None):
+        with self.connection() as db:
+            db.execute("""
+                UPDATE telegram_recipients SET catchup_requested_at = NULL
+                WHERE active = 1 AND julianday(catchup_requested_at) <= julianday(?)
+                    AND (? IS NULL OR chat_id <> ?)
+            """, (observed_at, exclude_recipient_id, exclude_recipient_id))
+
+    def outstanding(self, include_failed: bool, *, observed_ids=()):
+        observed_keys = {f"live:{identifier}" for identifier in observed_ids}
         with self.connection() as db:
             rows = db.execute("""
-                SELECT d.event_key, d.chat_id, e.payload
+                SELECT d.event_key, d.chat_id, e.payload, d.observed_only
                 FROM telegram_deliveries AS d JOIN telegram_events AS e USING (event_key)
-                WHERE d.status = 'pending' OR (? AND d.status = 'failed' AND d.last_error IS NOT 'delivery_unconfirmed')
+                WHERE (d.status = 'pending' OR (? AND d.status = 'failed' AND d.last_error IS NOT 'delivery_unconfirmed'))
+                    AND (d.observed_only = 0 OR ?)
                 ORDER BY e.rowid, d.chat_id
-            """, (include_failed,)).fetchall()
-        if not rows:
-            return rows
-        with self._live_history() as history:
-            if history is None:
-                return rows
-            latest = {}
-            queued = {key: payload for key, _, payload in rows}
-            for key, payload in queued.items():
-                if not is_live_alert(key, json.loads(payload)):
+            """, (include_failed, bool(observed_keys))).fetchall()
+        rows = [row for row in rows if not row[3] or row[0] in observed_keys]
+        queued = {key: json.loads(payload) for key, _, payload, _ in rows}
+        latest = self._live_events(key for key, event in queued.items() if is_live_alert(key, event))
+        result = []
+        for key, chat_id, payload, observed_only in rows:
+            event = latest.get(key)
+            if observed_only:
+                # Catch-up requires a current parser record even when a chat has an outbox row.
+                if event is None:
                     continue
-                row = history.execute("SELECT payload FROM parser_events WHERE trfev = ?", (key[5:],)).fetchone()
-                if row is not None:
-                    latest[key] = row[0]
-        return [(key, chat_id, latest.get(key, payload)) for key, chat_id, payload in rows]
+                event = dict(event, current_delivery=True)
+            if event is not None:
+                payload = json.dumps(event, ensure_ascii=False)
+            result.append((key, chat_id, payload))
+        return result
 
     def has_unattempted_delivery(self, event_key: str, recipient_id: int | None) -> bool:
         with self.connection() as db:
@@ -342,10 +454,68 @@ class TelegramStore:
             """, {"event_key": event_key, "chat_id": chat_id, "single_attempt": single_attempt}).rowcount
         return changed == 1
 
-    def finish_attempt(self, event_key: str, chat_id: int, error: str | None, *, cancelled=False):
+    def finish_attempt(self, event_key: str, chat_id: int, error: str | None, *, cancelled=False,
+                       message_id: int | None = None, message_kind: str | None = None,
+                       event_status: str | None = None):
         status = "cancelled" if cancelled else "failed" if error else "sent"
+        if (status != "sent" or type(message_id) is not int or message_id <= 0
+                or message_kind not in ("photo", "text") or event_status not in ("ACTIVE", "REMOVED")):
+            message_id = message_kind = event_status = None
         with self.connection() as db:
             db.execute("""
-                UPDATE telegram_deliveries SET status = ?, last_error = ?, sent_at = ?
-                WHERE event_key = ? AND chat_id = ? AND status IN ('pending', 'failed')
-            """, (status, error, utc_now() if status == "sent" else None, event_key, chat_id))
+                UPDATE telegram_deliveries SET status = ?, last_error = ?, sent_at = ?,
+                    message_id = ?, message_kind = ?, message_event_status = ?
+                WHERE event_key = ? AND chat_id = ?
+                    AND (status IN ('pending', 'failed')
+                         OR (status = 'cancelled' AND last_error = 'delivery_unconfirmed' AND ? IS NOT NULL))
+            """, (status, error, utc_now() if status == "sent" else None,
+                  message_id, message_kind, event_status, event_key, chat_id, message_id))
+
+    def pending_message_edits(self, *, recipient_id: int | None = None) -> list[MessageEdit]:
+        with self.connection() as db:
+            rows = db.execute("""
+                SELECT d.event_key, d.chat_id, d.message_id, d.message_kind, d.message_event_status, d.observed_only
+                FROM telegram_deliveries AS d JOIN telegram_recipients AS r USING (chat_id)
+                WHERE d.status = 'sent' AND d.event_key GLOB 'live:*' AND d.message_id > 0
+                    AND d.message_kind IS NOT NULL AND d.message_event_status IS NOT NULL
+                    AND d.message_edit_abandoned = 0 AND r.active = 1
+                    AND (? IS NULL OR d.chat_id = ?)
+                ORDER BY d.sent_at, d.chat_id
+            """, (recipient_id, recipient_id)).fetchall()
+        latest = self._live_events(row[0] for row in rows)
+        edits = []
+        for key, chat_id, message_id, message_kind, previous_status, observed_only in rows:
+            event = latest.get(key)
+            if event is None or event["event_status"] == previous_status:
+                continue
+            edits.append(MessageEdit(key, chat_id, message_id, message_kind, previous_status,
+                                     event["event_status"], dict(event, current_delivery=bool(observed_only))))
+        return edits
+
+    def can_edit_message(self, edit: MessageEdit) -> bool:
+        event = self._live_events((edit.event_key,)).get(edit.event_key)
+        if event is None or event["event_status"] != edit.event_status:
+            return False
+        with self.connection() as db:
+            return db.execute("""
+                SELECT 1 FROM telegram_deliveries AS d JOIN telegram_recipients AS r USING (chat_id)
+                WHERE d.event_key = ? AND d.chat_id = ? AND d.message_id = ? AND d.message_kind = ?
+                    AND d.message_event_status = ? AND d.status = 'sent'
+                    AND d.message_edit_abandoned = 0 AND r.active = 1
+            """, (edit.event_key, edit.chat_id, edit.message_id,
+                  edit.message_kind, edit.previous_status)).fetchone() is not None
+
+    def finish_message_edit(self, edit: MessageEdit) -> bool:
+        return self._record_message_edit(edit, abandoned=False)
+
+    def abandon_message_edit(self, edit: MessageEdit) -> bool:
+        return self._record_message_edit(edit, abandoned=True)
+
+    def _record_message_edit(self, edit: MessageEdit, *, abandoned: bool) -> bool:
+        with self.connection() as db:
+            return db.execute("""
+                UPDATE telegram_deliveries SET message_event_status = ?, message_edit_abandoned = ?
+                WHERE event_key = ? AND chat_id = ? AND message_id = ? AND message_kind = ?
+                    AND message_event_status = ? AND status = 'sent' AND message_edit_abandoned = 0
+            """, (edit.previous_status if abandoned else edit.event_status, int(abandoned), edit.event_key,
+                  edit.chat_id, edit.message_id, edit.message_kind, edit.previous_status)).rowcount == 1
