@@ -214,7 +214,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                                      identifier, generation.isoformat(), empty_overview)
                     else:
                         state.absent.clear()
-                source.update_removal_recheck(bool(state.absent), generation is not None, removed=bool(removed_ids))
+                source.update_removal_recheck(len(state.absent), generation is not None)
             if output_directory is not None and cycle <= diagnostic_limit:
                 timings.measure("diagnostics", diagnostics, output_directory, cycle, source.snapshot, source.candidates)
             ms = timings.report()

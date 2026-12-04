@@ -842,6 +842,7 @@ class YandexMapsSource:
         self.road_event_batch = None
         self.removal_recheck_at = None
         self.removal_rechecks = 0
+        self.removal_recheck_limit = 0
         self.osm_roads = None
         if profile.osm_roads is not None:
             try:
@@ -1164,14 +1165,17 @@ class YandexMapsSource:
                         return controller.capture(current, self.timings, current_view=True)
         return controller.capture(camera, self.timings)
 
-    def update_removal_recheck(self, has_pending_absence, fresh_overview, *, removed):
-        if removed:
-            self.removal_rechecks = 0
-        if not has_pending_absence:
+    def update_removal_recheck(self, pending_absences, fresh_overview):
+        if not pending_absences:
             self.removal_recheck_at = None
             self.removal_rechecks = 0
-        elif (self.profile.overview is not None and fresh_overview and self.removal_recheck_at is None
-                and self.removal_rechecks < self.profile.removal_observations - 1):
+            self.removal_recheck_limit = 0
+            return
+        # One direct link can be verified per new version after building the first absence series.
+        self.removal_recheck_limit = max(self.removal_recheck_limit,
+                                         self.profile.removal_observations - 2 + pending_absences)
+        if (self.profile.overview is not None and fresh_overview and self.removal_recheck_at is None
+                and self.removal_rechecks < self.removal_recheck_limit):
             self.removal_recheck_at = time.monotonic() + ROAD_EVENT_RECHECK_SECONDS
 
     def decode_overview(self, overview):
@@ -1299,6 +1303,7 @@ class YandexMapsSource:
             "ll": f"{longitude:.8f},{latitude:.8f}", "z": int(camera.zoom), "trfev": identifier,
         }), fragment="").geturl()
         confirmed = False
+        reason = "unverified_view"
         try:
             adapter.require_event_access()
             adapter.target = camera
@@ -1313,29 +1318,38 @@ class YandexMapsSource:
                 current_id = trfev_from_url(page.url)
                 card_visible = bool(page.locator(BALLOON).filter(visible=True).count())
                 if current_id == identifier and card_visible:
+                    reason = "card_open"
                     break
                 coverage = adapter.road_event_tiles.inspect(required)
                 view = None
-                if (not current_id and is_krasnodar_traffic_page(current)
-                        and current.hostname == parts.hostname and matches_camera(camera_from_url(page.url), camera)
-                        and not card_visible and coverage.version is not None and coverage.revision is not None):
+                if current_id or card_visible or not is_krasnodar_traffic_page(current):
+                    reason = "card_link_not_cleared"
+                elif current.hostname != parts.hostname or not matches_camera(camera_from_url(page.url), camera):
+                    reason = "view_changed"
+                elif coverage.version is None or coverage.revision is None:
+                    reason = "layer_incomplete"
+                else:
+                    reason = "layer_not_fresh"
                     with suppress(ValueError):
                         refreshed = datetime.strptime(coverage.version, "%Y.%m.%d.%H.%M.%S").replace(tzinfo=timezone.utc)
                         if generation <= refreshed <= datetime.now(timezone.utc):
                             view = current.geturl(), coverage.revision, coverage.version
+                            reason = "view_unstable"
                 now = time.monotonic()
                 if view is None or view != last_view:
                     last_view, since = view, now
                 elif now - since >= ROAD_EVENT_LINK_SETTLE_SECONDS:
                     confirmed = True
+                    reason = "card_removed"
                     break
                 page.wait_for_timeout(250)
         except PlaywrightError:
+            reason = "browser_read_failed"
             adapter.check_access(page)
         finally:
             if not adapter.blocked:
                 self.restore_overview(self.snapshot)
-        LOG.info("marker_removal_public_link trfev=%s confirmed=%s", identifier, confirmed)
+        LOG.info("marker_removal_public_link trfev=%s confirmed=%s reason=%s", identifier, confirmed, reason)
         return confirmed
 
     def select_candidates(self, hits, image, retry_details, *, force_reobserve=False):
