@@ -31,7 +31,9 @@ from .live_profile import PUBLIC_MAP_HOSTS, ROUTES, Camera, LivePermit, is_krasn
 CARD_ERROR = {"status": "card_error", "trfev": None, "card": None}
 ACCESS_STATUSES = {401, 403, 407, 429, 451}
 CHALLENGE_PATHS = {"captcha", "showcaptcha", "checkcaptcha"}
-SOURCE_DOMAINS = PUBLIC_MAP_HOSTS | {"yandex.net", "yastatic.net"}
+PAGE_CHECK_REDIRECT_HOST = "yandex.com.tr"
+PAGE_CHECK_REGIONAL_ROUTE = "/maps/35/krasnodar/trafik"
+SOURCE_DOMAINS = PUBLIC_MAP_HOSTS | {PAGE_CHECK_REDIRECT_HOST, "yandex.net", "yastatic.net"}
 LOG = logging.getLogger(__name__)
 
 
@@ -47,7 +49,8 @@ def is_main_document(request):
 def network_location(url):
     parts = urlsplit(url)
     path = parts.path.rstrip("/")
-    return {"host": parts.hostname, "map_path": path if path in ROUTES else None}
+    known_path = path in ROUTES or path == PAGE_CHECK_REGIONAL_ROUTE
+    return {"host": parts.hostname, "map_path": path if known_path else None}
 
 
 def camera_from_url(url):
@@ -202,7 +205,14 @@ class YandexMapAdapter:
         return None
 
     def allowed_page(self, url):
-        return is_krasnodar_traffic_page(urlsplit(url)) or self.marker_place_point(url) is not None
+        parts = urlsplit(url)
+        if is_krasnodar_traffic_page(parts) or self.marker_place_point(url) is not None:
+            return True
+        # The page check may follow the official regional redirect and its localized route.
+        regional_routes = {urlsplit(self.profile.url).path.rstrip("/"), PAGE_CHECK_REGIONAL_ROUTE}
+        return (self.permit is not None and self.permit.view_only and parts.scheme == "https"
+                and parts.netloc == PAGE_CHECK_REDIRECT_HOST
+                and parts.path.rstrip("/") in regional_routes)
 
     def halt(self, reason, *, access_restriction=None):
         if not self.blocked:
@@ -291,10 +301,10 @@ class YandexMapAdapter:
 
     def check_access(self, page):
         self.check_halted()
+        self.guard_navigation(page.url, True)
+        self.check_halted()
         selector = self.profile.blocked_selector
-        if not self.allowed_page(page.url):
-            self.halt("Карта перенаправила страницу за пределы разрешённого адреса.")
-        elif selector and page.locator(selector).filter(visible=True).count():
+        if selector and page.locator(selector).filter(visible=True).count():
             self.halt("Карта показала CAPTCHA или другое явное ограничение.",
                       access_restriction="Явное ограничение на странице")
         self.check_halted()
