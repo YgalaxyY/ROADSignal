@@ -37,6 +37,7 @@ from .yandex import YandexMapAdapter, YandexMapsSource
 
 
 DEFAULT_TEMPLATE = ROOT / "artifacts" / "stand" / "recording" / "template-light.png"
+LOG = logging.getLogger(__name__)
 
 
 def emit(record):
@@ -174,6 +175,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             removed_ids = []
             road_event_layer = None
             if isinstance(source, YandexMapsSource):
+                accepted_new_generation = False
                 road_event_layer = source.road_event_layer
                 generation = source.road_event_generation
                 complete_read = (bounds is None and status in ("empty", "events") and snapshot.application_ready is True
@@ -193,8 +195,13 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                                                                     generation=generation,
                                                                     absence_visible=source.absence_visible),
                         )
+                        accepted_new_generation = True
+                        for identifier, count in state.absent.items():
+                            LOG.info("live_marker_absence_confirmed trfev=%s generation=%s observations=%d/%d",
+                                     identifier, generation.isoformat(), count, source.profile.removal_observations)
                     else:
                         state.absent.clear()
+                source.update_removal_recheck(bool(state.absent), accepted_new_generation)
             if output_directory is not None and cycle <= diagnostic_limit:
                 timings.measure("diagnostics", diagnostics, output_directory, cycle, source.snapshot, source.candidates)
             ms = timings.report()

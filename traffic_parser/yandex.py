@@ -56,6 +56,7 @@ OVERVIEW_FOCUS_TOLERANCE_CSS = 6
 ROAD_EVENT_RENDER_SETTLE_SECONDS = 1
 ROAD_EVENT_LOAD_WAIT_SECONDS = 8
 ROAD_EVENT_MAX_AGE = timedelta(minutes=10)
+ROAD_EVENT_RECHECK_SECONDS = 75
 
 
 @dataclass(frozen=True)
@@ -837,6 +838,8 @@ class YandexMapsSource:
         self.road_event_layer = None
         self.road_event_generation = None
         self.road_event_batch = None
+        self.removal_recheck_at = None
+        self.removal_rechecks = 0
         self.osm_roads = None
         if profile.osm_roads is not None:
             try:
@@ -1123,6 +1126,13 @@ class YandexMapsSource:
 
     def capture_overview(self, camera, previous):
         controller = self.controller
+        if (self.removal_recheck_at is not None and time.monotonic() >= self.removal_recheck_at
+                and previous is not None and previous.available and controller.camera_matches(previous)):
+            self.removal_rechecks += 1
+            self.removal_recheck_at = None
+            LOG.info("overview_reopen_for_removal_confirmation attempt=%d", self.removal_rechecks)
+            controller.adapter.navigate(controller.page, controller.page.reload)
+            return controller.capture(previous.view, self.timings, current_view=True)
         if self.profile.overview is not None and previous and previous.available:
             with suppress(PlaywrightError):
                 # A measured round trip can leave the camera a few pixels from the nominal center.
@@ -1151,6 +1161,14 @@ class YandexMapsSource:
                     if current is not None:
                         return controller.capture(current, self.timings, current_view=True)
         return controller.capture(camera, self.timings)
+
+    def update_removal_recheck(self, has_pending_absence, accepted_new_generation):
+        if not has_pending_absence:
+            self.removal_recheck_at = None
+            self.removal_rechecks = 0
+        elif (self.profile.overview is not None and accepted_new_generation
+                and self.removal_rechecks < self.profile.removal_observations - 1):
+            self.removal_recheck_at = time.monotonic() + ROAD_EVENT_RECHECK_SECONDS
 
     def decode_overview(self, overview):
         if not overview.available:
