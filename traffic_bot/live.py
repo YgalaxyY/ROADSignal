@@ -176,9 +176,13 @@ class LiveMonitor:
                 if browser_started is not None:
                     loop.call_soon_threadsafe(browser_started.set_result, None)
                 source = YandexMapsSource(ctl, self.profile, card_timeout_ms=2000)
-                summary = run(source, self.detector, self.cycle_config, store.live_parser_path, output=publish,
-                              stop_event=self.stop_event, quiet_first_pass=self.quiet_first_pass,
-                              on_reobserved=verify_repeat if self.single_event_pilot else None)
+                try:
+                    summary = run(source, self.detector, self.cycle_config, store.live_parser_path, output=publish,
+                                  stop_event=self.stop_event, quiet_first_pass=self.quiet_first_pass,
+                                  on_reobserved=verify_repeat if self.single_event_pilot else None)
+                finally:
+                    if adapter.access_restriction is not None:
+                        store.set_live_restriction(adapter.access_restriction)
             stop_reason = summary.get("stop_reason")
             pilot_completed = summary.get("cycles") == 2 and not stop_reason and not self.stop_event.is_set()
             if stop_reason:
@@ -189,8 +193,6 @@ class LiveMonitor:
                 stop_reason = "остановка" if self.stop_event.is_set() else "лимит циклов"
         except SourceHalted as error:
             restriction = adapter.http_restriction
-            if adapter.access_restriction is not None:
-                store.set_live_restriction(adapter.access_restriction)
             stop_reason = "ограничение HTTP" if restriction else "защитная остановка"
             LOG.error("LIVE остановлен · %s", error)
             if restriction:

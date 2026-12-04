@@ -28,6 +28,9 @@ class CardReply(TypedDict):
     card: dict | None
     event_url: NotRequired[str | None]
     verified_window_bounds: NotRequired[dict | None]
+    map_observation: NotRequired[dict]
+    view_invalidated: NotRequired[bool]
+    halt_after_record: NotRequired[SourceHalted]
 
 
 CardReader = Callable[[int, int], CardReply]
@@ -142,19 +145,24 @@ class Processor:
         if frame.image is None:
             LOG.warning("frame_unavailable", extra={"fields": fields})
         for hit in hits:
+            halt_after_record = None
             try:
                 response = frame.read_card(hit.x, hit.y)
+                halt_after_record = response.get("halt_after_record")
                 if response["status"] == "card_error":
                     raise ValueError("Карточка недоступна.")
                 if response["status"] != "ok":
                     continue
                 event = self.measure(
                     "normalize", normalize_event, response,
-                    lambda: frame.locate_pixel(hit.x, hit.y) if frame.locate_pixel else None,
+                    lambda: frame.locate_pixel(hit.x, hit.y)
+                    if frame.locate_pixel and not response.get("view_invalidated") else None,
                 )
             except SourceHalted:
                 raise
             except Exception as error:
+                if halt_after_record is not None:
+                    raise halt_after_record from error
                 result["read_errors"] += 1
                 LOG.warning("card_read_failed", extra={"fields": {
                     **fields, "x": hit.x, "y": hit.y, "error_type": type(error).__name__,
@@ -162,13 +170,24 @@ class Processor:
                 continue
             location = event["location"]
             if self.bounds is not None and (location is None or not self.bounds.contains(location["coordinates"])):
+                if halt_after_record is not None:
+                    raise halt_after_record
                 continue
             if frame.observation is not None:
                 event.update(frame.observation, confirmed=True, source=frame.source,
                              event_url=response.get("event_url"))
                 if "verified_window_bounds" in response:
                     event["verified_window_bounds"] = response["verified_window_bounds"]
-            new = self.state.register(event)
+                if "map_observation" in response:
+                    event["map_observation"] = response["map_observation"]
+            try:
+                new = self.state.register(event)
+            except Exception as error:
+                if halt_after_record is not None:
+                    raise halt_after_record from error
+                raise
+            if halt_after_record is not None:
+                raise halt_after_record
             result["events"].append({**event, "new": new})
             if new is False:
                 result["duplicates"].append(event["trfev"])

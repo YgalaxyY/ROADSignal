@@ -4,6 +4,7 @@ import logging
 import math
 import time
 from collections import deque
+from contextlib import suppress
 from dataclasses import asdict, replace
 from email.utils import parsedate_to_datetime
 from itertools import cycle
@@ -14,7 +15,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from experiments.traffic_canvas.core import Frame, SourceHalted
 from experiments.traffic_canvas.coverage import coverage_plan
-from experiments.traffic_canvas.probe import BALLOON, FIELD, decode_image, parse_card, trfev_from_url
+from experiments.traffic_canvas.probe import ACCIDENT_TITLES, BALLOON, FIELD, decode_image, parse_card_fields, trfev_from_url
 
 from .browser import Measurements, NavigationHTTPError, click_point, network_error_code
 from .live_profile import PUBLIC_MAP_HOSTS, ROUTES, Camera, LivePermit, is_krasnodar_traffic_page
@@ -83,30 +84,51 @@ class FreshCardReader:
         reply = CARD_ERROR
         try:
             click()
-            balloon = page.locator(BALLOON)
-            balloon.locator(FIELD + "title").wait_for(state="visible", timeout=timeout_ms)
             self.check_access(page)
-            card = parse_card(balloon, timeout_ms, include_source=False)
+            # The card can disappear between browser calls. Read its fields and URL in one DOM task.
+            observation = page.wait_for_function(r"""({selector, prefix, titles, previous}) => {
+                const visible = [...document.querySelectorAll(selector)].filter(element => {
+                    const rect = element.getBoundingClientRect();
+                    return rect.width && rect.height && getComputedStyle(element).visibility === 'visible';
+                });
+                if (visible.length !== 1) return null;
+                const field = suffix => visible[0].querySelector(prefix + suffix)?.innerText ?? null;
+                const title = field('title')?.trim().replace(/\s+/g, ' ');
+                if (!title) return null;
+                const url = new URL(location.href);
+                if (titles.includes(title.toLowerCase())) {
+                    const ids = url.searchParams.getAll('trfev');
+                    if (ids.length !== 1 || !ids[0].trim() || ids[0].trim() === previous) return null;
+                }
+                return {url: url.href, fields: {title, description: field('description'),
+                    shown_time: field('time'), address: field('address')}};
+            }""", arg={"selector": BALLOON.removesuffix(":visible"), "prefix": FIELD,
+                       "titles": sorted(ACCIDENT_TITLES), "previous": previous}, timeout=timeout_ms)
+            try:
+                captured = observation.json_value()
+            finally:
+                with suppress(PlaywrightError):
+                    observation.dispose()
+            card = parse_card_fields(captured["fields"])
+            url = captured["url"]
+            identifier = trfev_from_url(url)
             if card is None:
                 reply = {"status": "not_accident", "trfev": None, "card": None}
-            else:
-                page.wait_for_function("""previous => {
-                    const ids = new URL(location.href).searchParams.getAll('trfev');
-                    return ids.length === 1 && ids[0].trim() && ids[0] !== previous;
-                }""", arg=previous, timeout=timeout_ms)
-                url = page.url
-                identifier = trfev_from_url(url)
-                # Read after the URL settles and reject a second replacement during extraction.
-                card = parse_card(balloon, timeout_ms, include_source=False)
-                self.check_access(page)
-                if identifier and card and identifier == trfev_from_url(page.url) and balloon.count() == 1:
-                    reply = {"status": "ok", "trfev": identifier, "card": asdict(card), "event_url": url}
+            elif identifier and identifier != previous and is_krasnodar_traffic_page(urlsplit(url)):
+                reply = {"status": "ok", "trfev": identifier, "card": asdict(card), "event_url": url}
         except SourceHalted:
             raise
         except (PlaywrightTimeout, ValueError):
             pass
         finally:
-            self.clear(page, timeout_ms)
+            try:
+                self.clear(page, timeout_ms)
+            except (SourceHalted, PlaywrightError) as error:
+                if reply["status"] != "ok":
+                    raise
+                reply["view_invalidated"] = True
+                if isinstance(error, SourceHalted):
+                    reply["halt_after_record"] = error
         return reply
 
 
@@ -506,10 +528,26 @@ class YandexMapsSource:
             # A late DOM response from this click must not be reused for the next candidate.
             self.controller.reload_required = True
             return reply
-        if not self.controller.camera_matches(overview):
-            # An automatic map pan invalidates all other positions from this snapshot.
+        if reply["status"] == "ok":
+            reply["map_observation"] = {
+                "marker_css": {"x": x, "y": y},
+                "center": overview.camera["center"], "zoom": overview.camera["zoom"],
+                "capture_box_css": overview.camera["capture_box_css"],
+            }
+        try:
+            same_view = not reply.get("view_invalidated") and self.controller.camera_matches(overview)
+        except (SourceHalted, PlaywrightError) as error:
+            if reply["status"] != "ok":
+                raise
+            same_view = False
+            if isinstance(error, SourceHalted):
+                reply["halt_after_record"] = error
+        if not same_view:
+            # The verified card is still evidence, but the old view no longer supports a location estimate.
             self.controller.reload_required = True
-            return CARD_ERROR
+            if reply["status"] != "ok":
+                return CARD_ERROR
+            return {**reply, "view_invalidated": True, "verified_window_bounds": None}
         if (reply["status"] != "ok" or self.detail_detector is None or self.profile.detail_zoom is None
                 or reply["card"].get("coordinates")):
             return reply
@@ -517,7 +555,14 @@ class YandexMapsSource:
         if point is None:
             return reply
         self.detail_checks += 1
-        return self.timings.measure("detail", self.read_detail, overview, point, reply)
+        try:
+            detailed = self.timings.measure("detail", self.read_detail, overview, point, reply)
+        except (SourceHalted, PlaywrightError) as error:
+            self.controller.reload_required = True
+            if isinstance(error, SourceHalted):
+                reply["halt_after_record"] = error
+            return reply
+        return {**detailed, "map_observation": reply["map_observation"]}
 
     def read_detail(self, overview, point, original):
         coords = point.coordinates
@@ -531,11 +576,14 @@ class YandexMapsSource:
                 hits = [hit for hit in self.detail_detector(image) if math.hypot(hit.x - cx, hit.y - cy) <= 24]
                 if len(hits) == 1 and self.controller.camera_matches(detail):
                     reply = self.controller.read_card(hits[0].x, hits[0].y, self.card_timeout_ms, snapshot=detail)
+                    halt_after_record = reply.get("halt_after_record")
                     if (reply["status"] == "ok" and reply["trfev"] == original["trfev"]
-                            and self.controller.camera_matches(detail)):
+                            and (halt_after_record is not None or self.controller.camera_matches(detail))):
                         improved = {**reply, "card": original["card"] | {
                             key: value for key, value in reply["card"].items() if value is not None
                         }}
+                    if halt_after_record is not None:
+                        return {**improved, "halt_after_record": halt_after_record}
         except SourceHalted:
             raise
         except (PlaywrightError, ValueError):
