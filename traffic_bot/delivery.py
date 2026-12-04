@@ -169,7 +169,7 @@ async def send_map_preview(bot, chat_id, map_preview, content):
     caption, keyboard = content
     return await bot.send_photo(
         chat_id=chat_id, photo=InputFile(map_preview, filename="road-incident.jpg"),
-        caption=caption, reply_markup=keyboard, parse_mode=ParseMode.HTML,
+        caption=caption, reply_markup=keyboard, parse_mode=ParseMode.HTML, protect_content=True,
     )
 
 
@@ -182,7 +182,7 @@ async def send_notification(bot, chat_id, event, *, map_preview: bytes | None = 
     text, keyboard = notification(event)
     return await bot.send_message(
         chat_id=chat_id, text=text, reply_markup=keyboard, parse_mode=ParseMode.HTML,
-        link_preview_options=LinkPreviewOptions(is_disabled=True),
+        link_preview_options=LinkPreviewOptions(is_disabled=True), protect_content=True,
     )
 
 
@@ -337,11 +337,13 @@ class Delivery:
                     else:
                         self.store.finish_attempt(event_key, chat_id, None)
                     if early:
-                        LOG.info("telegram_live_initial_sent event_key=%s message_id=%d confirmed_at=%s",
-                                 event_key, message.message_id, event.get("confirmed_at"))
+                        LOG.info("telegram_live_initial_sent event_key=%s message_id=%d confirmed_at=%s protected=%s",
+                                 event_key, message.message_id, event.get("confirmed_at"),
+                                 getattr(message, "has_protected_content", None))
                     elif strict_photo:
                         action = "telegram_photo_pilot_sent" if require_photo else "telegram_live_photo_sent"
-                        LOG.info("%s event_key=%s message_id=%d", action, event_key, message.message_id)
+                        LOG.info("%s event_key=%s message_id=%d protected=%s", action, event_key, message.message_id,
+                                 getattr(message, "has_protected_content", None))
                     sent += 1
         return sent, failed
 
@@ -364,6 +366,7 @@ class Delivery:
                 if photo is None and not changed_status:
                     continue
                 common = {"chat_id": edit.chat_id, "message_id": edit.message_id}
+                protected = None
                 try:
                     if photo is not None:
                         caption, keyboard = photo_caption(event)
@@ -373,6 +376,7 @@ class Delivery:
                         if (getattr(message, "message_id", None) != edit.message_id
                                 or not getattr(message, "photo", None)):
                             raise TelegramError("Telegram did not return the original message with a photo")
+                        protected = getattr(message, "has_protected_content", None)
                     elif edit.message_kind == "photo":
                         content = photo_caption(event)
                         if content is None:
@@ -406,7 +410,8 @@ class Delivery:
                     continue
                 updated += 1
                 if photo is not None:
-                    LOG.info("telegram_live_details_added event_key=%s message_id=%d", edit.event_key, edit.message_id)
+                    LOG.info("telegram_live_details_added event_key=%s message_id=%d protected=%s",
+                             edit.event_key, edit.message_id, protected)
                 if changed_status:
                     LOG.info("telegram_live_status_updated event_key=%s state=%s message_id=%d",
                              edit.event_key, edit.event_status, edit.message_id)

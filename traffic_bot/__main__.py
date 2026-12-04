@@ -271,8 +271,7 @@ def main():
                 else:
                     builder.post_init(handlers.recover_pending)
             app = builder.build()
-            error_handler = partial(log_update_error, recipient_id=admin_id) if args.owner_only else log_update_error
-            app.add_error_handler(error_handler)
+            app.add_error_handler(partial(log_update_error, recipient_id=admin_id))
             if args.identify:
                 app.add_handler(CommandHandler("start", show_id, filters=filters.UpdateType.MESSAGE))
             else:

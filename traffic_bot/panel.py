@@ -11,7 +11,8 @@ from .ui import (
 
 
 LOG = logging.getLogger(__name__)
-RECIPIENT_GROUPS = {"active": "Активные", "pending": "Запросы", "disabled": "Отключённые"}
+RECIPIENT_GROUPS = {"active": "Активные", "invited": "Приглашённые", "pending": "Прежние запросы",
+                    "disabled": "Отключённые"}
 SYSTEM_VIEWS = {"home", "status", "sources", "settings", "stats", "diagnostics"}
 
 
@@ -136,7 +137,9 @@ def recipients_view(store, group, page):
     recipients = store.recipients(group, page * PAGE_SIZE, PAGE_SIZE + 1)
     title = f"<b>Получатели</b> · {RECIPIENT_GROUPS[group]}"
     lines = [title, "", "Выберите получателя." if recipients else "В этом списке пока никого нет."]
-    rows = [[button(label, f"recipients:{key}:0") for key, label in RECIPIENT_GROUPS.items()]]
+    tabs = [button(label, f"recipients:{key}:0") for key, label in RECIPIENT_GROUPS.items()]
+    rows = [tabs[:2], tabs[2:]]
+    lines.append("Добавить получателя · <code>/add Telegram_ID</code>")
     for record in recipients[:PAGE_SIZE]:
         name = short_text(record.display_name, 32) or f"ID {record.chat_id}"
         rows.append([button(name, f"recipient:{record.chat_id}")])
@@ -144,31 +147,34 @@ def recipients_view(store, group, page):
     return "\n".join(lines), keyboard(*rows, [back()])
 
 
-def recipient_view(record, *, confirm=False, note=None, request=False):
+def recipient_view(record, *, confirm=False, note=None):
     if record is None:
         return "<b>Получатели</b>\n\nЗапись не найдена.", keyboard([back("recipients")])
     status = record.status
     identifier = record.chat_id
     name = field(record.display_name, 100) or "Имя не указано"
-    heading = (["<b>Новый запрос на подключение к ROADSignal</b>", "", f"Имя · {name}"]
-               if request else [f"<b>{name}</b>", ""])
-    lines = [*heading, SUBSCRIPTION[status], f"Telegram ID · <code>{identifier}</code>"]
+    lines = [f"<b>{name}</b>", "", SUBSCRIPTION[status], f"Telegram ID · <code>{identifier}</code>"]
     if requested := display_time(record.requested_at, date=True):
-        lines.append(f"Время запроса · {requested}")
+        lines.append(f"Первое обращение · {requested}")
     rows = []
     if status == "pending":
         rows.append([button("✅ Одобрить", f"approve:{identifier}"), button("❌ Отклонить", f"decline:{identifier}")])
-    elif status == "active" and confirm:
-        lines.extend(("", "Отключить получателя? Его ожидающие отправки будут отменены."))
-        rows.append([button("Подтвердить отключение", f"disable_confirm:{identifier}")])
-    elif status == "active":
-        rows.append([button("Отключить", f"disable:{identifier}")])
+    elif status in ("active", "invited"):
+        if status == "invited":
+            action, prompt = "Отозвать приглашение", "Отозвать приглашение для этого Telegram ID?"
+        else:
+            action, prompt = "Отключить", "Отключить получателя? Его ожидающие отправки будут отменены."
+        if confirm:
+            lines.extend(("", prompt))
+            rows.append([button("Подтвердить", f"disable_confirm:{identifier}")])
+        else:
+            rows.append([button(action, f"disable:{identifier}")])
     elif status == "disabled":
         rows.append([button("Включить подписку", f"enable:{identifier}")])
     if note:
         lines.extend(("", note))
     group = status if status in RECIPIENT_GROUPS else "pending"
-    previous = f"recipient:{identifier}" if confirm and status == "active" else f"recipients:{group}:0"
+    previous = f"recipient:{identifier}" if confirm and status in ("active", "invited") else f"recipients:{group}:0"
     return "\n".join(lines), keyboard(*rows, [back(previous)])
 
 
