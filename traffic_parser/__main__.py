@@ -196,7 +196,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                                                                     evidence_bounds, source.profile.removal_observations,
                                                                     generation=generation,
                                                                     absence_visible=lambda event: source.absence_visible(
-                                                                        event, controls)),
+                                                                        event, controls),
+                                                                    confirm_removal=source.confirm_removal_link),
                         )
                         accepted_new_generation = True
                         for identifier, count in state.absent.items():

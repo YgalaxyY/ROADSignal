@@ -20,7 +20,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeout
 from experiments.traffic_canvas.core import (
     MAX_MAP_PREVIEW_BYTES, Frame, LocationLookupHalted, MarkerDetails, SourceHalted,
 )
-from experiments.traffic_canvas.coverage import coverage_plan, project, unproject
+from experiments.traffic_canvas.coverage import Bounds, coverage_plan, project, unproject
 from experiments.traffic_canvas.probe import (
     ACCIDENT_TITLES, BALLOON, FIELD, Coordinates, Location, decode_image, parse_card_fields, trfev_from_url,
 )
@@ -1272,6 +1272,58 @@ class YandexMapsSource:
                 and any(math.hypot(control["x"] - x, control["y"] - y) <= ROAD_EVENT_CONTROL_RADIUS_CSS
                         for control in controls)
                 and all(math.hypot(hit.x - x, hit.y - y) >= margin for hit in self.candidates))
+
+    def confirm_removal_link(self, event, generation):
+        """Corroborate visual absence through the same public link the recipient gets."""
+        identifier = event["trfev"]
+        parts = urlsplit(event.get("event_url") or "")
+        if not is_krasnodar_traffic_page(parts) or trfev_from_url(parts.geturl()) != identifier:
+            return False
+        location = event["location"]
+        point = location["coordinates"]
+        latitude, longitude = point["latitude"], point["longitude"]
+        radius = max(100, location.get("accuracy_m") or 0)
+        lat_margin = radius / 110_000
+        lon_margin = lat_margin / math.cos(math.radians(latitude))
+        camera = Camera(latitude, longitude, max(14, int(self.snapshot.view.zoom)))
+        required = tiles_covering(Bounds(longitude - lon_margin, latitude - lat_margin,
+                                        longitude + lon_margin, latitude + lat_margin), int(camera.zoom))
+        if not required:
+            return False
+        controller = self.controller
+        adapter, page = controller.adapter, controller.page
+        url = parts._replace(query=urlencode({
+            "ll": f"{longitude:.8f},{latitude:.8f}", "z": int(camera.zoom), "trfev": identifier,
+        }), fragment="").geturl()
+        confirmed = False
+        try:
+            adapter.require_event_access()
+            adapter.target = camera
+            adapter.navigate(page, page.goto, url)
+            adapter.wait_ready(page, controller.timeout_ms)
+            deadline = time.monotonic() + ROAD_EVENT_LOAD_WAIT_SECONDS
+            while time.monotonic() < deadline:
+                adapter.check_access(page)
+                current = urlsplit(page.url)
+                coverage = adapter.road_event_tiles.inspect(required)
+                if (not trfev_from_url(page.url) and is_krasnodar_traffic_page(current)
+                        and current.hostname == parts.hostname and matches_camera(camera_from_url(page.url), camera)
+                        and not page.locator(BALLOON).filter(visible=True).count()
+                        and coverage.version is not None and coverage.finished_at is not None
+                        and time.monotonic() - coverage.finished_at >= ROAD_EVENT_RENDER_SETTLE_SECONDS):
+                    with suppress(ValueError):
+                        refreshed = datetime.strptime(coverage.version, "%Y.%m.%d.%H.%M.%S").replace(tzinfo=timezone.utc)
+                        confirmed = generation <= refreshed <= datetime.now(timezone.utc)
+                    if confirmed:
+                        break
+                page.wait_for_timeout(250)
+        except PlaywrightError:
+            adapter.check_access(page)
+        finally:
+            if not adapter.blocked:
+                self.restore_overview(self.snapshot)
+        LOG.info("marker_removal_public_link trfev=%s confirmed=%s", identifier, confirmed)
+        return confirmed
 
     def select_candidates(self, hits, image, retry_details, *, force_reobserve=False):
         if self.profile.overview is None:

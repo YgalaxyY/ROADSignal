@@ -171,7 +171,7 @@ class ParserState(SQLiteState):
                 and bounds.west + longitude_margin <= longitude <= bounds.east - longitude_margin)
 
     def record_presence(self, area_id, observed_at, observed_ids, bounds, removal_observations, *,
-                        generation=None, absence_visible=None):
+                        generation=None, absence_visible=None, confirm_removal=None):
         """Track absence only across fresh, complete observations of the same verified area."""
         if bounds is None or not isinstance(observed_at, str):
             self.absent.clear()
@@ -199,8 +199,11 @@ class ParserState(SQLiteState):
 
         absent = {}
         removed = []
-        with self.database:
-            rows = self.database.execute("SELECT trfev, payload FROM parser_events WHERE status = 'ACTIVE'").fetchall()
+        rows = self.database.execute("""
+            SELECT trfev, payload FROM parser_events WHERE status = 'ACTIVE' ORDER BY first_seen_at, trfev
+        """).fetchall()
+        link_checked = False
+        try:
             for identifier, payload in rows:
                 if identifier in observed_ids:
                     continue
@@ -221,14 +224,23 @@ class ParserState(SQLiteState):
                 if missed < removal_observations:
                     absent[identifier] = missed
                     continue
+                if confirm_removal is not None:
+                    if link_checked:
+                        absent[identifier] = removal_observations - 1
+                        continue
+                    link_checked = True
+                    if not confirm_removal(event, generation):
+                        continue
                 event.update(status="REMOVED", removed_at=observed_at)
-                changed = self.database.execute("""
-                    UPDATE parser_events SET status = 'REMOVED', removed_at = ?, payload = ?
-                    WHERE trfev = ? AND status = 'ACTIVE'
-                """, (observed_at, json.dumps(event, ensure_ascii=False), identifier)).rowcount
+                with self.database:
+                    changed = self.database.execute("""
+                        UPDATE parser_events SET status = 'REMOVED', removed_at = ?, payload = ?
+                        WHERE trfev = ? AND status = 'ACTIVE' AND payload = ?
+                    """, (observed_at, json.dumps(event, ensure_ascii=False), identifier, payload)).rowcount
                 if changed:
                     removed.append(identifier)
-        self.absent = absent
+        finally:
+            self.absent = absent
         return sorted(removed)
 
     def successful_areas(self):
