@@ -90,8 +90,10 @@ class LiveMonitor:
             return
         await self.start(application)
         if self.task is None:
-            application.stop_running()
-            return
+            if self.managed_exit != ManagedLiveExit.RESTRICTED:
+                application.stop_running()
+                return
+            LOG.info("Telegram работает, источник LIVE на паузе")
         self.stop_watcher = asyncio.create_task(self.watch_managed(application, stop_file))
 
     async def watch_managed(self, application, stop_file):
@@ -101,16 +103,20 @@ class LiveMonitor:
                 if stop_file.exists():
                     LOG.info("LIVE · получена команда штатной остановки")
                     self.stop_event.set()
+                    self.managed_exit = ManagedLiveExit.STOPPED
                     application.stop_running()
                     return
-                if self.task.done():
+                if self.task is not None and self.task.done():
                     try:
                         self.task.result()
                     except Exception as error:
                         self.managed_exit = ManagedLiveExit.RETRY
                         LOG.error("LIVE · непредвиденное завершение · %s", type(error).__name__)
-                    application.stop_running()
-                    return
+                    if self.managed_exit != ManagedLiveExit.RESTRICTED:
+                        application.stop_running()
+                        return
+                    self.task = None
+                    LOG.info("Telegram работает, источник LIVE на паузе")
             await asyncio.sleep(0.5)
 
     async def stop(self, _application):
@@ -302,28 +308,28 @@ class LiveMonitor:
             else:
                 loop.call_soon_threadsafe(self.handlers.set_monitor_status, "stopped")
                 stop_reason = "остановка" if self.stop_event.is_set() else "лимит циклов"
-        except SourceHalted as error:
-            self.managed_exit = ManagedLiveExit.RESTRICTED
-            restriction = adapter.http_restriction
-            stop_reason = "ограничение HTTP" if restriction else "защитная остановка"
-            LOG.error("LIVE остановлен · %s", error)
-            if restriction:
-                LOG.info("LIVE HTTP · статус %s · хост %s · ресурс %s · основной документ %s · Retry-After %s",
-                         restriction["status"], restriction["host"], restriction["resource_type"],
-                         restriction["main_document"], restriction["retry_after"])
+        except (SourceHalted, OSError, PlaywrightError, ValueError, sqlite3.Error) as error:
             loop.call_soon_threadsafe(self.handlers.set_monitor_status, "failed")
-            detail = "источник вернул ограничение HTTP." if restriction else "сработала защита сеанса."
-            report_admin("🔴 Мониторинг остановлен", detail, "Подробности в журнале.")
-        except (OSError, PlaywrightError, ValueError, sqlite3.Error) as error:
-            if not self.stop_event.is_set():
-                self.managed_exit = ManagedLiveExit.RETRY
-            stop_reason = type(error).__name__
-            LOG.error("Сбой LIVE · %s", type(error).__name__)
-            loop.call_soon_threadsafe(self.handlers.set_monitor_status, "failed")
-            if browser_started is not None and not browser_ready and isinstance(error, (OSError, PlaywrightError)):
-                stop_reason = "browser_start_failed"
-                return True
-            report_admin("🔴 Мониторинг остановлен", "сбой источника или приложения.", "Подробности в журнале.")
+            if isinstance(error, SourceHalted) or adapter.access_restriction is not None:
+                self.managed_exit = ManagedLiveExit.RESTRICTED
+                restriction = adapter.http_restriction
+                stop_reason = "ограничение HTTP" if restriction else "защитная остановка"
+                LOG.error("LIVE остановлен · %s", error if isinstance(error, SourceHalted) else type(error).__name__)
+                if restriction:
+                    LOG.info("LIVE HTTP · статус %s · хост %s · ресурс %s · основной документ %s · Retry-After %s",
+                             restriction["status"], restriction["host"], restriction["resource_type"],
+                             restriction["main_document"], restriction["retry_after"])
+                detail = "источник вернул ограничение HTTP." if restriction else "сработала защита сеанса."
+                report_admin("🔴 Мониторинг остановлен", detail, "Подробности в журнале.")
+            else:
+                if not self.stop_event.is_set():
+                    self.managed_exit = ManagedLiveExit.RETRY
+                stop_reason = type(error).__name__
+                LOG.error("Сбой LIVE · %s", stop_reason)
+                if browser_started is not None and not browser_ready and isinstance(error, (OSError, PlaywrightError)):
+                    stop_reason = "browser_start_failed"
+                    return True
+                report_admin("🔴 Мониторинг остановлен", "сбой источника или приложения.", "Подробности в журнале.")
         finally:
             report_pilot(False)
             LOG.info("LIVE итог · начало %s · конец %s · длительность %.1f с · причина %s · "

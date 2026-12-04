@@ -29,6 +29,7 @@ from .ui import EVENT_TITLES, display_time, field, short_text
 LOG = logging.getLogger(__name__)
 MAP_PREVIEW_CAPTION_LIMIT = 1024
 CITY_BOUNDARY_MARGIN_M = 30
+OSM_ATTRIBUTION = "© OpenStreetMap contributors"
 
 
 def run_engineering_replay(store: TelegramStore) -> dict:
@@ -115,14 +116,22 @@ def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, In
     else:
         title, footer = "🧪 Проверка доставки", "Тестовое сообщение ROADSignal."
     sections = [f"<b>{title}</b>"]
-    if place := field(event_place(event), 340):
-        sections.append(f"📍 <b>{place}</b>")
+    lines = []
+    place = event_place(event)
+    if source == "yandex_live" and f" ({OSM_ATTRIBUTION})" in place:
+        place = place.replace(f" ({OSM_ATTRIBUTION})", "", 1)
+        footer += f"\nОриентир · {OSM_ATTRIBUTION}"
+    if place := field(place, 340):
+        if source == "yandex_live":
+            sections[0] += "\nКраснодар"
+            lines.append(f"📍 <b>{place}</b>")
+        else:
+            sections.append(f"📍 <b>{place}</b>")
     elif source == "yandex_live" and url:
         sections.append("📍 Местоположение доступно по ссылке")
     shown_time = card.get("shown_time")
     card_time = display_time(shown_time, require_offset=True) or field(shown_time, 120)
     description = field(card.get("description"), description_limit)
-    lines = []
     if card_time:
         lines.append(f"🕒 Время в карточке: {card_time}")
     if description:

@@ -97,8 +97,12 @@ class TelegramHandlers:
         return "OFFLINE"
 
     def subscription_screen(self, action, status):
-        available = self.live_configured and source_can_read(self.monitor_phase, self.latest_cycle)
-        return subscription_view(action, status, available, self.store.sending_enabled())
+        phase, cycle = self.monitor_phase, self.latest_cycle
+        degraded = (phase == "running" and cycle.get("status") == "degraded"
+                    and cycle.get("frame_available") is True and cycle.get("application_ready") is True)
+        available = self.live_configured and (source_can_read(phase, cycle) or degraded)
+        starting = self.live_configured and phase == "starting"
+        return subscription_view(action, status, available, self.store.sending_enabled(), monitor_starting=starting)
 
     def set_monitor_status(self, phase, cycle=None):
         self.monitor_phase = phase
@@ -211,13 +215,15 @@ class TelegramHandlers:
         else:
             await respond("Действие недоступно.", keyboard([back()]))
 
-    async def subscription_confirmation(self, bot, chat_id):
+    async def subscription_notice(self, bot, record, action, status, note):
+        if record is None or record.chat_id == self.admin_id or not (record.requested_at or record.display_name):
+            return note
         try:
-            await show(bot, chat_id, *self.subscription_screen("approved", "active"))
+            await show(bot, record.chat_id, *self.subscription_screen(action, status))
         except TelegramError as error:
-            LOG.warning("subscription_confirmation_failed error=%s", type(error).__name__)
-            return "Подписка активна. Telegram не принял сообщение о подключении."
-        return "Получатель подключён."
+            LOG.warning("subscription_notice_failed action=%s error=%s", action, type(error).__name__)
+            return f"{note} Telegram не подтвердил доставку сообщения получателю."
+        return note
 
     async def recipient_action(self, action, bot, args, respond):
         try:
@@ -236,19 +242,27 @@ class TelegramHandlers:
         note = None
         if action == "add":
             self.store.add(chat_id)
-            note = (await self.subscription_confirmation(bot, chat_id) if record and record.status == "pending"
-                    else "Получатель подключён.")
+            note = "Получатель подключён."
+            if record and record.status != "active":
+                notice = "enabled" if record.status == "disabled" else "approved"
+                note = await self.subscription_notice(bot, record, notice, "active", note)
         elif action in ("approve", "decline"):
             if not self.store.decide_request(chat_id, approve=action == "approve"):
                 note = "Запрос уже обработан."
             elif action == "approve":
-                note = await self.subscription_confirmation(bot, chat_id)
+                note = await self.subscription_notice(bot, record, "approved", "active", "Получатель подключён.")
             else:
-                note = "Запрос отклонён."
+                note = await self.subscription_notice(bot, record, "declined", "declined", "Запрос отклонён.")
         elif action == "enable":
-            note = "Подписка включена." if self.store.enable(chat_id) else "Состояние подписки уже изменилось."
+            if self.store.enable(chat_id):
+                note = await self.subscription_notice(bot, record, "enabled", "active", "Подписка включена.")
+            else:
+                note = "Состояние подписки уже изменилось."
         elif action == "disable_confirm":
-            note = "Получатель отключён." if self.store.disable(chat_id) else "Получатель уже отключён."
+            if self.store.disable(chat_id):
+                note = await self.subscription_notice(bot, record, "disabled", "disabled", "Получатель отключён.")
+            else:
+                note = "Получатель уже отключён."
         if action in ("recipient", "disable", "remove"):
             await respond(*recipient_view(record, confirm=action != "recipient"))
         else:
