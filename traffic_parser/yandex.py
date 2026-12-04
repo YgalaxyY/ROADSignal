@@ -25,10 +25,12 @@ from experiments.traffic_canvas.probe import (
 )
 
 from .browser import Measurements, NavigationHTTPError, click_point, network_error_code
+from .geo import distance_m
 from .live_profile import (
     PUBLIC_MAP_HOSTS, REGIONAL_MAP_HOST, REGIONAL_TRAFFIC_ROUTE, ROUTES, Camera, LivePermit,
     is_krasnodar_traffic_page,
 )
+from .osm_roads import OsmRoads
 
 
 CARD_ERROR = {"status": "card_error", "trfev": None, "card": None}
@@ -36,6 +38,9 @@ ACCESS_STATUSES = {401, 403, 407, 429, 451}
 CHALLENGE_PATHS = {"captcha", "showcaptcha", "checkcaptcha"}
 SOURCE_DOMAINS = PUBLIC_MAP_HOSTS | {REGIONAL_MAP_HOST, "yandex.net", "yastatic.net"}
 LOG = logging.getLogger(__name__)
+CENTER_TOLERANCE_CSS = 4
+CENTER_SEARCH_RADIUS_CSS = 72
+CENTER_ATTEMPTS = 3
 
 
 def is_main_document(request):
@@ -494,6 +499,43 @@ class YandexMapAdapter:
             raise ValueError("Точка перекрыта элементом вне карты.")
         return point
 
+    def pan_to_marker(self, page, region, x, y, snapshot, timeout_ms, *, camera_matches):
+        original = snapshot.view
+
+        def drag():
+            if not camera_matches():
+                raise ValueError("Исходный вид изменился перед центровкой.")
+            box = region.bounding_box(timeout=timeout_ms)
+            if box is None:
+                raise ValueError("Область карты исчезла перед центровкой.")
+            start = self.visible_map_point(page, region, box, x, y)
+            center = self.visible_map_point(page, region, box, round(box["width"] / 2), round(box["height"] / 2))
+            page.mouse.move(*start)
+            page.mouse.down()
+            try:
+                page.mouse.move(*center, steps=18)
+                # Holding the pointer at the destination suppresses inertial scrolling.
+                page.wait_for_timeout(500)
+                self.check_halted()
+            finally:
+                if not self.blocked:
+                    page.mouse.up()
+
+        self.require_event_access()
+        self.perform_action(page, drag)
+        page.wait_for_url(lambda url: bool((view := camera_from_url(url)) and not matches_camera(view, original)),
+                          wait_until="commit", timeout=timeout_ms)
+        previous = camera_from_url(page.url)
+        for _ in range(5):
+            page.wait_for_timeout(350)
+            self.check_access(page)
+            current = camera_from_url(page.url)
+            if current is not None and current.zoom == original.zoom and current == previous:
+                self.target = current
+                return current
+            previous = current
+        raise ValueError("Камера не стабилизировалась после центровки.")
+
     def lookup_marker(self, page, region, x, y, timeout_ms, *, camera_matches):
         self.require_event_access()
         if not self.profile.lookup_marker_location:
@@ -602,6 +644,12 @@ class YandexMapsSource:
         self.areas = None
         self.grid_size = None
         self.coverage_ids = set()
+        self.osm_roads = None
+        if profile.osm_roads is not None:
+            try:
+                self.osm_roads = OsmRoads.load(profile.osm_roads)
+            except (OSError, ValueError) as error:
+                LOG.warning("osm_roads_unavailable error=%s", type(error).__name__)
 
     def wait_between_views(self, seconds, stop_event):
         page = self.controller.page
@@ -655,20 +703,116 @@ class YandexMapsSource:
 
     def lookup_location(self, overview, event, x, y):
         known = event["location"]
+        location = None
         if known is not None:
             location = Location(**{**known, "coordinates": Coordinates(**known["coordinates"])})
-        elif self.profile.lookup_marker_location:
+        elif self.profile.center_marker_location and self.detail_detector is not None:
+            location = self.locate_centered_marker(overview, event["trfev"], x, y)
+            if location is not None and not self.profile.attach_map_preview:
+                return MarkerDetails(location)
+        if location is None and self.profile.lookup_marker_location:
             location = self.lookup_at_view(overview, x, y)
-        else:
-            location = None
         if location is None or self.detail_detector is None or self.profile.detail_zoom is None:
             return MarkerDetails(location)
         try:
-            return self.refine_marker_location(overview, event["trfev"], location, refine_location=known is None)
+            return self.refine_marker_location(overview, event["trfev"], location,
+                                               refine_location=known is None and self.profile.lookup_marker_location)
         except LocationLookupHalted:
             raise
         except SourceHalted as error:
             raise LocationLookupHalted(str(error), location) from error
+
+    def locate_centered_marker(self, overview, identifier, x, y):
+        controller = self.controller
+        if not controller.camera_matches(overview):
+            return None
+        adapter = controller.adapter
+        snapshot = overview
+        location = None
+        moved = False
+        meters_per_pixel = None
+        try:
+            for attempt in range(1, CENTER_ATTEMPTS + 1):
+                box = snapshot.camera["capture_box_css"]
+                distance = math.hypot(x - box["width"] / 2, y - box["height"] / 2)
+                camera = snapshot.view
+                if distance > CENTER_TOLERANCE_CSS:
+                    moved = True
+                    camera = adapter.pan_to_marker(controller.page, controller.region, x, y, snapshot,
+                                                   self.card_timeout_ms,
+                                                   camera_matches=lambda: controller.camera_matches(snapshot))
+                recaptured = self.capture_centered_view(camera, box)
+                if recaptured is None:
+                    LOG.info("marker_center_unmatched trfev=%s reason=no_centered_frame_or_marker", identifier)
+                    break
+                centered, candidates = recaptured
+                matched = self.match_centered_marker(centered, identifier, candidates)
+                if matched is None:
+                    break
+                hit, offset = matched
+                camera = centered.view
+                displacement = math.hypot(hit.x - x, hit.y - y)
+                if displacement >= 32:
+                    meters_per_pixel = distance_m((snapshot.view.latitude, snapshot.view.longitude),
+                                                  (camera.latitude, camera.longitude)) / displacement
+                LOG.info("marker_center_check trfev=%s attempt=%d residual_css=%.2f zoom=%g",
+                         identifier, attempt, offset, camera.zoom)
+                if offset <= CENTER_TOLERANCE_CSS:
+                    point = Coordinates(camera.latitude, camera.longitude)
+                    location = Location(None, point, "map_center", "approximate")
+                    if self.osm_roads is not None and meters_per_pixel is not None:
+                        radius = max(25, (offset + 4) * meters_per_pixel)
+                        if place := self.osm_roads.place_near(point, radius):
+                            location = replace(location, address=f"{place} (© OpenStreetMap contributors)")
+                    return location
+                x, y = hit.x, hit.y
+                snapshot = centered
+        except (PlaywrightError, ValueError) as error:
+            LOG.info("marker_center_unavailable trfev=%s error=%s", identifier, type(error).__name__)
+        finally:
+            if moved and not adapter.blocked:
+                try:
+                    self.restore_overview(overview)
+                except SourceHalted as error:
+                    raise LocationLookupHalted(str(error), location) from error
+        return location
+
+    def capture_centered_view(self, camera, expected_box):
+        for delay in (0, 4, 10):
+            if delay:
+                self.wait_between_views(delay, None)
+            snapshot = self.controller.capture(camera, self.timings, current_view=True)
+            if not snapshot.available or not self.controller.camera_matches(snapshot):
+                break
+            captured_box = snapshot.camera["capture_box_css"]
+            if snapshot.view.zoom != camera.zoom or any(
+                abs(captured_box[key] - expected_box[key]) > 0.5 for key in ("x", "y", "width", "height")
+            ):
+                break
+            image = decode_image(snapshot.png)
+            height, width = image.shape
+            if (width, height) != (round(expected_box["width"]), round(expected_box["height"])):
+                break
+            candidates = [(math.hypot(hit.x - width / 2, hit.y - height / 2), hit)
+                          for hit in self.detail_detector(image)]
+            nearby = sorted((pair for pair in candidates if pair[0] <= CENTER_SEARCH_RADIUS_CSS),
+                            key=lambda pair: pair[0])
+            if nearby:
+                return snapshot, nearby
+        return None
+
+    def match_centered_marker(self, snapshot, identifier, candidates):
+        for offset, hit in candidates[:2]:
+            reply = self.controller.read_card(hit.x, hit.y, self.card_timeout_ms, snapshot=snapshot)
+            if restriction := reply.get("halt_after_record"):
+                raise restriction
+            if (reply["status"] == "card_error" or reply.get("view_invalidated")
+                    or not self.controller.camera_matches(snapshot)):
+                return None
+            if reply["status"] == "ok" and reply["trfev"] == identifier:
+                return hit, offset
+        LOG.info("marker_center_unmatched trfev=%s candidates=%d", identifier, len(candidates))
+        return None
 
     def refine_marker_location(self, overview, identifier, location, *, refine_location):
         controller = self.controller
@@ -777,7 +921,8 @@ class YandexMapsSource:
         def lookup(event, x, y):
             return self.timings.measure("marker_location", self.lookup_location, overview, event, x, y)
 
-        use_lookup = self.profile.lookup_marker_location or self.profile.attach_map_preview
+        use_lookup = (self.profile.lookup_marker_location or self.profile.attach_map_preview
+                      or self.profile.center_marker_location)
         yield Frame(self.area_id, self.name, image, read_card, locate, observation={
             "observed_at": self.snapshot.observed_at, "area_id": self.area_id, "origin": "live",
             "data_freshness": self.snapshot.data_freshness,

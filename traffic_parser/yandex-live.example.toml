@@ -6,6 +6,10 @@ template = ""
 refresh = "in_place"
 # Enable after the LIVE basis covers the visible What's here? action.
 lookup_marker_location = false
+# Move the same accident marker to the camera center and verify its trfev before taking coordinates.
+center_marker_location = false
+# Optional local Overpass JSON with named road geometry. No per-event network lookup.
+# osm_roads = "krasnodar-roads.json"
 # Optional close-up before trusting a more precise landmark. The same trfev must be re-read.
 # detail_zoom = 17.76
 # Use a confirmed close-up for the Telegram photo.

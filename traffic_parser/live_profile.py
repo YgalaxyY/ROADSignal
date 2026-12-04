@@ -97,6 +97,8 @@ class LiveProfile:
     verified_window: VerifiedWindow | None = None
     lookup_marker_location: bool = False
     attach_map_preview: bool = False
+    center_marker_location: bool = False
+    osm_roads: Path | None = None
 
     @classmethod
     def load(cls, path, *, view_interval_ms=None):
@@ -128,6 +130,12 @@ class LiveProfile:
         attach_map_preview = raw.get("attach_map_preview", False)
         if type(attach_map_preview) is not bool:
             raise ValueError("attach_map_preview должен быть true или false.")
+        center_marker_location = raw.get("center_marker_location", False)
+        if type(center_marker_location) is not bool:
+            raise ValueError("center_marker_location должен быть true или false.")
+        osm_roads = raw.get("osm_roads")
+        if osm_roads is not None and (not isinstance(osm_roads, str) or not osm_roads.strip()):
+            raise ValueError("osm_roads должен содержать путь к локальной выгрузке дорог.")
         if window is not None and grid:
             raise ValueError("Проверенное окно задаётся для одного фиксированного вида.")
         overlap = grid.get("overlap", 0.25) if grid else 0.25
@@ -165,7 +173,9 @@ class LiveProfile:
                    DetectorConfig(threshold, tuple(scales)),
                    layer_disabled_selector=selectors.get("layer_disabled") or None,
                    verified_window=VerifiedWindow.load(**window) if window is not None else None,
-                   lookup_marker_location=lookup_marker_location, attach_map_preview=attach_map_preview)
+                   lookup_marker_location=lookup_marker_location, attach_map_preview=attach_map_preview,
+                   center_marker_location=center_marker_location,
+                   osm_roads=(path.parent / osm_roads).resolve() if osm_roads is not None else None)
 
     def authorize(self, basis):
         if not basis or not basis.strip() or self.min_interval_ms <= 0:

@@ -1,0 +1,125 @@
+"""Find a street or a connected intersection in a local OpenStreetMap extract."""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from experiments.traffic_canvas.probe import Coordinates
+
+
+MOTOR_ROADS = frozenset({
+    "motorway", "trunk", "primary", "secondary", "tertiary", "unclassified",
+    "residential", "living_street", "service", "road",
+})
+WGS84_RADIUS_M = 6_378_137.0
+WGS84_ECCENTRICITY_SQUARED = 6.69437999014e-3
+Point = tuple[float, float]
+
+
+def _point(value: object) -> Point | None:
+    if not isinstance(value, dict):
+        return None
+    latitude, longitude = value.get("lat"), value.get("lon")
+    if (type(latitude) in (int, float) and type(longitude) in (int, float)
+            and -90 <= latitude <= 90 and -180 <= longitude <= 180):
+        return latitude, longitude
+    return None
+
+
+@dataclass(frozen=True)
+class _Road:
+    name: str
+    segments: tuple[tuple[Point, Point], ...]
+    nodes: tuple[tuple[int, Point, tuple[int, ...]], ...]
+
+
+def _named_road(element: object) -> _Road | None:
+    if not isinstance(element, dict) or element.get("type") != "way":
+        return None
+    tags, geometry = element.get("tags"), element.get("geometry")
+    if not isinstance(tags, dict) or not isinstance(geometry, list):
+        return None
+    highway, name = tags.get("highway"), tags.get("name")
+    if not isinstance(highway, str) or highway.removesuffix("_link") not in MOTOR_ROADS:
+        return None
+    if not isinstance(name, str) or not (name := " ".join(name.split())):
+        return None
+
+    points = [_point(vertex) for vertex in geometry]
+    segments = tuple((start, end) for start, end in zip(points, points[1:])
+                     if start is not None and end is not None)
+    if not segments:
+        return None
+    nodes = element.get("nodes")
+    connections = []
+    if isinstance(nodes, list) and len(nodes) == len(points):
+        for index, (node, point) in enumerate(zip(nodes, points)):
+            if type(node) is not int or point is None:
+                continue
+            adjacent = nodes[max(0, index - 1):index] + nodes[index + 1:index + 2]
+            connections.append((node, point, tuple(other for other in adjacent
+                                                    if type(other) is int and other != node)))
+    return _Road(name, segments, tuple(connections))
+
+
+class OsmRoads:
+    def __init__(self, roads: tuple[_Road, ...]):
+        self._roads = roads
+
+    @classmethod
+    def load(cls, path: Path) -> OsmRoads:
+        with path.open(encoding="utf-8-sig") as source:
+            document = json.load(source)
+        if (not isinstance(document, dict) or not isinstance(document.get("elements"), list)
+                or document.get("remark")):
+            raise ValueError("Нужна полная выгрузка дорог Overpass в JSON.")
+        return cls(tuple(road for element in document["elements"] if (road := _named_road(element)) is not None))
+
+    def place_near(self, point: Coordinates, radius_m: float) -> str | None:
+        if not math.isfinite(radius_m) or radius_m <= 0:
+            raise ValueError("Радиус поиска улицы должен быть положительным и конечным.")
+        latitude, longitude = point.latitude, point.longitude
+        if not (-90 < latitude < 90 and -180 <= longitude <= 180):
+            raise ValueError("Для поиска улицы нужны координаты WGS 84 вне полюсов.")
+
+        # Convert angular offsets to a local tangent plane at the supplied point.
+        phi = math.radians(latitude)
+        denominator = math.sqrt(1 - WGS84_ECCENTRICITY_SQUARED * math.sin(phi) ** 2)
+        scale = math.pi * WGS84_RADIUS_M / 180
+        east_per_degree = scale * math.cos(phi) / denominator
+        north_per_degree = scale * (1 - WGS84_ECCENTRICITY_SQUARED) / denominator ** 3
+        limit_squared = radius_m ** 2
+
+        def segment_near(segment):
+            (lat_a, lon_a), (lat_b, lon_b) = segment
+            x = (lon_a - longitude) * east_per_degree
+            y = (lat_a - latitude) * north_per_degree
+            dx = (lon_b - lon_a) * east_per_degree
+            dy = (lat_b - lat_a) * north_per_degree
+            length_squared = dx * dx + dy * dy
+            position = max(0.0, min(1.0, -(x * dx + y * dy) / length_squared)) if length_squared else 0.0
+            return (x + position * dx) ** 2 + (y + position * dy) ** 2 <= limit_squared
+
+        nearby = [road for road in self._roads if any(segment_near(segment) for segment in road.segments)]
+        names = {road.name.casefold(): road.name for road in nearby}
+        if len(names) == 1:
+            return next(iter(names.values()))
+        if len(names) != 2:
+            return None
+
+        junctions = {}
+        for road in nearby:
+            for node, vertex, adjacent in road.nodes:
+                if segment_near((vertex, vertex)):
+                    connected_names, arms = junctions.setdefault(node, (set(), set()))
+                    connected_names.add(road.name.casefold())
+                    arms.update(adjacent)
+        if any(len(connected_names) == 2 and len(arms) >= 3 for connected_names, arms in junctions.values()):
+            first, second = sorted(names.values(), key=str.casefold)
+            return f"У перекрёстка «{first}» и «{second}»"
+        return None

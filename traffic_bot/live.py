@@ -175,7 +175,8 @@ class LiveMonitor:
                 browser_ready = True
                 if browser_started is not None:
                     loop.call_soon_threadsafe(browser_started.set_result, None)
-                use_detail = self.profile.lookup_marker_location or self.profile.attach_map_preview
+                use_detail = (self.profile.lookup_marker_location or self.profile.attach_map_preview
+                              or self.profile.center_marker_location)
                 source = YandexMapsSource(ctl, self.profile, card_timeout_ms=2000,
                                           detail_detector=self.detector if use_detail else None)
                 try:

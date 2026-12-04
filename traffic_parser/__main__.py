@@ -462,7 +462,7 @@ def main():
         cycle_config = CycleConfig(cycles, interval_ms)
         if pilot:
             profile = replace(profile, min_interval_ms=math.ceil(interval_ms), lookup_marker_location=False,
-                              attach_map_preview=False)
+                              attach_map_preview=False, center_marker_location=False, osm_roads=None)
         if live and not args.check_config:
             permit = profile.authorize(args.confirm_live_access)
         if live:
@@ -504,7 +504,8 @@ def main():
             with open_controller(args.channel, args.width, args.height, args.timeout_ms, bool(args.diagnostics),
                                  headless=not args.headed, theme=args.theme, adapter=YandexMapAdapter(profile),
                                  live_permit=permit) as ctl:
-                use_detail = args.two_level or profile.lookup_marker_location or profile.attach_map_preview
+                use_detail = (args.two_level or profile.lookup_marker_location or profile.attach_map_preview
+                              or profile.center_marker_location)
                 source = YandexMapsSource(ctl, profile, args.card_timeout_ms, detector if use_detail else None)
                 if pilot:
                     source.name = mode

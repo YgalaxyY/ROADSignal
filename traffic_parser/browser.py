@@ -70,14 +70,17 @@ class BrowserController:
         self.region = self.adapter.open(self.page, self.timeout_ms)
         self.reload_required = False
 
-    def capture(self, patch, timings, reset=False):
+    def capture(self, patch, timings, reset=False, *, current_view=False):
         application_ready = None
         check_access = getattr(self.adapter, "check_access", None)
         data_freshness = getattr(self.adapter, "data_freshness", "not_applicable")
         try:
             if reset or self.reload_required or self.page is None or self.page.is_closed():
+                if current_view:
+                    return ViewSnapshot(False, error="MapViewUnavailable", data_freshness=data_freshness)
                 timings.measure("navigation", self.reset)
-            timings.measure("set_view", self.adapter.set_view, self.page, patch)
+            if not current_view:
+                timings.measure("set_view", self.adapter.set_view, self.page, patch)
             timings.measure("readiness", self.adapter.wait_ready, self.page, self.timeout_ms)
             application_ready = True
             available, camera, view = timings.measure("camera", self.adapter.inspect, self.page)
