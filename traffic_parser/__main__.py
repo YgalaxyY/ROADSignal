@@ -183,17 +183,20 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                                  and not (outside_candidates or result["invalidated_reads"] or result["unknown"]))
                 if not complete_read or (generation is None and snapshot.data_freshness != "loading"):
                     state.absent.clear()
-                if generation is not None and (source.area_id, generation) != last_removal_attempt:
+                if generation is not None and observed_ids and (source.area_id, generation) != last_removal_attempt:
                     last_removal_attempt = source.area_id, generation
                     confirmed_reads = sum(event.get("observation_valid") is True for event in result["events"])
                     if (complete_read and not cached_candidates and confirmed_reads == len(observed_ids)
                             and source.road_event_batch_unchanged()):
                         evidence_bounds = source.profile.overview or source.profile.verified_window.bounds
+                        controls = [marker for event in result["events"]
+                                    if (marker := (event.get("map_observation") or {}).get("marker_css")) is not None]
                         removed_ids = timings.measure(
                             "sqlite", lambda: state.record_presence(source.area_id, snapshot.observed_at, observed_ids,
                                                                     evidence_bounds, source.profile.removal_observations,
                                                                     generation=generation,
-                                                                    absence_visible=source.absence_visible),
+                                                                    absence_visible=lambda event: source.absence_visible(
+                                                                        event, controls)),
                         )
                         accepted_new_generation = True
                         for identifier, count in state.absent.items():

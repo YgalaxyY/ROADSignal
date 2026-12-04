@@ -57,6 +57,7 @@ ROAD_EVENT_RENDER_SETTLE_SECONDS = 1
 ROAD_EVENT_LOAD_WAIT_SECONDS = 8
 ROAD_EVENT_MAX_AGE = timedelta(minutes=10)
 ROAD_EVENT_RECHECK_SECONDS = 75
+ROAD_EVENT_CONTROL_RADIUS_CSS = 128
 
 
 @dataclass(frozen=True)
@@ -1249,8 +1250,8 @@ class YandexMapsSource:
                     and self.controller.adapter.road_event_tiles.inspect(required).revision == revision)
         return False
 
-    def absence_visible(self, event):
-        """Exclude hidden or overlapping markers around the last confirmed screen position."""
+    def absence_visible(self, event, controls):
+        """Require a visible reference and exclude overlapping markers around the last position."""
         view = self.snapshot.view
         box = self.snapshot.camera["capture_box_css"]
         try:
@@ -1268,6 +1269,8 @@ class YandexMapsSource:
             return False
         margin = OVERVIEW_MARKER_SEPARATION_CSS
         return (margin <= x <= box["width"] - margin and margin <= y <= box["height"] - margin
+                and any(math.hypot(control["x"] - x, control["y"] - y) <= ROAD_EVENT_CONTROL_RADIUS_CSS
+                        for control in controls)
                 and all(math.hypot(hit.x - x, hit.y - y) >= margin for hit in self.candidates))
 
     def select_candidates(self, hits, image, retry_details, *, force_reobserve=False):
