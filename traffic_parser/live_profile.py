@@ -25,7 +25,7 @@ def is_krasnodar_traffic_page(parts: SplitResult) -> bool:
     path = parts.path.rstrip("/")
     return parts.scheme == "https" and (
         (parts.netloc in PUBLIC_MAP_HOSTS and path in ROUTES)
-        or (parts.netloc == REGIONAL_MAP_HOST and path == REGIONAL_TRAFFIC_ROUTE)
+        or (parts.netloc == REGIONAL_MAP_HOST and path in (REGIONAL_TRAFFIC_ROUTE, "/maps/35/krasnodar/probki"))
     )
 
 
@@ -99,6 +99,14 @@ class LiveProfile:
     attach_map_preview: bool = False
     center_marker_location: bool = False
     osm_roads: Path | None = None
+    overview: Bounds | None = None
+    overview_detector_threshold: float | None = None
+
+    @property
+    def overview_detector_config(self) -> DetectorConfig:
+        if self.overview_detector_threshold is None:
+            return self.detector_config
+        return DetectorConfig(self.overview_detector_threshold, self.detector_config.scales)
 
     @classmethod
     def load(cls, path, *, view_interval_ms=None):
@@ -124,6 +132,19 @@ class LiveProfile:
             raise ValueError("refresh должен быть in_place или reload.")
         grid = raw.get("grid")
         window = raw.get("verified_window")
+        overview = raw.get("overview")
+        overview_threshold = None
+        if overview is not None:
+            if (not isinstance(overview, dict) or "bounds" not in overview
+                    or overview.keys() - {"bounds", "detector_threshold"}):
+                raise ValueError("Таблица overview принимает границы bounds и порог detector_threshold.")
+            if grid is not None or window is not None or refresh != "in_place":
+                raise ValueError("Общий обзор требует refresh = 'in_place' без сетки и verified_window.")
+            overview_threshold = overview.get("detector_threshold")
+            if overview_threshold is not None and (type(overview_threshold) not in (int, float)
+                                                   or not 0 < overview_threshold <= 1):
+                raise ValueError("Порог детектора общего обзора должен быть в диапазоне (0, 1].")
+            overview = Bounds(*overview["bounds"])
         lookup_marker_location = raw.get("lookup_marker_location", False)
         if type(lookup_marker_location) is not bool:
             raise ValueError("lookup_marker_location должен быть true или false.")
@@ -146,6 +167,8 @@ class LiveProfile:
             raise ValueError("Детальный масштаб должен быть больше обзорного.")
         if attach_map_preview and detail is None:
             raise ValueError("Для снимка крупного плана задайте detail_zoom.")
+        if overview is not None and attach_map_preview and detail < 16:
+            raise ValueError("Снимок после общего обзора требует detail_zoom не ниже 16.")
         template = raw.get("template")
         if not isinstance(template, str) or not template.strip():
             if view_interval_ms is None:
@@ -175,7 +198,8 @@ class LiveProfile:
                    verified_window=VerifiedWindow.load(**window) if window is not None else None,
                    lookup_marker_location=lookup_marker_location, attach_map_preview=attach_map_preview,
                    center_marker_location=center_marker_location,
-                   osm_roads=(path.parent / osm_roads).resolve() if osm_roads is not None else None)
+                   osm_roads=(path.parent / osm_roads).resolve() if osm_roads is not None else None,
+                   overview=overview, overview_detector_threshold=overview_threshold)
 
     def authorize(self, basis):
         if not basis or not basis.strip() or self.min_interval_ms <= 0:

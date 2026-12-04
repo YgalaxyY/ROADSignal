@@ -29,6 +29,7 @@ from experiments.traffic_canvas.state import event_store
 
 from .browser import Measurements, NavigationHTTPError, network_error_code, open_controller
 from .canvas import BrowserSource
+from .card_text import russian_card_text
 from .history import ParserState, utc_now
 from .live_profile import VIEW_MIN_INTERVAL_MS, LiveProfile
 from .sources import CITY_SCENARIO, PILOT, RecordedSource, pilot_steps, plan_report
@@ -48,6 +49,8 @@ def emit_text(record):
               f"кандидаты {len(record['candidates'])} · новые {record['new']} · {record['ms']['total']} мс", flush=True)
     elif record["kind"] == "new_event":
         card = record["card"]
+        if record.get("source") in {"yandex_live", "yandex_diagnostic"}:
+            card = russian_card_text(card)
         location = record["location"] or {}
         place = location.get("address") or card.get("address")
         if not place and (point := location.get("coordinates")):
@@ -99,13 +102,16 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
     timings = source.timings
     summary = {"kind": "summary", "source": source.name, "cycles": 0, "new": 0,
                "duplicates": 0, "unavailable": 0, "read_errors": 0, "delivery_errors": 0,
-               "candidates": 0, "confirmed": 0, "started_at": utc_now(), "last_success_at": None,
+               "candidates": 0, "cached_candidates": 0, "confirmed": 0, "started_at": utc_now(), "last_success_at": None,
                "last_successful_frame_at": None, "consecutive_unavailable": 0, "consecutive_read_failures": 0,
                "consecutive_failed_cycles": 0, "startup_ms": startup_ms}
     measurements = defaultdict(lambda: deque(maxlen=256))
 
     def detect(image):
         source.candidates = timings.measure("detect", detector, image)
+        if isinstance(source, YandexMapsSource) and on_reobserved is None:
+            return source.select_candidates(source.candidates, image,
+                                            retry_details if retry_pending_details is not None else None)
         return source.candidates
 
     with event_store(state_path) as db:
@@ -140,7 +146,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
         for cycle, name, result in monitor(source, processor, cycle_config, sleep=wait, stop_event=stop_event):
             snapshot = source.snapshot
             candidate_count = len(source.candidates)
-            read_failed = result["available"] and 0 < result["read_errors"] == candidate_count
+            cached_candidates = getattr(source, "cached_candidates", 0)
+            read_failed = result["available"] and 0 < result["read_errors"] == candidate_count - cached_candidates
             if not result["available"]:
                 status = "unavailable"
             elif read_failed:
@@ -148,7 +155,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             elif result["read_errors"] or result["delivery_errors"]:
                 status = "degraded"
             else:
-                status = "events" if result["events"] else "empty"
+                status = "events" if result["events"] or cached_candidates else "empty"
             timings.measure("sqlite", state.record_area, source.area_id, status)
             if covered is not None and status in ("empty", "events"):
                 covered.add(source.area_id)
@@ -177,7 +184,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 "source_state": snapshot.source_state, "frame_available": result["available"],
                 "application_ready": snapshot.application_ready, "data_freshness": snapshot.data_freshness,
                 "camera": snapshot.camera, "source_error": snapshot.error,
-                "candidates": [asdict(hit) for hit in source.candidates], "rejected": source.rejected,
+                "candidates": [asdict(hit) for hit in source.candidates], "cached_candidates": cached_candidates,
+                "rejected": source.rejected,
                 "detail_checks": getattr(source, "detail_checks", 0),
                 "confirmed": len(result["events"]), "new": len(result["notified"]),
                 "duplicates": len(result["duplicates"]), "reobserved": len(reobserved), "unknown": result["unknown"],
@@ -194,6 +202,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             summary["duplicates"] += len(result["duplicates"])
             summary["unavailable"] += not result["available"]
             summary["candidates"] += candidate_count
+            summary["cached_candidates"] += cached_candidates
             summary["confirmed"] += len(result["events"])
             for key in ("read_errors", "delivery_errors"):
                 summary[key] += result[key]
@@ -464,6 +473,10 @@ def main():
             tuple(args.scale) if args.scale is not None else defaults.scales,
         )
         detector = config.detector(templates)
+        overview_config = config
+        if profile is not None and args.threshold is None:
+            overview_config = replace(config, threshold=profile.overview_detector_config.threshold)
+        overview_detector = detector if overview_config == config else overview_config.detector(templates)
         cycles = None if args.continuous else available_cycles if args.cycles is None else args.cycles
         interval_ms = args.interval_ms if args.interval_ms is not None else profile.min_interval_ms if live else 250
         if live and interval_ms < profile.min_interval_ms:
@@ -495,6 +508,7 @@ def main():
             emit({"kind": "config", "source": mode, "valid": True,
                   "state": str(state_path or ":memory:"),
                   "threshold": config.threshold, "scales": config.scales, "cycles": cycles,
+                  **({"overview_threshold": overview_config.threshold} if live and profile.overview else {}),
                   **({"network_used": False, "profile": str(args.live_profile)} if live else {})})
             return 0
         output = emit_text if args.format == "text" else emit
@@ -518,9 +532,9 @@ def main():
                 source = YandexMapsSource(ctl, profile, args.card_timeout_ms, detector if use_detail else None)
                 if pilot:
                     source.name = mode
-                    return run_diagnostic_pilot(source, detector, cycle_config, state_path, args.diagnostics,
+                    return run_diagnostic_pilot(source, overview_detector, cycle_config, state_path, args.diagnostics,
                                                 output, **options)
-                summary = run(source, detector, cycle_config, state_path, args.diagnostics, output,
+                summary = run(source, overview_detector, cycle_config, state_path, args.diagnostics, output,
                               startup_ms=round((time.perf_counter() - started) * 1000, 2), **options)
         else:
             if args.pilot and not args.continuous:

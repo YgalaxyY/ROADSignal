@@ -16,6 +16,7 @@ from experiments.traffic_canvas.monitor import DEFAULT_MANIFEST
 from experiments.traffic_canvas.probe import trfev_from_url
 from experiments.traffic_canvas.replay import ReplaySource
 from traffic_parser.__main__ import run
+from traffic_parser.card_text import russian_card_text
 from traffic_parser.live_profile import is_krasnodar_traffic_page
 from traffic_parser.sources import RecordedSource
 
@@ -82,6 +83,8 @@ def event_place(event: dict) -> str:
 def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, InlineKeyboardMarkup | None]:
     card = event.get("card") or {}
     source = event.get("source")
+    if source == "yandex_live":
+        card = russian_card_text(card)
     if is_publication_alert(event.get("publication_key", ""), event):
         stamp = display_time(event.get("published_at"), require_offset=True)
         lines = ["<b>🚨 Сообщение о ДТП</b>", f"📍 <b>{field(event_place(event), 340)}</b>"]

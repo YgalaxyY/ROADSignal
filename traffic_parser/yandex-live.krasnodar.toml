@@ -1,4 +1,4 @@
-# LIVE-наблюдение согласованной зоны Краснодара в одном Chrome.
+# LIVE-наблюдение согласованной зоны Краснодара на одном обзорном виде Chrome.
 url = "https://yandex.ru/maps/35/krasnodar/probki/"
 template = "../captures/krasnodar-live-20261204T135405192Z.accident.png"
 osm_roads = "../captures/osm-roads-krasnodar.json"
@@ -10,12 +10,12 @@ attach_map_preview = true
 
 [detector]
 threshold = 0.70
-scales = [0.75, 0.875, 1.0, 1.125, 1.25, 1.5]
+scales = [0.75, 0.875, 0.95, 1.0, 1.125, 1.25, 1.5]
 
 [camera]
-latitude = 45.03547
-longitude = 38.975313
-zoom = 13
+latitude = 45.07511571
+longitude = 38.96
+zoom = 11
 
 [selectors]
 map = ".map-container"
@@ -25,7 +25,7 @@ layer_disabled = '[role="checkbox"][aria-checked="false"]:text-matches("^(Дор
 close = ".traffic-road-event-balloon__close button"
 flat = ".map-tilt-rotate-control__tilt:not(._tilted)"
 
-[grid]
+[overview]
 # WGS 84, порядок west,south,east,north.
 bounds = [38.76, 44.96, 39.16, 45.19]
-overlap = 0.25
+detector_threshold = 0.70

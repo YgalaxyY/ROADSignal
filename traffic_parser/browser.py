@@ -168,6 +168,7 @@ def open_controller(channel, width, height, timeout_ms, diagnostics=False, *, he
             context = browser.new_context(
                 viewport={"width": width, "height": height}, device_scale_factor=device_pixel_ratio,
                 color_scheme=theme, service_workers="block",
+                locale="ru-RU" if live_permit is not None else None,
             )
             try:
                 context.set_default_timeout(timeout_ms)

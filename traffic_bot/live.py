@@ -30,10 +30,11 @@ class LiveBrowserStartupError(RuntimeError):
 
 class LiveMonitor:
     def __init__(self, profile, permit, detector, cycle_config, handlers, *, channel=None, headed=False,
-                 quiet_first_pass=False, single_event_pilot=False, resume_live=False):
+                 quiet_first_pass=False, single_event_pilot=False, resume_live=False, detail_detector=None):
         self.profile = profile
         self.permit = permit
         self.detector = detector
+        self.detail_detector = detail_detector if detail_detector is not None else detector
         self.cycle_config = cycle_config
         self.handlers = handlers
         self.channel = channel
@@ -172,11 +173,13 @@ class LiveMonitor:
                               read_errors=record["read_errors"], send_errors=failed)
                 LOG.info("LIVE · цикл %s · источник %s/%s · свежесть %s · кандидатов %s · подтверждено %s · "
                          "новых %s · дубликатов %s · доставлено %s · ошибок %s · "
-                         "область %s · кадр %s · дорожный слой %s · последний успешный цикл %s · "
+                         "без повторного клика %s · область %s · кадр %s · дорожный слой %s · язык карты %s · "
+                         "последний успешный цикл %s · "
                          "обработка %.0f мс · очередь %.0f мс · ошибка источника %s · ошибок чтения %s · ошибок Telegram %s",
                          record["cycle"], record["source_state"], record["status"], record["data_freshness"],
                          candidates, record["confirmed"], record["new"], record["duplicates"], sent, errors,
-                         record["area_id"], record["observed_at"], (record["camera"] or {}).get("layer_enabled"),
+                         record["cached_candidates"], record["area_id"], record["observed_at"],
+                         (record["camera"] or {}).get("layer_enabled"), (record["camera"] or {}).get("page_language"),
                          record["last_success_at"], record["ms"]["total"], delivery_ms, record["source_error"],
                          record["read_errors"], failed)
                 if record["coverage"] is not None:
@@ -223,7 +226,7 @@ class LiveMonitor:
                               or self.profile.center_marker_location)
                 source = YandexMapsSource(ctl, self.profile,
                                           card_timeout_ms=8_500 if self.profile.attach_map_preview else 2_000,
-                                          detail_detector=self.detector if use_detail else None)
+                                          detail_detector=self.detail_detector if use_detail else None)
                 try:
                     summary = run(source, self.detector, self.cycle_config, store.live_parser_path, output=publish,
                                   stop_event=self.stop_event, quiet_first_pass=self.quiet_first_pass,

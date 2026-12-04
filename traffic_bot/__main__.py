@@ -193,7 +193,10 @@ def main():
             permit = None if args.check_config else profile.authorize(basis)
             if live_bounds is None:
                 raise ValueError("Укажите согласованные границы TELEGRAM_LIVE_BOUNDS для рассылки.")
-            detector = profile.detector_config.detector([decode_image(profile.template.read_bytes())])
+            template = decode_image(profile.template.read_bytes())
+            detail_detector = profile.detector_config.detector([template])
+            detector = (profile.overview_detector_config.detector([template])
+                        if profile.overview is not None else detail_detector)
             cycles = CycleConfig(args.cycles, profile.min_interval_ms)
             live_args = (profile, permit, detector, cycles)
         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -234,7 +237,8 @@ def main():
                 if live_args:
                     monitor = LiveMonitor(*live_args, handlers, channel=args.channel, headed=args.headed,
                                           quiet_first_pass=args.quiet_first_pass,
-                                          single_event_pilot=args.single_event_pilot, resume_live=args.resume_live)
+                                          single_event_pilot=args.single_event_pilot, resume_live=args.resume_live,
+                                          detail_detector=detail_detector)
                     builder.post_init(monitor.start).post_stop(monitor.stop).post_shutdown(monitor.stop)
                 elif publications is not None:
                     monitor = PublicationMonitor(feeds, channels, handlers)

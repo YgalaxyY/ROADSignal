@@ -6,7 +6,7 @@ import re
 import time
 from collections import deque
 from contextlib import suppress
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from email.utils import parsedate_to_datetime
 from itertools import cycle
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -19,7 +19,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeout
 from experiments.traffic_canvas.core import (
     MAX_MAP_PREVIEW_BYTES, Frame, LocationLookupHalted, MarkerDetails, SourceHalted,
 )
-from experiments.traffic_canvas.coverage import coverage_plan, project
+from experiments.traffic_canvas.coverage import coverage_plan, project, unproject
 from experiments.traffic_canvas.probe import (
     ACCIDENT_TITLES, BALLOON, FIELD, Coordinates, Location, decode_image, parse_card_fields, trfev_from_url,
 )
@@ -48,6 +48,15 @@ GRID_PAN_MARGIN_CSS = 80
 GRID_PAN_TOLERANCE_CSS = 4
 GRID_PROBE_X_CSS = 96
 GRID_PROBE_Y_CSS = 64
+OVERVIEW_MARKER_RECHECK_SECONDS = 120
+OVERVIEW_MARKER_SEPARATION_CSS = 24
+
+
+@dataclass(frozen=True)
+class ConfirmedOverviewMarker:
+    fingerprint: bytes
+    identifier: str
+    checked_at: float
 
 
 def is_main_document(request):
@@ -426,7 +435,8 @@ class YandexMapAdapter:
             query = urlencode({"ll": f"{camera.longitude:.8f},{camera.latitude:.8f}", "z": camera.zoom})
             parts = urlsplit(page.url)
             base = (parts._replace(query="", fragment="").geturl()
-                    if self.profile.grid and is_krasnodar_traffic_page(parts) else self.profile.url)
+                    if (self.profile.grid is not None or self.profile.overview is not None)
+                    and is_krasnodar_traffic_page(parts) else self.profile.url)
             response = self.navigate(page, page.goto, f"{base}?{query}")
         self.check_access(page)
         return response
@@ -440,24 +450,32 @@ class YandexMapAdapter:
 
     def layer_control(self, page, selector, *, enabled):
         control = page.locator(selector)
+        labels = "Дорожные события|Road events|Traffic alerts"
         if urlsplit(page.url).netloc == REGIONAL_MAP_HOST:
-            checked = "true" if enabled else "false"
-            regional = page.locator(f'[role="checkbox"][aria-checked="{checked}"]').filter(
-                has_text=re.compile(r"^\s*Yol uyarıları\s*$"),
-            )
-            control = control.or_(regional)
-        return control.filter(visible=True)
+            labels += "|Yol uyarıları"
+        checked = "true" if enabled else "false"
+        # Match the checkbox's own label even when its text is in a nested span.
+        localized = page.locator(f'[role="checkbox"][aria-checked="{checked}"]').filter(
+            has_text=re.compile(rf"^\s*(?:{labels})\s*$", re.IGNORECASE),
+        )
+        return control.or_(localized).filter(visible=True)
 
     def view_controls(self, page):
         return (self.layer_control(page, self.profile.layer_enabled_selector, enabled=True).count() == 1,
                 self.visible_once(page, self.profile.flat_selector))
 
     def regional_map_without_tilt(self, page):
+        tilt = page.locator(".map-tilt-rotate-control__tilt")
+        if (self.profile.overview is not None and self.target.zoom == self.profile.camera.zoom
+                and (self.permit is None or not self.permit.view_only)):
+            tilt = tilt.filter(visible=True)
         return (urlsplit(page.url).netloc == REGIONAL_MAP_HOST
                 and not self.profile.calibrations and self.profile.verified_window is None
-                and page.locator(".map-tilt-rotate-control__tilt").count() == 0)
+                and tilt.count() == 0)
 
     def usable_view_mode(self, page, flat):
+        if self.profile.overview is not None and self.target.zoom == self.profile.camera.zoom:
+            return self.grid_projection_verified and (flat or self.regional_map_without_tilt(page))
         if flat:
             return True
         # A fixed view or a detail only reads pixels in its own frame and verifies the event ID.
@@ -486,15 +504,33 @@ class YandexMapAdapter:
     def wait_ready(self, page, timeout_ms):
         self.require_event_access()
         self.check_access(page)
+        stage = "application"
         try:
             page.locator(self.profile.ready_selector).wait_for(state="visible", timeout=timeout_ms)
+            stage = "traffic_layer"
             self.wait_layer_enabled(page, timeout_ms)
-            if not self.usable_view_mode(page, self.visible_once(page, self.profile.flat_selector)):
-                if (self.profile.grid is not None and self.target.zoom == self.profile.camera.zoom
-                        and self.regional_map_without_tilt(page)):
+            stage = "view_mode"
+            flat = self.visible_once(page, self.profile.flat_selector)
+            if not self.usable_view_mode(page, flat):
+                at_overview = self.target.zoom == self.profile.camera.zoom
+                if (at_overview and ((self.profile.overview is not None and flat)
+                        or ((self.profile.grid is not None or self.profile.overview is not None)
+                            and self.regional_map_without_tilt(page)))):
+                    stage = "projection"
                     self.verify_grid_projection(page, timeout_ms)
                 else:
                     page.locator(self.profile.flat_selector).wait_for(state="visible", timeout=timeout_ms)
+                    if at_overview and self.profile.overview is not None:
+                        stage = "projection"
+                        self.verify_grid_projection(page, timeout_ms)
+        except PlaywrightTimeout:
+            self.check_access(page)
+            LOG.info("map_readiness_timeout stage=%s layer_enabled=%s layer_disabled=%s flat=%s regional_no_tilt=%s",
+                     stage, self.layer_control(page, self.profile.layer_enabled_selector, enabled=True).count(),
+                     self.layer_control(page, self.profile.layer_disabled_selector, enabled=False).count()
+                     if self.profile.layer_disabled_selector else None,
+                     self.visible_once(page, self.profile.flat_selector), self.regional_map_without_tilt(page))
+            raise
         finally:
             self.check_access(page)
 
@@ -507,15 +543,18 @@ class YandexMapAdapter:
         layer_enabled, flat = self.view_controls(page)
         available = (matches_camera(current, self.target) and bool(box and viewport) and ready
                      and layer_enabled and self.usable_view_mode(page, flat))
+        language, dpr = page.evaluate("() => [document.documentElement.lang || null, window.devicePixelRatio]")
         camera = {
             "center": {"latitude": current.latitude, "longitude": current.longitude} if current else None,
             "zoom": current.zoom if current else None, "viewport": viewport,
             "region": {"width": round(box["width"]), "height": round(box["height"])} if box else None,
-            "device_pixel_ratio": page.evaluate("() => window.devicePixelRatio"),
+            "device_pixel_ratio": dpr, "page_language": language,
             "application_ready": ready, "layer_enabled": layer_enabled,
             "flat": flat, "rotation": None,
             "grid_geometry": ("flat_control" if flat else "measured_regional")
             if self.profile.grid is not None and self.target.zoom == self.profile.camera.zoom and available else None,
+            "overview_projection_verified": (self.profile.overview is not None and self.grid_projection_verified
+                                             and self.target.zoom == self.profile.camera.zoom and available),
             "readiness": "ready" if available else "camera_or_layer_unverified",
         }
         return available, camera, current
@@ -734,6 +773,10 @@ class YandexMapsSource:
         self.grid_size = None
         self.coverage_ids = set()
         self.snapshot = None
+        self.cached_candidates = 0
+        self.overview_layout = None
+        self.overview_fingerprints = {}
+        self.confirmed_overview_markers: dict[tuple[int, int], ConfirmedOverviewMarker] = {}
         self.osm_roads = None
         if profile.osm_roads is not None:
             try:
@@ -795,11 +838,26 @@ class YandexMapsSource:
         known = event["location"]
         location = None
         preview = None
+        identifier = event["trfev"]
+        if (known is None and self.profile.overview is not None and self.profile.attach_map_preview
+                and self.detail_detector is not None and overview.camera.get("overview_projection_verified")):
+            hint = self.overview_focus_hint(overview, x, y)
+            details = self.refine_marker_location(
+                overview, identifier, None, None, refine_location=False, focus_hint=hint,
+            )
+            preview = details.preview
+            if details.location is not None:
+                if (preview is not None and details.location.address
+                        or self.profile.detail_zoom == MIN_CENTERED_PREVIEW_ZOOM):
+                    return details
+                return self.refine_marker_location(
+                    overview, identifier, details.location, preview, refine_location=False,
+                )
         if known is not None:
             location = Location(**{**known, "coordinates": Coordinates(**known["coordinates"])})
         elif self.profile.center_marker_location and self.detail_detector is not None:
-            centered = self.locate_centered_marker(overview, event["trfev"], x, y)
-            location, preview = centered.location, centered.preview
+            centered = self.locate_centered_marker(overview, identifier, x, y)
+            location, preview = centered.location, centered.preview or preview
             if location is not None and not self.profile.attach_map_preview:
                 return centered
         if location is None and self.profile.lookup_marker_location:
@@ -807,12 +865,21 @@ class YandexMapsSource:
         if location is None or self.detail_detector is None or self.profile.detail_zoom is None:
             return MarkerDetails(location, preview)
         try:
-            return self.refine_marker_location(overview, event["trfev"], location, preview,
+            return self.refine_marker_location(overview, identifier, location, preview,
                                                refine_location=known is None and self.profile.lookup_marker_location)
         except LocationLookupHalted:
             raise
         except SourceHalted as error:
             raise LocationLookupHalted(str(error), location, preview) from error
+
+    @staticmethod
+    def overview_focus_hint(overview, x, y):
+        view = overview.view
+        box = overview.camera["capture_box_css"]
+        center_x, center_y = project(view.longitude, view.latitude)
+        scale = 2 ** (view.zoom - 15)
+        return Coordinates(**unproject(center_x + (x - box["width"] / 2) / scale,
+                                      center_y + (y - box["height"] / 2) / scale))
 
     def centered_location(self, camera, offset, meters_per_pixel):
         point = Coordinates(camera.latitude, camera.longitude)
@@ -916,17 +983,21 @@ class YandexMapsSource:
         LOG.info("marker_center_unmatched trfev=%s candidates=%d", identifier, len(candidates))
         return None
 
-    def refine_marker_location(self, overview, identifier, location, preview, *, refine_location):
+    def refine_marker_location(self, overview, identifier, location, preview, *, refine_location, focus_hint=None):
         controller = self.controller
-        point = location.coordinates
-        target = Camera(point.latitude, point.longitude, self.profile.detail_zoom)
+        point = focus_hint if focus_hint is not None else location.coordinates
+        zoom = MIN_CENTERED_PREVIEW_ZOOM if focus_hint is not None else self.profile.detail_zoom
+        target = Camera(point.latitude, point.longitude, zoom)
         try:
             detail = controller.capture(target, self.timings)
             if not detail.available:
                 LOG.info("marker_detail_unavailable trfev=%s zoom=%g reason=%s", identifier, target.zoom,
                          detail.error or "camera_or_layer_unverified")
                 return MarkerDetails(location, preview)
-            radius = CENTER_SEARCH_RADIUS_CSS if location.method == "map_center" else math.inf
+            if focus_hint is not None:
+                radius = max(CENTER_SEARCH_RADIUS_CSS, 4 * 2 ** (zoom - overview.view.zoom))
+            else:
+                radius = CENTER_SEARCH_RADIUS_CSS if location.method == "map_center" else math.inf
             recaptured = self.capture_centered_view(detail.view, detail.camera["capture_box_css"], search_radius=radius)
             if recaptured is None:
                 LOG.info("marker_detail_unavailable trfev=%s zoom=%g reason=no_centered_frame_or_marker",
@@ -946,8 +1017,9 @@ class YandexMapsSource:
                 if refined is not None:
                     LOG.info("marker_location_resolved zoom=%g method=%s", detail.view.zoom, refined.method)
                     location = refined
-            elif (self.profile.grid is not None and location.method == "map_center"
-                  and detail.view.zoom >= MIN_CENTERED_PREVIEW_ZOOM > overview.view.zoom):
+            elif (focus_hint is not None or ((self.profile.grid is not None or self.profile.overview is not None)
+                  and location.method == "map_center"
+                  and detail.view.zoom >= MIN_CENTERED_PREVIEW_ZOOM > overview.view.zoom)):
                 if offset <= CENTER_TOLERANCE_CSS:
                     location = self.centered_location(detail.view, offset, None)
                     LOG.info("marker_detail_centered trfev=%s zoom=%g residual_css=%.2f", identifier,
@@ -984,6 +1056,19 @@ class YandexMapsSource:
 
     def capture_overview(self, camera, previous):
         controller = self.controller
+        if self.profile.overview is not None and previous and previous.available:
+            with suppress(PlaywrightError):
+                # A measured round trip can leave the camera a few pixels from the nominal center.
+                # Keep the measured camera only while the same unobstructed map view is still current.
+                if (controller.camera_matches(previous) and not trfev_from_url(controller.page.url)
+                        and is_krasnodar_traffic_page(urlsplit(controller.page.url))):
+                    current = controller.capture(previous.view, self.timings, current_view=True)
+                    if (current.available and current.view == previous.view
+                            and current.camera.get("capture_box_css") == previous.camera.get("capture_box_css")
+                            and is_krasnodar_traffic_page(urlsplit(current.camera["url"]))
+                            and not trfev_from_url(current.camera["url"])
+                            and controller.camera_matches(previous)):
+                        return current
         if self.profile.grid is not None and self.profile.refresh == "in_place" and previous and previous.available:
             def still_current():
                 return controller.camera_matches(previous)
@@ -1018,10 +1103,65 @@ class YandexMapsSource:
             self.controller.reload_required = True
             return replace(overview, available=False, source_state="error", error="InvalidImage"), None
 
+    def verify_overview_bounds(self, overview):
+        if not overview.camera.get("overview_projection_verified"):
+            return False
+        bounds = self.profile.overview
+        view = overview.view
+        box = overview.camera["capture_box_css"]
+        center_x, center_y = project(view.longitude, view.latitude)
+        left, top = project(bounds.west, bounds.north)
+        right, bottom = project(bounds.east, bounds.south)
+        scale = 2 ** (view.zoom - 15)
+        return (max(center_x - left, right - center_x) * scale <= box["width"] / 2 - GRID_EDGE_X_CSS
+                and max(center_y - top, bottom - center_y) * scale <= box["height"] / 2 - GRID_EDGE_Y_CSS)
+
+    def select_candidates(self, hits, image, retry_details):
+        if self.profile.overview is None:
+            return hits
+        self.overview_fingerprints.clear()
+        observed = {}
+        selected = []
+        due_for_recheck = []
+        now = time.monotonic()
+        for hit in hits:
+            position = hit.x, hit.y
+            fingerprint = self.overview_fingerprint(hit, hits, image)
+            if fingerprint is not None:
+                self.overview_fingerprints[position] = fingerprint
+                marker = self.confirmed_overview_markers.get(position)
+                if (marker is not None and marker.fingerprint == fingerprint
+                        and (retry_details is None or not retry_details(marker.identifier))):
+                    observed[position] = marker
+                    if now - marker.checked_at >= OVERVIEW_MARKER_RECHECK_SECONDS:
+                        due_for_recheck.append((marker.checked_at, position, hit))
+                    continue
+            selected.append(hit)
+        if not selected and due_for_recheck:
+            _, position, hit = min(due_for_recheck, key=lambda entry: entry[0])
+            del observed[position]
+            selected.append(hit)
+        self.confirmed_overview_markers = observed
+        self.cached_candidates = len(hits) - len(selected)
+        return selected
+
+    @staticmethod
+    def overview_fingerprint(hit, hits, image):
+        if any(other is not hit and math.hypot(hit.x - other.x, hit.y - other.y) < OVERVIEW_MARKER_SEPARATION_CSS
+               for other in hits):
+            return None
+        width, height = hit.width or 18, hit.height or 18
+        left, top = hit.x - width // 2, hit.y - height // 2
+        patch = image[max(0, top):top + height, max(0, left):left + width]
+        if patch.shape[:2] != (height, width):
+            return None
+        return patch.tobytes()
+
     def frames(self):
         self.timings.reset()
         self.candidates = []
         self.rejected = self.detail_checks = 0
+        self.cached_candidates = 0
         self.area_id, camera = next(self.areas) if self.areas is not None else ("pilot", self.profile.camera)
         overview, image = self.decode_overview(self.capture_overview(camera, self.snapshot))
         if image is not None and self.areas is None and self.profile.grid is not None:
@@ -1044,16 +1184,46 @@ class YandexMapsSource:
             self.areas = None
             self.coverage_ids.clear()
             overview = replace(overview, available=False, source_state="error", error="GridGeometryChanged")
-        if image is not None and self.profile.grid is None:
+        if image is not None and self.profile.overview is not None:
+            if self.verify_overview_bounds(overview):
+                bounds = self.profile.overview
+                height, width = image.shape
+                self.area_id = (f"overview:{camera.latitude:.8f}:{camera.longitude:.8f}:z{camera.zoom:g}"
+                                f":{width}x{height}:{bounds.west:g},{bounds.south:g},{bounds.east:g},{bounds.north:g}")
+                if self.coverage_ids != {self.area_id}:
+                    LOG.info("overview_bounds_verified zoom=%g viewport=%sx%s", camera.zoom, width, height)
+                self.coverage_ids = {self.area_id}
+            else:
+                self.coverage_ids.clear()
+                image = None
+                overview = replace(overview, available=False, source_state="error", error="OverviewBoundsUnverified")
+        if image is not None and self.profile.grid is None and self.profile.overview is None:
             height, width = image.shape
             self.area_id = f"pilot:{camera.latitude:.8f}:{camera.longitude:.8f}:z{camera.zoom:g}:{width}x{height}"
             self.coverage_ids = {self.area_id}
+        if self.profile.overview is not None:
+            layout = None
+            if image is not None:
+                box = overview.camera["capture_box_css"]
+                url = urlsplit(overview.camera["url"])
+                layout = (self.controller.page, url.netloc, url.path, overview.view,
+                          tuple(box[key] for key in ("x", "y", "width", "height")))
+            if layout != self.overview_layout or layout is None:
+                self.confirmed_overview_markers.clear()
+                self.overview_layout = layout
         self.snapshot = overview
 
         def read_card(x, y):
             try:
                 reply = self.timings.measure("card", self.read_overview, overview, x, y)
                 self.rejected += reply["status"] == "not_accident"
+                position = x, y
+                fingerprint = self.overview_fingerprints.get(position)
+                if (fingerprint is not None and reply["status"] == "ok" and reply["trfev"]
+                        and not reply.get("view_invalidated") and not reply.get("halt_after_record")):
+                    self.confirmed_overview_markers[position] = ConfirmedOverviewMarker(
+                        fingerprint, reply["trfev"], time.monotonic(),
+                    )
                 return reply
             except PlaywrightError:
                 self.controller.reload_required = True
