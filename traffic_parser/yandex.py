@@ -1292,7 +1292,8 @@ class YandexMapsSource:
         radius = max(100, location.get("accuracy_m") or 0)
         lat_margin = radius / 110_000
         lon_margin = lat_margin / math.cos(math.radians(latitude))
-        camera = Camera(latitude, longitude, max(14, int(self.snapshot.view.zoom)))
+        detail_zoom = self.profile.detail_zoom if self.profile.overview is not None else None
+        camera = Camera(latitude, longitude, max(14, int(self.snapshot.view.zoom), int(detail_zoom or 0)))
         required = tiles_covering(Bounds(longitude - lon_margin, latitude - lat_margin,
                                         longitude + lon_margin, latitude + lat_margin), int(camera.zoom))
         if not required:
@@ -1304,6 +1305,7 @@ class YandexMapsSource:
         }), fragment="").geturl()
         confirmed = False
         reason = "unverified_view"
+        coverage = None
         try:
             adapter.require_event_access()
             adapter.target = camera
@@ -1326,8 +1328,10 @@ class YandexMapsSource:
                     reason = "card_link_not_cleared"
                 elif current.hostname != parts.hostname or not matches_camera(camera_from_url(page.url), camera):
                     reason = "view_changed"
-                elif coverage.version is None or coverage.revision is None:
+                elif coverage.state != "complete":
                     reason = "layer_incomplete"
+                elif coverage.version is None or coverage.revision is None:
+                    reason = "layer_mixed"
                 else:
                     reason = "layer_not_fresh"
                     with suppress(ValueError):
@@ -1349,7 +1353,9 @@ class YandexMapsSource:
         finally:
             if not adapter.blocked:
                 self.restore_overview(self.snapshot)
-        LOG.info("marker_removal_public_link trfev=%s confirmed=%s reason=%s", identifier, confirmed, reason)
+        LOG.info("marker_removal_public_link trfev=%s confirmed=%s reason=%s zoom=%g tiles=%s/%d version=%s",
+                 identifier, confirmed, reason, camera.zoom, coverage.loaded if coverage is not None else None,
+                 len(required), coverage.version if coverage is not None else None)
         return confirmed
 
     def select_candidates(self, hits, image, retry_details, *, force_reobserve=False):
