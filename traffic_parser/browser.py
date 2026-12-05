@@ -166,8 +166,9 @@ def open_controller(channel, width, height, timeout_ms, diagnostics=False, *, he
     # On Windows, Chrome can leave a protected cache directory in its temporary profile.
     # Playwright's driver has a shutdown deadline when its pipe closes, unlike Browser.close().
     driver_shutdown = live_permit is not None and sys.platform == "win32" and channel == "chrome"
+    browser_args = ["--lang=ru", "--disable-translate"] if live_permit is not None and channel == "chrome" else []
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(channel=channel, timeout=10_000, headless=headless)
+        browser = playwright.chromium.launch(channel=channel, timeout=10_000, headless=headless, args=browser_args)
         try:
             context = browser.new_context(
                 viewport={"width": width, "height": height}, device_scale_factor=device_pixel_ratio,

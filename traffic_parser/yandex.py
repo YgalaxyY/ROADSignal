@@ -536,6 +536,15 @@ class YandexMapAdapter:
         stage = "application"
         try:
             page.locator(self.profile.ready_selector).wait_for(state="visible", timeout=timeout_ms)
+            stage = "cookie_banner"
+            essential_cookies = page.get_by_role("button", name=re.compile(
+                r"^(Allow essential cookies|Разрешить необходимые файлы cookie|Yalnızca gerekli çerezlere izin ver)$",
+                re.I,
+            )).filter(visible=True)
+            if essential_cookies.count() == 1:
+                self.perform_action(page, essential_cookies.click, timeout=timeout_ms)
+                essential_cookies.wait_for(state="hidden", timeout=timeout_ms)
+                LOG.info("map_cookie_banner_closed selection=essential")
             stage = "traffic_layer"
             self.wait_layer_enabled(page, timeout_ms)
             stage = "view_mode"
