@@ -1,5 +1,5 @@
 [Unit]
-Description=ROADSignal Telegram demo
+Description=ROADSignal Krasnodar LIVE
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=180
@@ -9,15 +9,23 @@ StartLimitBurst=5
 Type=simple
 User=roadsignal
 Group=roadsignal
-WorkingDirectory=/opt/roadsignal
+WorkingDirectory=/opt/roadsignal/current
 EnvironmentFile=/etc/roadsignal/roadsignal.env
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/roadsignal/browsers
+Environment=HOME=/var/lib/roadsignal
 StateDirectory=roadsignal
 StateDirectoryMode=0700
+RuntimeDirectory=roadsignal
+RuntimeDirectoryMode=0700
 UMask=0077
-ExecStart=/opt/roadsignal/.venv/bin/python -m traffic_bot
+ExecStartPre=/opt/roadsignal/current/.venv/bin/python -m deploy.prepare_live
+ExecStart=/opt/roadsignal/current/.venv/bin/python -m traffic_bot --channel chromium --quiet-first-pass --require-complete-live-alerts --live-profile traffic_parser/yandex-live.krasnodar.toml --live-boundary captures/krasnodar-city-boundary.geojson --managed-stop-file /run/roadsignal/stop
 Restart=on-failure
-RestartSec=15s
+RestartSec=30s
+RestartPreventExitStatus=2 3 4
+KillMode=mixed
+TimeoutStopSec=15min
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict

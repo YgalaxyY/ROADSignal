@@ -196,91 +196,18 @@ ROADSignal сначала сохраняет карточку, затем при
 
 ## Запуск на Ubuntu VPS
 
-Из корня проекта в PowerShell подготовьте копию файлов Git и утверждённого шаблона. Подставьте адрес VPS в `$Vps`. Команда выводит имя отдельной папки для переноса. Действующий `.env`, рабочие базы и диагностические кадры остаются в исходной рабочей копии.
+Соберите один установочный файл из коммита с нужной версией. Для сборки нужны рабочий городской профиль и его три картографических ресурса в `captures/`.
 
 ```powershell
-$Vps = 'ubuntu@YOUR_SERVER_IP'
-$stageName = 'roadsignal-' + [Guid]::NewGuid().ToString('N')
-$stagePath = Join-Path ([IO.Path]::GetTempPath()) $stageName
-git checkout-index --all ('--prefix=' + $stagePath.Replace('\', '/') + '/')
-if ($LASTEXITCODE -ne 0) { throw 'Не удалось подготовить файлы Git.' }
-$assetPath = Join-Path $stagePath 'captures/poc-004-detection'
-New-Item -ItemType Directory -Path $assetPath -Force | Out-Null
-Copy-Item -LiteralPath 'captures/poc-004-detection/overview-template-1.png' -Destination $assetPath -ErrorAction Stop
-scp -r $stagePath "${Vps}:~/"
-if ($LASTEXITCODE -ne 0) { throw 'Не удалось перенести файлы на VPS.' }
-Write-Output $stageName
+.\.venv\Scripts\python.exe deploy\build_vps.py
 ```
 
-На Ubuntu 24.04 подставьте выведенное имя в `upload_dir`. Остановите локальную копию бота перед серверным запуском с тем же токеном.
+Перенесите `captures/roadsignal-vps.run` на Ubuntu 24.04 x86_64. Установщик подготовит Chromium, Python и службу systemd. Настройки и рабочие базы хранятся на сервере отдельно.
 
 ```bash
-upload_dir="$HOME/ИМЯ_ПАПКИ_ИЗ_POWERSHELL"
-sudo install -d -m 0755 /opt/roadsignal
-sudo cp -a "$upload_dir/." /opt/roadsignal/
-sudo apt-get update
-sudo apt-get install -y python3-venv libgl1 libglib2.0-0t64
-id -u roadsignal >/dev/null 2>&1 || sudo useradd --system --user-group --shell /usr/sbin/nologin roadsignal
-cd /opt/roadsignal
-sudo python3 -m venv .venv
-sudo .venv/bin/python -m pip install -r requirements.txt
-sudo install -d -m 0700 /etc/roadsignal
-sudo touch /etc/roadsignal/roadsignal.env
-sudo chmod 0600 /etc/roadsignal/roadsignal.env
+sudo bash roadsignal-vps.run
 sudoedit /etc/roadsignal/roadsignal.env
-```
-
-В `roadsignal.env` задайте `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ADMIN_ID` и `TELEGRAM_DB_PATH=/var/lib/roadsignal/state.db`. Базовая служба запускает Telegram-демо. Для LIVE используется настройка ниже.
-
-```bash
-sudo install -m 0644 deploy/roadsignal.service /etc/systemd/system/roadsignal.service
-sudo systemd-analyze verify /etc/systemd/system/roadsignal.service
-sudo systemctl daemon-reload
 sudo systemctl enable --now roadsignal
-sudo journalctl -u roadsignal -n 30 --no-pager
 ```
 
-При падении systemd перезапускает бот. После повторных неудачных запусков исправьте причину, затем выполните `sudo systemctl reset-failed roadsignal` и `sudo systemctl restart roadsignal`. Для обновления остановите службу, сделайте резервную копию `/var/lib/roadsignal`, замените код и обновите зависимости в `.venv`. Настройки в `/etc/roadsignal` и файлы состояния в `/var/lib/roadsignal` хранятся отдельно от кода.
-
-### Включение LIVE в systemd
-
-После подтверждённого пилота подготовьте рабочий файл `traffic_parser/yandex-live.krasnodar.toml` на основе черновика. Внесите согласованные границы и `min_interval_ms`. В `/etc/roadsignal/roadsignal.env` запишите те же границы в `TELEGRAM_LIVE_BOUNDS` и действующее основание в `ROADSIGNAL_LIVE_BASIS`.
-
-В непрерывном режиме локальный сбой запуска Chromium завершает процесс с кодом `1`, и применяется `Restart=on-failure`. При явном ограничении источника останавливается монитор карты, а бот остаётся доступен для диагностики. После такого ограничения запускать монитор снова следует только после [подтверждения штатного режима](docs/PROJECT_STATE.md#штатное-возобновление-браузерного-пилота).
-
-```bash
-cd /opt/roadsignal
-sudo cp -n traffic_parser/yandex-live.krasnodar-proposed.toml traffic_parser/yandex-live.krasnodar.toml
-sudoedit /opt/roadsignal/traffic_parser/yandex-live.krasnodar.toml
-sudoedit /etc/roadsignal/roadsignal.env
-sudo env PLAYWRIGHT_BROWSERS_PATH=/opt/roadsignal/chromium .venv/bin/python -m playwright install --with-deps chromium
-sudo install -d -m 0755 /etc/systemd/system/roadsignal.service.d
-sudoedit /etc/systemd/system/roadsignal.service.d/live.conf
-```
-
-Содержимое `live.conf`. Для тихого запуска добавьте `--quiet-first-pass` в конец `ExecStart`.
-
-```ini
-[Service]
-Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/roadsignal/chromium
-RestartPreventExitStatus=2
-CPUAccounting=yes
-MemoryAccounting=yes
-KillMode=mixed
-ExecStart=
-ExecStart=/opt/roadsignal/.venv/bin/python -m traffic_bot --live-profile traffic_parser/yandex-live.krasnodar.toml --confirm-live-access ${ROADSIGNAL_LIVE_BASIS}
-```
-
-```bash
-sudo systemd-analyze verify /etc/systemd/system/roadsignal.service
-sudo systemctl daemon-reload
-sudo systemctl enable roadsignal
-sudo systemctl restart roadsignal
-sudo journalctl -u roadsignal -n 50 --no-pager
-sudo systemctl show roadsignal -p MemoryCurrent -p MemoryPeak -p CPUUsageNSec
-sudo du -sh /opt/roadsignal /var/lib/roadsignal
-```
-
-Остановить службу можно командой `sudo systemctl stop roadsignal`. Для следующих запусков используйте `sudo systemctl start roadsignal`.
-
-[Установка Chromium](https://playwright.dev/python/docs/browsers) · [Настройки запуска systemd](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html) · [Постоянный каталог состояния](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#StateDirectory=)
+[Требования, подготовка токена и базы, проверка и откат](deploy/VPS.md)
