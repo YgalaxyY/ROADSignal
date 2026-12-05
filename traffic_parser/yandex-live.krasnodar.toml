@@ -1,5 +1,5 @@
 # LIVE-наблюдение согласованной зоны Краснодара на одном обзорном виде Chrome.
-url = "https://yandex.ru/maps/35/krasnodar/probki/"
+url = "https://yandex.com.tr/maps/35/krasnodar/trafik/"
 template = "../captures/krasnodar-live-20261204T135405192Z.accident.png"
 osm_roads = "../captures/osm-roads-krasnodar.json"
 refresh = "in_place"
