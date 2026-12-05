@@ -370,7 +370,7 @@ class Delivery:
                 try:
                     if photo is not None:
                         caption, keyboard = photo_caption(event)
-                        media = InputMediaPhoto(InputFile(photo, filename="road-incident.jpg"),
+                        media = InputMediaPhoto(photo, filename="road-incident.jpg",
                                                 caption=caption, parse_mode=ParseMode.HTML)
                         message = await bot.edit_message_media(**common, media=media, reply_markup=keyboard)
                         if (getattr(message, "message_id", None) != edit.message_id
