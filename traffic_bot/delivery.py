@@ -23,7 +23,7 @@ from traffic_parser.live_profile import is_krasnodar_traffic_page
 from traffic_parser.sources import RecordedSource
 
 from .storage import TelegramStore, is_live_alert, is_publication_alert
-from .ui import EVENT_TITLES, display_time, field, short_text
+from .ui import EVENT_TITLES, display_observed_duration, display_time, field, short_text
 
 
 LOG = logging.getLogger(__name__)
@@ -150,6 +150,8 @@ def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, In
         lines.append(f"📝 {description}")
     if removed and (removed_at := display_time(event.get("removed_at"), date=True, require_offset=True)):
         lines.append(f"Снятие отметки обнаружено · {removed_at}")
+        if duration := display_observed_duration(event.get("first_seen_at"), event.get("removed_at")):
+            lines.append(f"Активна по наблюдениям ROADSignal · {duration}")
     if lines:
         sections.append("\n".join(lines))
     sections.append(footer)

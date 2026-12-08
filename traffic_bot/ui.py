@@ -33,7 +33,7 @@ def field(value, limit):
     return escape(short_text(value, limit), quote=False)
 
 
-def display_time(value, *, date=False, require_offset=False):
+def parse_time(value, *, require_offset=False):
     if not isinstance(value, str):
         return None
     try:
@@ -45,8 +45,28 @@ def display_time(value, *, date=False, require_offset=False):
             return None
         # Older SQLite history stores CURRENT_TIMESTAMP without a UTC offset.
         moment = moment.replace(tzinfo=timezone.utc)
+    return moment
+
+
+def display_time(value, *, date=False, require_offset=False):
+    moment = parse_time(value, require_offset=require_offset)
+    if moment is None:
+        return None
     pattern = "%d.%m.%Y, %H:%M" if date else "%H:%M"
     return f"{moment.astimezone(KRASNODAR_TIME):{pattern}} МСК"
+
+
+def display_observed_duration(first_seen_at, removed_at):
+    first_seen = parse_time(first_seen_at, require_offset=True)
+    removed = parse_time(removed_at, require_offset=True)
+    if first_seen is None or removed is None or removed <= first_seen:
+        return None
+    minutes = (removed - first_seen) // timedelta(minutes=1)
+    if minutes == 0:
+        return "менее минуты"
+    days, minutes = divmod(minutes, 24 * 60)
+    hours, minutes = divmod(minutes, 60)
+    return " ".join(f"{count} {unit}" for count, unit in ((days, "д"), (hours, "ч"), (minutes, "мин")) if count)
 
 
 def today_utc():
