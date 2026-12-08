@@ -110,16 +110,17 @@ def camera_delta_css(first, second):
     return (x2 - x1) * scale, (y2 - y1) * scale
 
 
-def encode_map_preview(png, hit):
+def encode_map_preview(png, hit=None):
     image = cv.imdecode(np.frombuffer(png, dtype=np.uint8), cv.IMREAD_COLOR)
     if image is None:
         return None
     height, width = image.shape[:2]
     if width + height > 10_000 or max(width, height) > 20 * min(width, height):
         return None
-    radius = max(hit.width or 18, hit.height or 18) // 2 + 6
-    cv.circle(image, (hit.x, hit.y), radius, (0, 0, 0), 4, cv.LINE_AA)
-    cv.circle(image, (hit.x, hit.y), radius, (35, 220, 255), 2, cv.LINE_AA)
+    if hit is not None:
+        radius = max(hit.width or 18, hit.height or 18) // 2 + 6
+        cv.circle(image, (hit.x, hit.y), radius, (0, 0, 0), 4, cv.LINE_AA)
+        cv.circle(image, (hit.x, hit.y), radius, (35, 220, 255), 2, cv.LINE_AA)
     success, jpeg = cv.imencode(".jpg", image, [cv.IMWRITE_JPEG_QUALITY, 85])
     return jpeg.tobytes() if success and jpeg.nbytes <= MAX_MAP_PREVIEW_BYTES else None
 
@@ -910,6 +911,27 @@ class YandexMapsSource:
         return location
 
     def lookup_location(self, overview, event, x, y):
+        details = self.lookup_marker_details(overview, event, x, y)
+        if details.preview is not None or not (self.profile.overview and self.profile.attach_map_preview):
+            return details
+        point = event.get("overview_point")
+        if point is None or not overview.camera.get("overview_projection_verified"):
+            return details
+        camera = Camera(point["latitude"], point["longitude"], MIN_CENTERED_PREVIEW_ZOOM)
+        preview = None
+        try:
+            preview = self.preview_public_card(event, camera)
+        except SourceHalted as error:
+            raise LocationLookupHalted(str(error), details.location) from error
+        finally:
+            if not self.controller.adapter.blocked:
+                try:
+                    self.restore_overview(overview)
+                except SourceHalted as error:
+                    raise LocationLookupHalted(str(error), details.location, preview) from error
+        return MarkerDetails(details.location, preview)
+
+    def lookup_marker_details(self, overview, event, x, y):
         known = event["location"]
         location = None
         preview = None
@@ -946,6 +968,52 @@ class YandexMapsSource:
             raise
         except SourceHalted as error:
             raise LocationLookupHalted(str(error), location, preview) from error
+
+    def preview_public_card(self, event, camera):
+        """Capture a close view with the exact public incident card if the icon is missing."""
+        parts = urlsplit(event.get("event_url") or "")
+        identifier = event["trfev"]
+        if not is_krasnodar_traffic_page(parts) or trfev_from_url(parts.geturl()) != identifier:
+            return None
+        controller = self.controller
+        adapter, page = controller.adapter, controller.page
+        url = parts._replace(query=urlencode({
+            "ll": f"{camera.longitude:.8f},{camera.latitude:.8f}", "z": camera.zoom, "trfev": identifier,
+        }), fragment="").geturl()
+        card = page.locator(BALLOON)
+        title = card.locator(f"{FIELD}title")
+
+        def exact_accident_card():
+            return (trfev_from_url(page.url) == identifier and card.count() == 1
+                    and title.inner_text(timeout=self.card_timeout_ms).strip().lower() in ACCIDENT_TITLES)
+
+        try:
+            adapter.require_event_access()
+            adapter.target = camera
+            adapter.navigate(page, page.goto, url)
+            adapter.wait_ready(page, controller.timeout_ms)
+            card.wait_for(state="visible", timeout=self.card_timeout_ms)
+            available, _, view = adapter.inspect(page)
+            if not (available and exact_accident_card()):
+                return None
+            # The public card may show the reporter's profile link.
+            source = card.get_by_text(re.compile(r"^(Источник|Source|Kaynak)\s*:", re.I))
+            author = card.locator(f"{FIELD}source-link")
+            png = controller.region.screenshot(scale="css", timeout=controller.timeout_ms,
+                                               mask=[source, author, card.locator("a")], mask_color="#ffffff")
+            available, _, after = adapter.inspect(page)
+            if not (available and after == view and exact_accident_card()):
+                return None
+            preview = encode_map_preview(png)
+            if preview is not None:
+                LOG.info("marker_public_card_preview_ready trfev=%s zoom=%g", identifier, camera.zoom)
+            return preview
+        except SourceHalted:
+            raise
+        except (PlaywrightError, ValueError, cv.error) as error:
+            adapter.check_halted()
+            LOG.info("marker_public_card_preview_unavailable error=%s", type(error).__name__)
+            return None
 
     @staticmethod
     def overview_focus_hint(overview, x, y):
