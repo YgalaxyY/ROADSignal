@@ -17,10 +17,9 @@ py -3.12 -m venv .venv
 .\start_city_live.cmd --check-config
 ```
 
-4. В PowerShell на новом ПК задайте действующее основание доступа и запустите монитор.
+4. При подтверждённых условиях доступа запустите монитор из корня проекта в PowerShell.
 
 ```powershell
-$env:ROADSIGNAL_LIVE_BASIS = '<подтверждённое основание доступа>'
 .\start_city_live.cmd
 ```
 

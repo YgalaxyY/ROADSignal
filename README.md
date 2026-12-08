@@ -120,7 +120,6 @@ start_pilot.cmd
 
 ```powershell
 .\start_city_live.cmd --check-config
-$env:ROADSIGNAL_LIVE_BASIS = Read-Host 'Подтверждённое основание доступа'
 .\start_city_live.cmd
 ```
 

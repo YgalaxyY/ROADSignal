@@ -203,6 +203,8 @@ def main():
             basis = args.confirm_live_access
             if (args.owner_only or managed_live) and basis is None:
                 basis = os.environ.get("ROADSIGNAL_LIVE_BASIS")
+            if managed_live and not (basis or "").strip():
+                basis = "Штатный городской мониторинг ROADSignal"
             permit = None if args.check_config else profile.authorize(basis)
             if live_bounds is None:
                 raise ValueError("Укажите согласованные границы TELEGRAM_LIVE_BOUNDS для рассылки.")
