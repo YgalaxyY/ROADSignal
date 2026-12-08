@@ -361,7 +361,8 @@ class LiveMonitor:
                 source = YandexMapsSource(ctl, self.profile,
                                           card_timeout_ms=8_500 if self.profile.attach_map_preview else 2_000,
                                           detail_detector=self.detail_detector if use_detail else None,
-                                          overview_filter=near_city if boundary is not None else None)
+                                          overview_filter=near_city if boundary is not None else None,
+                                          quick_overview_details=early_delivery_enabled)
                 try:
                     summary = run(source, self.detector, self.cycle_config, store.live_parser_path, output=publish,
                                   stop_event=self.stop_event, quiet_first_pass=self.quiet_first_pass,

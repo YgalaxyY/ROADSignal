@@ -118,7 +118,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                      or (force_reobserve is not None and force_reobserve()))
             return source.select_candidates(
                 source.candidates, image, retry_details if retry_pending_details is not None else None,
-                force_reobserve=force,
+                force_reobserve=force, limit_detail_rechecks=on_confirmed is not None,
             )
         return source.candidates
 
@@ -156,7 +156,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                               enrich_new=coverage_ready if retry_pending_details is not None else None,
                               retry_details=retry_details if retry_pending_details is not None else None,
                               record_detail_attempt=state.record_detail_attempt if isinstance(source, YandexMapsSource) else None,
-                              on_confirmed=publish_confirmed if on_confirmed is not None else None)
+                              on_confirmed=publish_confirmed if on_confirmed is not None else None,
+                              enrichment_limit=1 if on_confirmed is not None else None)
         for cycle, name, result in monitor(source, processor, cycle_config, sleep=wait, stop_event=stop_event):
             snapshot = source.snapshot
             candidate_count = len(source.candidates)
@@ -184,8 +185,11 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 generation = source.road_event_generation
                 complete_read = (bounds is None and status in ("empty", "events") and snapshot.application_ready is True
                                  and source.coverage_ids == {source.area_id}
-                                 and not (outside_candidates or result["invalidated_reads"] or result["unknown"]))
-                empty_overview = (source.profile.overview is not None and status == "empty" and candidate_count == 0)
+                                 and not (result["invalidated_reads"] or result["unknown"]))
+                # The geographic filter excludes distant candidates, but they still block nearby
+                # absence checks through the unfiltered source.candidates in absence_visible().
+                empty_overview = (source.profile.overview is not None and status == "empty"
+                                  and candidate_count == outside_candidates)
                 if not complete_read or (generation is None and snapshot.data_freshness != "loading"):
                     state.absent.clear()
                 if (generation is not None and (observed_ids or empty_overview)

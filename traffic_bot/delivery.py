@@ -246,7 +246,8 @@ class Delivery:
             return "live_coordinates_missing"
         if require_approximate and location.get("accuracy") != "approximate":
             return "approximate_point_missing"
-        if not (short_text(location.get("address"), 300) or short_text((event.get("card") or {}).get("address"), 300)):
+        if require_approximate and not (
+                short_text(location.get("address"), 300) or short_text((event.get("card") or {}).get("address"), 300)):
             return "street_or_landmark_missing"
         if map_preview is None:
             return "map_preview_missing"
@@ -339,13 +340,15 @@ class Delivery:
                     else:
                         self.store.finish_attempt(event_key, chat_id, None)
                     if early:
-                        LOG.info("telegram_live_initial_sent event_key=%s message_id=%d confirmed_at=%s protected=%s",
-                                 event_key, message.message_id, event.get("confirmed_at"),
+                        LOG.info("telegram_live_initial_sent event_key=%s message_id=%d confirmed_at=%s "
+                                 "first_captured_at=%s protected=%s",
+                                 event_key, message.message_id, event.get("confirmed_at"), event.get("first_captured_at"),
                                  getattr(message, "has_protected_content", None))
                     elif strict_photo:
                         action = "telegram_photo_pilot_sent" if require_photo else "telegram_live_photo_sent"
-                        LOG.info("%s event_key=%s message_id=%d protected=%s", action, event_key, message.message_id,
-                                 getattr(message, "has_protected_content", None))
+                        LOG.info("%s event_key=%s message_id=%d confirmed_at=%s first_captured_at=%s protected=%s",
+                                 action, event_key, message.message_id, event.get("confirmed_at"),
+                                 event.get("first_captured_at"), getattr(message, "has_protected_content", None))
                     sent += 1
         return sent, failed
 

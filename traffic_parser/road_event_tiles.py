@@ -43,7 +43,7 @@ class _TileTransfer:
     request: Request | None
     version: str | None
     state: Literal["loading", "complete", "failed"] = "loading"
-    png_response: bool = False
+    valid_response: bool = False
     finished_at: float = 0.0
 
 
@@ -129,15 +129,16 @@ class RoadEventTiles:
         transfer = self._pending.get(response.request)
         if transfer is not None:
             content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
-            transfer.png_response = (
-                response.status == 200 and content_type == "image/png" and not response.from_service_worker
+            # The map's renderer returns successful 204 image responses for empty tiles.
+            transfer.valid_response = (
+                response.status in (200, 204) and content_type == "image/png" and not response.from_service_worker
             )
 
     def _finish(self, request: Request, *, completed: bool) -> None:
         transfer = self._pending.pop(request, None)
         if transfer is not None:
             transfer.request = None
-            transfer.state = "complete" if completed and transfer.png_response else "failed"
+            transfer.state = "complete" if completed and transfer.valid_response else "failed"
             transfer.finished_at = time.monotonic()
 
     def request_finished(self, request: Request) -> None:

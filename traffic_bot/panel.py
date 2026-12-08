@@ -37,6 +37,8 @@ def source_status(phase, cycle):
         return "🔴 Кадр недоступен"
     if cycle.get("status") == "read_error":
         return "🔴 Карточки недоступны"
+    if cycle.get("data_freshness") == "stale":
+        return "🟡 Данные дорожного слоя устарели"
     if cycle.get("status") == "degraded":
         return "🟡 Кадр доступен, цикл завершён с ошибками"
     if source_is_ready(phase, cycle):
@@ -47,6 +49,8 @@ def source_status(phase, cycle):
 def freshness(phase, cycle):
     if phase != "running" or not cycle.get("frame_available"):
         return "Нет подтверждения"
+    if cycle.get("data_freshness") == "stale":
+        return "Устарела"
     return "Подтверждена" if cycle.get("data_freshness") == "confirmed" else "Не подтверждена"
 
 

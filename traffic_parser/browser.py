@@ -134,11 +134,12 @@ class BrowserController:
                                 source_state="loading" if isinstance(error, PlaywrightTimeout) else "error",
                                 application_ready=application_ready, data_freshness=data_freshness)
 
-    def read_card(self, x, y, timeout_ms, *, snapshot=None):
+    def read_card(self, x, y, timeout_ms, *, snapshot=None, before_close=None):
+        options = {"before_close": before_close} if before_close is not None else {}
         if snapshot is None:
-            return self.adapter.read_card(self.page, self.region, x, y, timeout_ms)
+            return self.adapter.read_card(self.page, self.region, x, y, timeout_ms, **options)
         return self.adapter.read_card(self.page, self.region, x, y, timeout_ms,
-                                      camera_matches=lambda: self.camera_matches(snapshot))
+                                      camera_matches=lambda: self.camera_matches(snapshot), **options)
 
     def camera_matches(self, snapshot):
         if self.reload_required or self.page is None or self.page.is_closed():

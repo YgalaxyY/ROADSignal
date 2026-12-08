@@ -46,6 +46,7 @@ class CardReply(TypedDict):
 
 
 CardReader = Callable[[int, int], CardReply]
+ConfirmingCardReader = Callable[[int, int, Callable[[CardReply], None]], CardReply]
 PixelLocator = Callable[[int, int], Location | None]
 Detector = Callable[[np.ndarray], list[Detection]]
 NotificationSink = Callable[[dict], None]
@@ -71,6 +72,7 @@ class Frame:
     observation: dict | None = None
     lookup_location: EventLocator | None = None
     capture_map_preview: bool = False
+    read_confirmed_card: ConfirmingCardReader | None = None
 
 
 class FrameSource(Protocol):
@@ -153,7 +155,7 @@ def normalize_event(response: CardReply, estimate: Callable[[], Location | None]
 class Processor:
     def __init__(self, detector: Detector, state: State, notify: NotificationSink, bounds: Bounds | None = None,
                  *, measure=None, enrich_new=None, retry_details=None, record_detail_attempt=None,
-                 on_confirmed: NotificationSink | None = None):
+                 on_confirmed: NotificationSink | None = None, enrichment_limit: int | None = None):
         self.detector = detector
         self.state = state
         self.notify = notify
@@ -163,6 +165,56 @@ class Processor:
         self.retry_details = retry_details
         self.record_detail_attempt = record_detail_attempt
         self.on_confirmed = on_confirmed
+        self.enrichment_limit = enrichment_limit
+
+    def _normalize_observation(self, frame, response, x, y):
+        event = self.measure(
+            "normalize", normalize_event, response,
+            lambda: frame.locate_pixel(x, y)
+            if frame.locate_pixel and not response.get("view_invalidated") else None,
+        )
+        location = event["location"]
+        if self.bounds is not None and (location is None or not self.bounds.contains(location["coordinates"])):
+            return None
+        if frame.observation is not None:
+            event.update(frame.observation, confirmed=True, source=frame.source, event_url=response.get("event_url"))
+            event["observation_valid"] = not (response.get("view_invalidated") or response.get("halt_after_record"))
+            for key in ("verified_window_bounds", "map_observation"):
+                if key in response:
+                    event[key] = response[key]
+            if event["observation_valid"] and "overview_point" in response:
+                event["overview_point"] = response["overview_point"]
+        return event
+
+    def _publish_confirmed(self, event, result, fields):
+        try:
+            self.measure("confirmed", self.on_confirmed, event)
+        except SourceHalted:
+            raise
+        except Exception as error:
+            result["delivery_errors"] += 1
+            LOG.error("early_notification_failed", extra={"fields": {
+                **fields, "trfev": event["trfev"], "error_type": type(error).__name__,
+            }})
+
+    def _register_observation(self, response, event, result, fields):
+        halt_after_record = response.get("halt_after_record")
+        confirmed_at = None
+        if (self.on_confirmed is not None and event.get("origin") == "live"
+                and event.get("observation_valid") is True and event["trfev"] is not None):
+            confirmed_at = event["confirmed_at"] = datetime.now(timezone.utc).isoformat()
+        try:
+            new = self.state.register(event)
+        except Exception as error:
+            if halt_after_record is not None:
+                raise halt_after_record from error
+            raise
+        if halt_after_record is not None:
+            raise halt_after_record
+        observed = {**event, "new": new}
+        if confirmed_at is not None and event.get("confirmed_at") == confirmed_at:
+            self._publish_confirmed(observed, result, fields)
+        return observed
 
     def _lookup_location(self, lookup, event, x, y, fields, *, capture_map_preview):
         halt = None
@@ -221,76 +273,64 @@ class Processor:
             LOG.warning("frame_unavailable", extra={"fields": fields})
         for hit in hits:
             halt_after_record = None
+            event = observed = registration_error = None
+
+            def register_before_close(response):
+                nonlocal observed, registration_error
+                try:
+                    event = self._normalize_observation(frame, response, hit.x, hit.y)
+                except SourceHalted:
+                    raise
+                except (TypeError, ValueError):
+                    return
+                if event is not None and event.get("observation_valid") is True:
+                    try:
+                        observed = self._register_observation(response, event, result, fields)
+                    except Exception as error:
+                        registration_error = error
+
             try:
-                response = frame.read_card(hit.x, hit.y)
+                if self.on_confirmed is not None and frame.read_confirmed_card is not None:
+                    response = frame.read_confirmed_card(hit.x, hit.y, register_before_close)
+                else:
+                    response = frame.read_card(hit.x, hit.y)
                 halt_after_record = response.get("halt_after_record")
                 if response["status"] == "card_error":
                     raise ValueError("Карточка недоступна.")
                 if response["status"] != "ok":
                     continue
-                event = self.measure(
-                    "normalize", normalize_event, response,
-                    lambda: frame.locate_pixel(hit.x, hit.y)
-                    if frame.locate_pixel and not response.get("view_invalidated") else None,
-                )
+                if observed is None and registration_error is None:
+                    event = self._normalize_observation(frame, response, hit.x, hit.y)
             except SourceHalted:
                 raise
             except Exception as error:
                 if halt_after_record is not None:
                     raise halt_after_record from error
+                if registration_error is not None:
+                    raise registration_error from error
                 result["read_errors"] += 1
                 LOG.warning("card_read_failed", extra={"fields": {
                     **fields, "x": hit.x, "y": hit.y, "error_type": type(error).__name__,
                 }})
                 continue
-            location = event["location"]
-            if self.bounds is not None and (location is None or not self.bounds.contains(location["coordinates"])):
-                if halt_after_record is not None:
-                    raise halt_after_record
-                continue
-            if frame.observation is not None:
-                event.update(frame.observation, confirmed=True, source=frame.source,
-                             event_url=response.get("event_url"))
-                event["observation_valid"] = not response.get("view_invalidated") and halt_after_record is None
-                if "verified_window_bounds" in response:
-                    event["verified_window_bounds"] = response["verified_window_bounds"]
-                if "map_observation" in response:
-                    event["map_observation"] = response["map_observation"]
-                if event["observation_valid"] and "overview_point" in response:
-                    event["overview_point"] = response["overview_point"]
-            confirmed_at = None
-            if (self.on_confirmed is not None and event.get("origin") == "live"
-                    and event.get("observation_valid") is True and event["trfev"] is not None):
-                confirmed_at = event["confirmed_at"] = datetime.now(timezone.utc).isoformat()
-            try:
-                new = self.state.register(event)
-            except Exception as error:
-                if halt_after_record is not None:
-                    raise halt_after_record from error
-                raise
-            if halt_after_record is not None:
-                raise halt_after_record
-            observed = {**event, "new": new}
-            if confirmed_at is not None and event.get("confirmed_at") == confirmed_at:
-                try:
-                    self.measure("confirmed", self.on_confirmed, observed)
-                except SourceHalted:
-                    raise
-                except Exception as error:
-                    result["delivery_errors"] += 1
-                    LOG.error("early_notification_failed", extra={"fields": {
-                        **fields, "trfev": event["trfev"], "error_type": type(error).__name__,
-                    }})
+            if halt_after_record is not None and (observed is not None or registration_error is not None or event is None):
+                raise halt_after_record from registration_error
+            if registration_error is not None:
+                raise registration_error
+            if observed is None:
+                if event is None:
+                    continue
+                observed = self._register_observation(response, event, result, fields)
+            location, new, identifier = observed["location"], observed["new"], observed["trfev"]
             result["events"].append(observed)
             if response.get("view_invalidated"):
                 result["invalidated_reads"] += 1
-            elif event["trfev"] is not None:
-                result["observed_ids"].add(event["trfev"])
+            elif identifier is not None:
+                result["observed_ids"].add(identifier)
             if new is False:
-                result["duplicates"].append(event["trfev"])
+                result["duplicates"].append(identifier)
             elif new is None:
                 result["unknown"] += 1
-            identifier = event["trfev"]
             if (lookup is not None and identifier is not None and identifier not in location_lookups
                     and not response.get("view_invalidated") and (location is None or frame.capture_map_preview)):
                 if new is True and (self.enrich_new is None or self.enrich_new()):
@@ -299,9 +339,13 @@ class Processor:
                     location_lookups[identifier] = (observed, hit.x, hit.y)
 
         if lookup is not None:
-            for observed, x, y in location_lookups.values():
+            for observed, x, y in list(location_lookups.values())[:self.enrichment_limit]:
+                previous_location = observed["location"]
                 self._lookup_location(lookup, observed, x, y, fields,
                                       capture_map_preview=frame.capture_map_preview)
+                if (self.on_confirmed is not None and observed.get("observation_valid") is True
+                        and observed["location"] != previous_location):
+                    self._publish_confirmed(observed, result, fields)
 
         for event in self.state.pending():
             identifier = event["trfev"]

@@ -16,6 +16,23 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def location_is_more_precise(previous, refined):
+    if previous.get("method") == refined.get("method") == "map_center":
+        old_radius = previous.get("accuracy_m")
+        new_radius = refined.get("accuracy_m")
+        if all(type(radius) in (int, float) and math.isfinite(radius) and radius > 0
+               for radius in (old_radius, new_radius)) and old_radius != new_radius:
+            return new_radius < old_radius
+    return None
+
+
+def prefer_refined_location(previous, refined):
+    more_precise = location_is_more_precise(previous, refined)
+    if more_precise is not None:
+        return more_precise
+    return not previous.get("address") and bool(refined.get("address"))
+
+
 class ParserState(SQLiteState):
     def __init__(self, database, timings, source):
         super().__init__(database)
@@ -108,6 +125,12 @@ class ParserState(SQLiteState):
             return
         self.absent.pop(identifier, None)
         event.update(first_seen_at=first, last_seen_at=now, processed_at=now)
+        if previous.get("first_captured_at"):
+            event["first_captured_at"] = previous["first_captured_at"]
+        elif (not previous or previous.get("observation_valid") is False) and (
+            event.get("observation_valid") is True and event.get("observed_at")
+        ):
+            event["first_captured_at"] = event["observed_at"]
         if "confirmed_at" in event and previous and previous.get("observation_valid") is not False:
             if "confirmed_at" in previous:
                 event["confirmed_at"] = previous["confirmed_at"]
@@ -124,8 +147,14 @@ class ParserState(SQLiteState):
         }
         location = event["location"]
         previous_location = previous.get("location")
-        if location is None or (previous_location and previous_location.get("address") and not location.get("address")):
+        if location is None:
             location = previous_location
+        elif previous_location:
+            more_precise = location_is_more_precise(previous_location, location)
+            if more_precise is False or (
+                more_precise is None and previous_location.get("address") and not location.get("address")
+            ):
+                location = previous_location
         latest["location"] = location
         latest["event_url"] = event.get("event_url") or previous.get("event_url")
         self.database.execute("""
@@ -137,7 +166,7 @@ class ParserState(SQLiteState):
         """, (identifier, json.dumps(latest, ensure_ascii=False), first, now, count))
 
     def record_observation_location(self, identifier, location):
-        return self._fill_location("parser_events", identifier, location, complete_address=True)
+        return self._fill_location("parser_events", identifier, location, prefer_location=prefer_refined_location)
 
     def record_detail_attempt(self, identifier):
         with self.database:

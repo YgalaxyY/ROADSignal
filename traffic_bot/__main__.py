@@ -114,7 +114,7 @@ def main():
                         help="Один вид, одна доставка владельцу и проверка повтора метки.")
     parser.add_argument("--quiet-first-pass", action="store_true", help="Сохранить первый полный проход без рассылки.")
     parser.add_argument("--require-complete-live-alerts", action="store_true",
-                        help="Отправлять LIVE-ДТП только с улицей или ориентиром, точкой и снимком.")
+                        help="Для полной карточки LIVE-ДТП требовать проверенную точку и снимок.")
     parser.add_argument("--owner-only", action="store_true", help="Ограничить доступ и рассылку чатом владельца.")
     parser.add_argument("--publication-config", type=Path, help="Читать дополнительные источники только для владельца.")
     parser.add_argument("--publication-once", action="store_true", help="Проверить RSS одним проходом без polling.")

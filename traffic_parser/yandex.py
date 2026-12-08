@@ -57,6 +57,7 @@ ROAD_EVENT_RENDER_SETTLE_SECONDS = 1
 ROAD_EVENT_LOAD_WAIT_SECONDS = 8
 ROAD_EVENT_MAX_AGE = timedelta(minutes=10)
 ROAD_EVENT_RECHECK_SECONDS = 75
+ROAD_EVENT_STALE_RETRY_MAX_SECONDS = 600
 ROAD_EVENT_CONTROL_RADIUS_CSS = 128
 ROAD_EVENT_LINK_SETTLE_SECONDS = 4
 ESSENTIAL_COOKIES_LABEL = re.compile(
@@ -145,7 +146,7 @@ class FreshCardReader:
         page.wait_for_function("() => !new URL(location.href).searchParams.has('trfev')", timeout=timeout_ms)
         self.check_access(page)
 
-    def read(self, page, click, timeout_ms):
+    def read(self, page, click, timeout_ms, *, before_close=None):
         previous = trfev_from_url(page.url)
         self.clear(page, timeout_ms)
         reply = CARD_ERROR
@@ -187,6 +188,9 @@ class FreshCardReader:
             raise
         except (PlaywrightTimeout, ValueError):
             pass
+        else:
+            if before_close is not None and reply["status"] == "ok":
+                before_close(reply)
         finally:
             try:
                 self.clear(page, timeout_ms)
@@ -816,7 +820,7 @@ class YandexMapAdapter:
             finally:
                 self.marker_lookup_host = None
 
-    def read_card(self, page, region, x, y, timeout_ms, *, camera_matches=None):
+    def read_card(self, page, region, x, y, timeout_ms, *, camera_matches=None, before_close=None):
         self.require_event_access()
         verified_bounds = None
 
@@ -838,7 +842,11 @@ class YandexMapAdapter:
                     verified_bounds = asdict(window.bounds)
             page.mouse.click(*self.visible_map_point(page, region, box, x, y))
 
-        reply = self.card_reader.read(page, lambda: self.perform_action(page, click), timeout_ms)
+        def confirm(reply):
+            before_close({**reply, "verified_window_bounds": verified_bounds})
+
+        options = {"before_close": confirm} if before_close is not None else {}
+        reply = self.card_reader.read(page, lambda: self.perform_action(page, click), timeout_ms, **options)
         if reply["status"] == "ok":
             reply["verified_window_bounds"] = verified_bounds
         return reply
@@ -847,12 +855,14 @@ class YandexMapAdapter:
 class YandexMapsSource:
     name = "yandex_live"
 
-    def __init__(self, controller, profile, card_timeout_ms, detail_detector=None, overview_filter=None):
+    def __init__(self, controller, profile, card_timeout_ms, detail_detector=None, overview_filter=None, *,
+                 quick_overview_details=False):
         self.controller = controller
         self.profile = profile
         self.card_timeout_ms = card_timeout_ms
         self.detail_detector = detail_detector
         self.overview_filter = overview_filter
+        self.quick_overview_details = quick_overview_details
         self.timings = Measurements()
         self.areas = None
         self.grid_size = None
@@ -866,6 +876,9 @@ class YandexMapsSource:
         self.road_event_layer = None
         self.road_event_generation = None
         self.road_event_batch = None
+        self.stale_generation = None
+        self.stale_recheck_at = None
+        self.stale_recheck_delay = ROAD_EVENT_RECHECK_SECONDS
         self.removal_recheck_at = None
         self.removal_rechecks = 0
         self.removal_recheck_limit = 0
@@ -960,7 +973,7 @@ class YandexMapsSource:
             )
             preview = details.preview
             if details.location is not None:
-                if (preview is not None and details.location.address
+                if (preview is not None and (details.location.address or self.quick_overview_details)
                         or self.profile.detail_zoom == MIN_CENTERED_PREVIEW_ZOOM):
                     return details
                 return self.refine_marker_location(
@@ -1222,7 +1235,13 @@ class YandexMapsSource:
 
     def capture_overview(self, camera, previous):
         controller = self.controller
-        if (self.removal_recheck_at is not None and time.monotonic() >= self.removal_recheck_at
+        now = time.monotonic()
+        if (self.stale_recheck_at is not None and now >= self.stale_recheck_at
+                and previous is not None and previous.available):
+            with suppress(PlaywrightError):
+                if controller.camera_matches(previous) and self.overview_is_current():
+                    return self.recheck_stale_overview(previous, now)
+        if (self.removal_recheck_at is not None and now >= self.removal_recheck_at
                 and previous is not None and previous.available and controller.camera_matches(previous)):
             self.removal_rechecks += 1
             self.removal_recheck_at = None
@@ -1233,8 +1252,7 @@ class YandexMapsSource:
             with suppress(PlaywrightError):
                 # A measured round trip can leave the camera a few pixels from the nominal center.
                 # Keep the measured camera only while the same unobstructed map view is still current.
-                if (controller.camera_matches(previous) and not trfev_from_url(controller.page.url)
-                        and is_krasnodar_traffic_page(urlsplit(controller.page.url))):
+                if controller.camera_matches(previous) and self.overview_is_current():
                     current = controller.capture(previous.view, self.timings, current_view=True)
                     if (current.available and current.view == previous.view
                             and current.camera.get("capture_box_css") == previous.camera.get("capture_box_css")
@@ -1257,6 +1275,26 @@ class YandexMapsSource:
                     if current is not None:
                         return controller.capture(current, self.timings, current_view=True)
         return controller.capture(camera, self.timings)
+
+    def overview_is_current(self):
+        url = self.controller.page.url
+        return is_krasnodar_traffic_page(urlsplit(url)) and not trfev_from_url(url)
+
+    def recheck_stale_overview(self, previous, now):
+        controller = self.controller
+        delay = self.stale_recheck_delay
+        self.stale_recheck_at = now + delay
+        self.stale_recheck_delay = min(delay * 2, ROAD_EVENT_STALE_RETRY_MAX_SECONDS)
+        LOG.info("overview_reopen_stale version=%s next_retry_seconds=%d", self.stale_generation.isoformat(), delay)
+        try:
+            controller.adapter.navigate(controller.page, controller.page.reload)
+        except PlaywrightError as error:
+            controller.adapter.check_halted()
+            reason = type(error).__name__
+            LOG.warning("overview_reopen_stale_failed reason=%s", reason)
+            return replace(previous, available=False, source_state="error", error=reason)
+        # A reload alone does not establish freshness. Inspect all tiles of the verified view again.
+        return controller.capture(previous.view, self.timings, current_view=True)
 
     def update_removal_recheck(self, pending_absences, fresh_overview):
         if not pending_absences:
@@ -1334,9 +1372,25 @@ class YandexMapsSource:
             generation = datetime.strptime(coverage.version, "%Y.%m.%d.%H.%M.%S").replace(tzinfo=timezone.utc)
         except ValueError:
             return overview
-        if not timedelta() <= datetime.fromisoformat(overview.observed_at) - generation <= ROAD_EVENT_MAX_AGE:
+        age = datetime.fromisoformat(overview.observed_at) - generation
+        if not timedelta() <= age <= ROAD_EVENT_MAX_AGE:
+            if self.profile.overview is not None and age > ROAD_EVENT_MAX_AGE:
+                if self.stale_generation is None:
+                    self.stale_recheck_at = time.monotonic()
+                    self.stale_generation = generation
+                else:
+                    self.stale_generation = max(self.stale_generation, generation)
             self.road_event_layer["state"] = "stale"
             return replace(overview, data_freshness="stale")
+        if self.stale_generation is not None:
+            if generation <= self.stale_generation:
+                self.road_event_layer["state"] = "stale"
+                return replace(overview, data_freshness="stale")
+            LOG.info("overview_freshness_recovered previous=%s current=%s",
+                     self.stale_generation.isoformat(), generation.isoformat())
+            self.stale_generation = None
+            self.stale_recheck_at = None
+            self.stale_recheck_delay = ROAD_EVENT_RECHECK_SECONDS
         self.road_event_generation = generation
         self.road_event_batch = required, coverage.revision
         return replace(overview, data_freshness="confirmed")
@@ -1441,7 +1495,8 @@ class YandexMapsSource:
                     reason = "layer_not_fresh"
                     with suppress(ValueError):
                         refreshed = datetime.strptime(coverage.version, "%Y.%m.%d.%H.%M.%S").replace(tzinfo=timezone.utc)
-                        if generation <= refreshed <= datetime.now(timezone.utc):
+                        checked_at = datetime.now(timezone.utc)
+                        if generation <= refreshed and timedelta() <= checked_at - refreshed <= ROAD_EVENT_MAX_AGE:
                             view = current.geturl(), coverage.revision, coverage.version
                             reason = "view_unstable"
                 now = time.monotonic()
@@ -1460,13 +1515,14 @@ class YandexMapsSource:
                  len(required), coverage.version if coverage is not None else None)
         return confirmed, reason
 
-    def select_candidates(self, hits, image, retry_details, *, force_reobserve=False):
+    def select_candidates(self, hits, image, retry_details, *, force_reobserve=False, limit_detail_rechecks=False):
         if self.profile.overview is None:
             return hits
         self.overview_fingerprints.clear()
         observed = {}
         selected = []
         due_for_recheck = []
+        due_for_details = []
         now = time.monotonic()
         for hit in hits:
             if (self.overview_filter is not None
@@ -1479,15 +1535,21 @@ class YandexMapsSource:
                 self.overview_fingerprints[position] = fingerprint
                 marker = self.confirmed_overview_markers.get(position)
                 if (not force_reobserve and marker is not None
-                        and self.overview_marker_matches(marker.fingerprint, fingerprint)
-                        and (retry_details is None or not retry_details(marker.identifier))):
+                        and self.overview_marker_matches(marker.fingerprint, fingerprint)):
+                    needs_details = retry_details is not None and retry_details(marker.identifier)
+                    if needs_details and not limit_detail_rechecks:
+                        selected.append(hit)
+                        continue
                     observed[position] = marker
-                    if now - marker.checked_at >= OVERVIEW_MARKER_RECHECK_SECONDS:
+                    if needs_details:
+                        due_for_details.append((marker.checked_at, position, hit))
+                    elif now - marker.checked_at >= OVERVIEW_MARKER_RECHECK_SECONDS:
                         due_for_recheck.append((marker.checked_at, position, hit))
                     continue
             selected.append(hit)
-        if not selected and due_for_recheck:
-            _, position, hit = min(due_for_recheck, key=lambda entry: entry[0])
+        due = due_for_details or (due_for_recheck if not selected else [])
+        if due:
+            _, position, hit = min(due, key=lambda entry: entry[0])
             del observed[position]
             selected.append(hit)
         self.confirmed_overview_markers = observed
@@ -1575,9 +1637,9 @@ class YandexMapsSource:
         overview = self.inspect_road_event_layer(overview, image)
         self.snapshot = overview
 
-        def read_card(x, y):
+        def read_card(x, y, before_close=None):
             try:
-                reply = self.timings.measure("card", self.read_overview, overview, x, y)
+                reply = self.timings.measure("card", self.read_overview, overview, x, y, before_close)
                 self.rejected += reply["status"] == "not_accident"
                 position = x, y
                 fingerprint = self.overview_fingerprints.get(position)
@@ -1602,22 +1664,37 @@ class YandexMapsSource:
         yield Frame(self.area_id, self.name, image, read_card, locate, observation={
             "observed_at": self.snapshot.observed_at, "area_id": self.area_id, "origin": "live",
             "data_freshness": self.snapshot.data_freshness,
-        }, lookup_location=lookup if use_lookup else None, capture_map_preview=self.profile.attach_map_preview)
+        }, lookup_location=lookup if use_lookup else None, capture_map_preview=self.profile.attach_map_preview,
+            read_confirmed_card=read_card if self.profile.overview is not None and self.profile.attach_map_preview else None)
 
-    def read_overview(self, overview, x, y):
+    def read_overview(self, overview, x, y, before_close=None):
         if not self.controller.camera_matches(overview):
             return CARD_ERROR
-        reply = self.controller.read_card(x, y, self.card_timeout_ms, snapshot=overview)
+        map_observation = {
+            "marker_css": {"x": x, "y": y},
+            "center": overview.camera["center"], "zoom": overview.camera["zoom"],
+            "capture_box_css": overview.camera["capture_box_css"],
+        }
+
+        def add_overview_point(reply):
+            if overview.camera.get("overview_projection_verified"):
+                reply["overview_point"] = asdict(self.overview_focus_hint(overview, x, y))
+
+        def confirm(reply):
+            if (self.controller.camera_matches(overview)
+                    and trfev_from_url(self.controller.page.url) == reply["trfev"]):
+                reply["map_observation"] = map_observation
+                add_overview_point(reply)
+                before_close(reply)
+
+        options = {"before_close": confirm} if before_close is not None else {}
+        reply = self.controller.read_card(x, y, self.card_timeout_ms, snapshot=overview, **options)
         if reply["status"] == "card_error":
             # A late DOM response from this click must not be reused for the next candidate.
             self.controller.reload_required = True
             return reply
         if reply["status"] == "ok":
-            reply["map_observation"] = {
-                "marker_css": {"x": x, "y": y},
-                "center": overview.camera["center"], "zoom": overview.camera["zoom"],
-                "capture_box_css": overview.camera["capture_box_css"],
-            }
+            reply["map_observation"] = map_observation
         try:
             same_view = not reply.get("view_invalidated") and self.controller.camera_matches(overview)
         except (SourceHalted, PlaywrightError) as error:
@@ -1632,8 +1709,8 @@ class YandexMapsSource:
             if reply["status"] != "ok":
                 return CARD_ERROR
             return {**reply, "view_invalidated": True, "verified_window_bounds": None}
-        if reply["status"] == "ok" and overview.camera.get("overview_projection_verified"):
-            reply["overview_point"] = asdict(self.overview_focus_hint(overview, x, y))
+        if reply["status"] == "ok":
+            add_overview_point(reply)
         if (reply["status"] != "ok" or self.profile.attach_map_preview or self.detail_detector is None
                 or self.profile.detail_zoom is None
                 or reply["card"].get("coordinates")):
