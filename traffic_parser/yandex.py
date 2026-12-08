@@ -59,6 +59,10 @@ ROAD_EVENT_MAX_AGE = timedelta(minutes=10)
 ROAD_EVENT_RECHECK_SECONDS = 75
 ROAD_EVENT_CONTROL_RADIUS_CSS = 128
 ROAD_EVENT_LINK_SETTLE_SECONDS = 4
+ESSENTIAL_COOKIES_LABEL = re.compile(
+    r"^(?:Allow (?:only )?essential cookies|Разрешить (?:только )?необходимые файлы cookie"
+    r"|Yalnızca gerekli çerezlere izin ver)$", re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -531,6 +535,25 @@ class YandexMapAdapter:
         finally:
             self.check_access(page)
 
+    def dismiss_cookie_banner(self, page, timeout_ms):
+        button = page.get_by_role("button", name=ESSENTIAL_COOKIES_LABEL).filter(visible=True)
+        if button.count() != 1:
+            return
+
+        def click_if_visible():
+            # The banner can disappear while perform_action waits for the source interval.
+            if button.count() != 1:
+                return
+            try:
+                button.click(timeout=timeout_ms)
+            except PlaywrightTimeout:
+                if button.count():
+                    raise
+
+        self.perform_action(page, click_if_visible)
+        button.wait_for(state="hidden", timeout=timeout_ms)
+        LOG.info("map_cookie_banner_closed selection=essential")
+
     def wait_ready(self, page, timeout_ms):
         self.require_event_access()
         self.check_access(page)
@@ -538,14 +561,7 @@ class YandexMapAdapter:
         try:
             page.locator(self.profile.ready_selector).wait_for(state="visible", timeout=timeout_ms)
             stage = "cookie_banner"
-            essential_cookies = page.get_by_role("button", name=re.compile(
-                r"^(Allow essential cookies|Разрешить необходимые файлы cookie|Yalnızca gerekli çerezlere izin ver)$",
-                re.I,
-            )).filter(visible=True)
-            if essential_cookies.count() == 1:
-                self.perform_action(page, essential_cookies.click, timeout=timeout_ms)
-                essential_cookies.wait_for(state="hidden", timeout=timeout_ms)
-                LOG.info("map_cookie_banner_closed selection=essential")
+            self.dismiss_cookie_banner(page, timeout_ms)
             stage = "traffic_layer"
             self.wait_layer_enabled(page, timeout_ms)
             stage = "view_mode"
