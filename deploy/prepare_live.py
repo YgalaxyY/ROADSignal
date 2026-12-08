@@ -29,9 +29,14 @@ def main():
     check_owner_database(database, admin_id, allow_other_recipients=True)
 
 
-if __name__ == "__main__":
+def cli():
     try:
         main()
     except (OSError, ValueError, sqlite3.Error) as error:
         print(str(error), file=sys.stderr)
-        sys.exit(2)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(cli())
