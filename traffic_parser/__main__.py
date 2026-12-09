@@ -109,17 +109,33 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                "consecutive_failed_cycles": 0, "startup_ms": startup_ms}
     measurements = defaultdict(lambda: deque(maxlen=256))
     last_removal_attempt = None
+    pending_presence_check = True
+    paced_overview = fast_overview_preview is not None and isinstance(source, YandexMapsSource)
 
     def detect(image):
+        nonlocal pending_presence_check
         source.candidates = timings.measure("detect", detector, image)
         if isinstance(source, YandexMapsSource):
             generation = source.road_event_generation
             fresh_batch = generation is not None and (source.area_id, generation) != last_removal_attempt
-            force = (on_reobserved is not None or fresh_batch
-                     or (force_reobserve is not None and force_reobserve()))
+            pending_presence_check = fresh_batch
+            if fresh_batch and paced_overview and source.profile.overview is not None:
+                cached = source.cached_overview_ids(source.candidates, image)
+                # All hits are potential neighbours here. The exact removal check still requires confirmed reads.
+                controls = [{"x": hit.x, "y": hit.y} for hit in source.candidates]
+                pending_presence_check = state.has_missing_overview_event(
+                    source.area_id, source.profile.overview, cached,
+                    lambda event: source.absence_visible(event, controls, empty_overview=not cached),
+                )
+                if not pending_presence_check:
+                    state.absent.clear()
+            ready_for_recheck = not paced_overview or source.controller.adapter.action_ready(time.monotonic())
+            explicit_recheck = on_reobserved is not None or (ready_for_recheck and force_reobserve is not None
+                                                            and force_reobserve())
             return source.select_candidates(
                 source.candidates, image, retry_details if retry_pending_details is not None else None,
-                force_reobserve=force, limit_detail_rechecks=on_confirmed is not None,
+                force_reobserve=explicit_recheck or pending_presence_check, limit_detail_rechecks=on_confirmed is not None,
+                paced=paced_overview, reuse_batch=paced_overview and pending_presence_check and not explicit_recheck,
             )
         return source.candidates
 
@@ -161,13 +177,18 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                               record_detail_attempt=state.record_detail_attempt if isinstance(source, YandexMapsSource) else None,
                               on_confirmed=publish_confirmed if on_confirmed is not None else None,
                               enrichment_limit=1 if on_confirmed is not None else None,
-                              fast_overview_preview=fast_overview_preview)
+                              fast_overview_preview=fast_overview_preview,
+                              defer_enrichment=lambda: source.deferred_candidates > 0 or source.stale_recheck_at is not None
+                              if paced_overview else False)
         for cycle, name, result in monitor(source, processor, cycle_config, sleep=wait, stop_event=stop_event):
             snapshot = source.snapshot
             candidate_count = len(source.candidates)
             cached_candidates = getattr(source, "cached_candidates", 0)
+            deferred_candidates = getattr(source, "deferred_candidates", 0)
             outside_candidates = getattr(source, "outside_candidates", 0)
-            attempted_candidates = candidate_count - cached_candidates - outside_candidates
+            selected_candidates = getattr(source, "selected_candidates", None)
+            attempted_candidates = (candidate_count - cached_candidates - outside_candidates
+                                    if selected_candidates is None else selected_candidates)
             read_failed = result["available"] and 0 < result["read_errors"] == attempted_candidates
             if not result["available"]:
                 status = "unavailable"
@@ -176,7 +197,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             elif result["read_errors"] or result["delivery_errors"]:
                 status = "degraded"
             else:
-                status = "events" if result["events"] or cached_candidates else "empty"
+                status = "events" if result["events"] or cached_candidates or deferred_candidates else "empty"
             timings.measure("sqlite", state.record_area, source.area_id, status)
             if covered is not None and status in ("empty", "events"):
                 covered.add(source.area_id)
@@ -196,17 +217,31 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                                   and candidate_count == outside_candidates)
                 if not complete_read or (generation is None and snapshot.data_freshness != "loading"):
                     state.absent.clear()
-                if (generation is not None and (observed_ids or empty_overview)
+                if (pending_presence_check and generation is not None and (observed_ids or cached_candidates or empty_overview)
                         and (source.area_id, generation) != last_removal_attempt):
-                    last_removal_attempt = source.area_id, generation
                     confirmed_reads = sum(event.get("observation_valid") is True for event in result["events"])
-                    if (complete_read and not cached_candidates and confirmed_reads == len(observed_ids)
-                            and source.road_event_batch_unchanged()):
+                    controls = [marker for event in result["events"]
+                                if (marker := (event.get("map_observation") or {}).get("marker_css")) is not None]
+                    proof_ids = observed_ids
+                    all_read = not cached_candidates and confirmed_reads == len(observed_ids)
+                    if paced_overview:
+                        evidence = {position: marker.identifier for position, marker in source.confirmed_overview_markers.items()
+                                    if source.road_event_batch is not None and marker.batch == source.road_event_batch}
+                        for event in result["events"]:
+                            marker = (event.get("map_observation") or {}).get("marker_css")
+                            if marker is not None and event.get("observation_valid") is True and event["trfev"] in observed_ids:
+                                evidence[marker["x"], marker["y"]] = event["trfev"]
+                        proof_ids = set(evidence.values())
+                        controls = [{"x": x, "y": y} for x, y in evidence]
+                        all_read = len(proof_ids) == len(evidence) == candidate_count - outside_candidates
+                        if (any(count >= source.profile.removal_observations - 1 for count in state.absent.values())
+                                and not source.controller.adapter.action_ready(time.monotonic())):
+                            all_read = False
+                    if complete_read and all_read and source.road_event_batch_unchanged():
+                        last_removal_attempt = source.area_id, generation
                         evidence_bounds = source.profile.overview or source.profile.verified_window.bounds
-                        controls = [marker for event in result["events"]
-                                    if (marker := (event.get("map_observation") or {}).get("marker_css")) is not None]
                         removed_ids = timings.measure(
-                            "sqlite", lambda: state.record_presence(source.area_id, snapshot.observed_at, observed_ids,
+                            "sqlite", lambda: state.record_presence(source.area_id, snapshot.observed_at, proof_ids,
                                                                     evidence_bounds, source.profile.removal_observations,
                                                                     generation=generation,
                                                                     absence_visible=lambda event: source.absence_visible(
@@ -220,7 +255,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                         for identifier in removed_ids:
                             LOG.info("live_marker_removal_confirmed trfev=%s generation=%s empty=%s",
                                      identifier, generation.isoformat(), empty_overview)
-                    else:
+                    elif not paced_overview:
+                        last_removal_attempt = source.area_id, generation
                         state.absent.clear()
                 source.update_removal_recheck(len(state.absent), generation is not None)
             if output_directory is not None and cycle <= diagnostic_limit:
@@ -249,6 +285,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 "camera": snapshot.camera, "source_error": snapshot.error,
                 "road_event_layer": road_event_layer,
                 "candidates": [asdict(hit) for hit in source.candidates], "cached_candidates": cached_candidates,
+                "deferred_candidates": deferred_candidates,
                 "outside_candidates": outside_candidates, "rejected": source.rejected,
                 "detail_checks": getattr(source, "detail_checks", 0),
                 "observed_ids": sorted(observed_ids), "removed_ids": removed_ids,

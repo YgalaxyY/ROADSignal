@@ -111,8 +111,7 @@ class LiveDeliveryQueue:
                     ))
                 if self.edits_waiting and not self.initial_waiting and not self.paused():
                     self.edits_waiting = False
-                    await self.delivery.update_live_messages(bot, should_pause=self.pause_edits,
-                                                             fast_overview=self.fast_overview)
+                    await self.delivery.update_live_messages(bot, should_pause=self.pause_edits)
             except (OSError, sqlite3.Error) as error:
                 self.record_counts((0, 1))
                 LOG.warning("telegram_live_queue_failed error=%s", type(error).__name__)
@@ -396,7 +395,8 @@ class LiveMonitor:
                     if catchup_enabled and store.has_pending_observed_catchup(exclude_recipient_id=self.handlers.admin_id):
                         if queued := store.enqueue_observed(observed_ids, **catchup_options):
                             LOG.info("telegram_current_events_queued count=%d", queued)
-                        if not (record["cached_candidates"] or record["invalidated_reads"] or record["unknown"]):
+                        if not (record["cached_candidates"] or record["deferred_candidates"]
+                                or record["invalidated_reads"] or record["unknown"]):
                             store.finish_observed_catchup(**catchup_options)
                     if self.delivery_queue is not None and record["data_freshness"] == "confirmed":
                         # The adapter retains only current, matching marker fingerprints.
@@ -441,13 +441,13 @@ class LiveMonitor:
                               read_errors=record["read_errors"], send_errors=failed)
                 LOG.info("LIVE · цикл %s · источник %s/%s · свежесть %s · кандидатов %s · подтверждено %s · "
                          "новых %s · дубликатов %s · доставлено %s · ошибок %s · "
-                         "без повторного клика %s · за городом на обзоре %s · область %s · кадр %s · "
+                         "без повторного клика %s · отложено %s · за городом на обзоре %s · область %s · кадр %s · "
                          "дорожный слой %s · язык карты %s · "
                          "последний успешный цикл %s · "
                          "обработка %.0f мс · %s %.0f мс · ошибка источника %s · ошибок чтения %s · ошибок Telegram %s",
                          record["cycle"], record["source_state"], record["status"], record["data_freshness"],
                          candidates, record["confirmed"], record["new"], record["duplicates"], sent, errors,
-                         record["cached_candidates"], record["outside_candidates"], record["area_id"],
+                         record["cached_candidates"], record["deferred_candidates"], record["outside_candidates"], record["area_id"],
                          record["observed_at"],
                          (record["camera"] or {}).get("layer_enabled"), (record["camera"] or {}).get("page_language"),
                          record["last_success_at"], record["ms"]["total"],

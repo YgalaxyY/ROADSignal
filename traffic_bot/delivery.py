@@ -19,7 +19,7 @@ from experiments.traffic_canvas.replay import ReplaySource
 from traffic_parser.__main__ import run
 from traffic_parser.card_text import card_lane_note, russian_card_text
 from traffic_parser.city_boundary import CityBoundary
-from traffic_parser.geo import OVERVIEW_CITY_MARGIN_M
+from traffic_parser.geo import OVERVIEW_CITY_MARGIN_M, verified_overview_location
 from traffic_parser.live_profile import is_krasnodar_traffic_page
 from traffic_parser.sources import RecordedSource
 
@@ -75,13 +75,18 @@ def notification_map_url(event: dict) -> str | None:
     status = event.get("event_status") or event.get("status")
     event_url = live_event_url(event) if event.get("source") == "yandex_live" and status != "REMOVED" else None
     point = event_coordinates(event)
+    zoom = 17
     if point is None:
-        return event_url
+        overview = verified_overview_location(event) if event_url else None
+        if overview is None:
+            return event_url
+        point = overview["coordinates"]
+        zoom = 15
     lon_lat = f"{point['longitude']:.6f},{point['latitude']:.6f}"
     if event_url:
         url = urlsplit(event_url)
         query = [(key, value) for key, value in parse_qsl(url.query) if key not in {"ll", "z"}]
-        query.extend([("ll", lon_lat), ("z", "17")])
+        query.extend([("ll", lon_lat), ("z", str(zoom))])
         return url._replace(query=urlencode(query)).geturl()
     return "https://yandex.ru/maps/?" + urlencode({"ll": lon_lat, "pt": lon_lat, "z": 17})
 
@@ -367,7 +372,7 @@ class Delivery:
                     sent += 1
         return sent, failed
 
-    async def update_live_messages(self, bot, *, should_pause=None, fast_overview=False) -> int:
+    async def update_live_messages(self, bot, *, should_pause=None) -> int:
         updated = 0
         async with self.lock:
             if should_pause is not None and should_pause():
@@ -387,9 +392,6 @@ class Delivery:
                     preview = self.store.map_preview(event["trfev"])
                     if self.photo_rejection_reason(edit.event_key, event, preview) is None:
                         photo = preview
-                    elif (fast_overview and edit.event_status == "ACTIVE"
-                          and self.early_rejection_reason(edit.event_key, event) is None and photo_caption(event)):
-                        photo = self.store.map_preview(event["trfev"], kind="overview")
                 if photo is None and not changed_status:
                     continue
                 common = {"chat_id": edit.chat_id, "message_id": edit.message_id}

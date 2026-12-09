@@ -217,6 +217,23 @@ class ParserState(SQLiteState):
         return (bounds.south + latitude_margin <= latitude <= bounds.north - latitude_margin
                 and bounds.west + longitude_margin <= longitude <= bounds.east - longitude_margin)
 
+    def has_missing_overview_event(self, area_id, bounds, cached_ids, absence_possible):
+        if bounds is None:
+            return False
+        cached_ids = set(cached_ids)
+        for identifier, payload in self.database.execute("""
+            SELECT trfev, payload FROM parser_events WHERE status = 'ACTIVE'
+        """):
+            if identifier in cached_ids:
+                continue
+            event = json.loads(payload)
+            if event.get("area_id") != area_id or event.get("observation_valid") is not True:
+                continue
+            location = event.get("location") or verified_overview_location(event)
+            if location is not None and self.covers_location(bounds, location) and absence_possible(event):
+                return True
+        return False
+
     def record_presence(self, area_id, observed_at, observed_ids, bounds, removal_observations, *,
                         generation=None, absence_visible=None, confirm_removal=None):
         """Track absence only across fresh, complete observations of the same verified area."""

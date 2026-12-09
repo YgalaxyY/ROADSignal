@@ -157,7 +157,7 @@ class Processor:
     def __init__(self, detector: Detector, state: State, notify: NotificationSink, bounds: Bounds | None = None,
                  *, measure=None, enrich_new=None, retry_details=None, record_detail_attempt=None,
                  on_confirmed: NotificationSink | None = None, enrichment_limit: int | None = None,
-                 fast_overview_preview: Callable[[dict], bool] | None = None):
+                 fast_overview_preview: Callable[[dict], bool] | None = None, defer_enrichment=None):
         self.detector = detector
         self.state = state
         self.notify = notify
@@ -169,6 +169,7 @@ class Processor:
         self.on_confirmed = on_confirmed
         self.enrichment_limit = enrichment_limit
         self.fast_overview_preview = fast_overview_preview
+        self.defer_enrichment = defer_enrichment
 
     def _normalize_observation(self, frame, response, x, y):
         event = self.measure(
@@ -360,7 +361,7 @@ class Processor:
                 elif new is False and self.retry_details is not None and self.retry_details(identifier):
                     location_lookups[identifier] = (observed, hit.x, hit.y)
 
-        if lookup is not None:
+        if lookup is not None and (self.defer_enrichment is None or not self.defer_enrichment()):
             for observed, x, y in list(location_lookups.values())[:self.enrichment_limit]:
                 previous_location = observed["location"]
                 self._lookup_location(lookup, observed, x, y, fields,
