@@ -53,9 +53,12 @@ GRID_PROBE_Y_CSS = 64
 OVERVIEW_MARKER_RECHECK_SECONDS = 120
 OVERVIEW_MARKER_SEPARATION_CSS = 24
 OVERVIEW_FOCUS_TOLERANCE_CSS = 6
+DETAIL_PROJECTION_MARGIN_M = 100
 ROAD_EVENT_RENDER_SETTLE_SECONDS = 1
 ROAD_EVENT_LOAD_WAIT_SECONDS = 8
 ROAD_EVENT_MAX_AGE = timedelta(minutes=10)
+ROAD_EVENT_STAGNATION_MIN_AGE = timedelta(minutes=3)
+ROAD_EVENT_STAGNATION_SECONDS = 120
 ROAD_EVENT_RECHECK_SECONDS = 75
 ROAD_EVENT_STALE_RETRY_MAX_SECONDS = 600
 ROAD_EVENT_CONTROL_RADIUS_CSS = 128
@@ -864,13 +867,14 @@ class YandexMapsSource:
     name = "yandex_live"
 
     def __init__(self, controller, profile, card_timeout_ms, detail_detector=None, overview_filter=None, *,
-                 quick_overview_details=False):
+                 quick_overview_details=False, early_overview_refresh=False, accept_projected_detail=None):
         self.controller = controller
         self.profile = profile
         self.card_timeout_ms = card_timeout_ms
         self.detail_detector = detail_detector
         self.overview_filter = overview_filter
         self.quick_overview_details = quick_overview_details
+        self.accept_projected_detail = accept_projected_detail
         self.timings = Measurements()
         self.areas = None
         self.grid_size = None
@@ -892,6 +896,11 @@ class YandexMapsSource:
         self.stale_generation = None
         self.stale_recheck_at = None
         self.stale_recheck_delay = ROAD_EVENT_RECHECK_SECONDS
+        self.early_overview_refresh = (early_overview_refresh and profile.overview is not None
+                                       and profile.refresh == "in_place" and profile.grid is None)
+        self.overview_refresh_generation = None
+        self.overview_generation_started_at = None
+        self.overview_reloaded_at = None
         self.removal_recheck_at = None
         self.removal_rechecks = 0
         self.removal_recheck_limit = 0
@@ -1032,7 +1041,7 @@ class YandexMapsSource:
                 and self.detail_detector is not None and overview.camera.get("overview_projection_verified")):
             hint = self.overview_focus_hint(overview, x, y)
             details = self.refine_marker_location(
-                overview, identifier, None, None, refine_location=False, focus_hint=hint,
+                overview, identifier, None, None, refine_location=False, focus_hint=hint, event=event,
             )
             preview = details.preview
             if details.location is not None:
@@ -1223,11 +1232,13 @@ class YandexMapsSource:
         LOG.info("marker_center_unmatched trfev=%s candidates=%d", identifier, len(candidates))
         return None
 
-    def refine_marker_location(self, overview, identifier, location, preview, *, refine_location, focus_hint=None):
+    def refine_marker_location(self, overview, identifier, location, preview, *, refine_location, focus_hint=None,
+                               event=None):
         controller = self.controller
         point = focus_hint if focus_hint is not None else location.coordinates
         zoom = MIN_CENTERED_PREVIEW_ZOOM if focus_hint is not None else self.profile.detail_zoom
         target = Camera(point.latitude, point.longitude, zoom)
+        map_estimate = location is not None and location.method in ("map_center", "map_detail_projection")
         try:
             detail = controller.capture(target, self.timings)
             if not detail.available:
@@ -1235,11 +1246,11 @@ class YandexMapsSource:
                          detail.error or "camera_or_layer_unverified")
                 return MarkerDetails(location, preview)
             if (focus_hint is not None or (self.profile.overview is not None
-                    and overview.view.zoom < MIN_CENTERED_PREVIEW_ZOOM and location.method == "map_center")):
+                    and overview.view.zoom < MIN_CENTERED_PREVIEW_ZOOM and map_estimate)):
                 radius = max(CENTER_SEARCH_RADIUS_CSS,
                              OVERVIEW_FOCUS_TOLERANCE_CSS * 2 ** (zoom - overview.view.zoom))
             else:
-                radius = CENTER_SEARCH_RADIUS_CSS if location.method == "map_center" else math.inf
+                radius = CENTER_SEARCH_RADIUS_CSS if map_estimate else math.inf
             recaptured = self.capture_centered_view(detail.view, detail.camera["capture_box_css"], search_radius=radius)
             if recaptured is None:
                 LOG.info("marker_detail_unavailable trfev=%s zoom=%g reason=no_centered_frame_or_marker",
@@ -1260,13 +1271,24 @@ class YandexMapsSource:
                     LOG.info("marker_location_resolved zoom=%g method=%s", detail.view.zoom, refined.method)
                     location = refined
             elif (focus_hint is not None or ((self.profile.grid is not None or self.profile.overview is not None)
-                  and location.method == "map_center"
+                  and map_estimate
                   and detail.view.zoom >= MIN_CENTERED_PREVIEW_ZOOM > overview.view.zoom)):
                 if offset <= CENTER_TOLERANCE_CSS:
                     location = self.centered_location(detail.view, offset, None)
                     LOG.info("marker_detail_centered trfev=%s zoom=%g residual_css=%.2f", identifier,
                              detail.view.zoom, offset)
                 else:
+                    if (preview is not None and event is not None and self.accept_projected_detail is not None
+                            and detail.camera.get("device_pixel_ratio") == overview.camera.get("device_pixel_ratio")):
+                        point = self.overview_focus_hint(detail, hit.x, hit.y)
+                        pin = Camera(point.latitude, point.longitude, detail.view.zoom)
+                        projected = replace(self.centered_location(pin, 0, None), method="map_detail_projection",
+                                            accuracy_m=DETAIL_PROJECTION_MARGIN_M)
+                        if self.accept_projected_detail(event, asdict(projected)):
+                            location = projected
+                            LOG.info("marker_detail_projection_used trfev=%s zoom=%g offset_css=%.2f", identifier,
+                                     detail.view.zoom, offset)
+                            return MarkerDetails(location, preview)
                     centered = self.locate_centered_marker(detail, identifier, hit.x, hit.y, restore_view=False)
                     if centered.location is not None:
                         location = centered.location
@@ -1306,17 +1328,29 @@ class YandexMapsSource:
             return current
 
         now = time.monotonic()
-        if (self.stale_recheck_at is not None and now >= self.stale_recheck_at
+        can_reopen = True
+        if self.early_overview_refresh:
+            last_action = controller.adapter.last_action
+            # Keep taking overview frames while an optional reload waits for its turn.
+            can_reopen = ((last_action is None or now - last_action >= self.profile.min_interval_ms / 1000)
+                          and (self.overview_reloaded_at is None
+                               or now - self.overview_reloaded_at >= ROAD_EVENT_RECHECK_SECONDS))
+        if (can_reopen and self.stale_recheck_at is not None and now >= self.stale_recheck_at
                 and previous is not None and previous.available):
             with suppress(PlaywrightError):
                 if controller.camera_matches(previous) and self.overview_is_current():
-                    return self.recheck_stale_overview(previous, now)
-        if (self.removal_recheck_at is not None and now >= self.removal_recheck_at
+                    if (self.early_overview_refresh and self.road_event_required
+                            and self._next_road_event_layer(controller.page) is not None):
+                        if (current := self.capture_current_overview(previous)) is not None:
+                            return current
+                    if self.stale_generation is not None or self.overview_still_stagnant():
+                        return self.recheck_stale_overview(previous, now)
+        if (can_reopen and self.removal_recheck_at is not None and now >= self.removal_recheck_at
                 and previous is not None and previous.available and controller.camera_matches(previous)):
             self.removal_rechecks += 1
             self.removal_recheck_at = None
             LOG.info("overview_reopen_for_removal_confirmation attempt=%d", self.removal_rechecks)
-            controller.adapter.navigate(controller.page, controller.page.reload)
+            self.reload_overview_page()
             return controller.capture(previous.view, self.timings, current_view=True)
         if reuse_view and not prefer_fresh and (current := self.capture_current_overview(previous)) is not None:
             return current
@@ -1355,14 +1389,33 @@ class YandexMapsSource:
         url = self.controller.page.url
         return is_krasnodar_traffic_page(urlsplit(url)) and not trfev_from_url(url)
 
+    def overview_still_stagnant(self):
+        if not self.early_overview_refresh or not self.road_event_required:
+            return False
+        coverage = self.controller.adapter.road_event_tiles.inspect(self.road_event_required)
+        generation = self.overview_refresh_generation
+        return (generation is not None and coverage.state == "complete"
+                and coverage.version == generation.strftime("%Y.%m.%d.%H.%M.%S"))
+
+    def reload_overview_page(self):
+        controller = self.controller
+        try:
+            controller.adapter.navigate(controller.page, controller.page.reload)
+        finally:
+            self.overview_reloaded_at = time.monotonic()
+
     def recheck_stale_overview(self, previous, now):
         controller = self.controller
         delay = self.stale_recheck_delay
         self.stale_recheck_at = now + delay
         self.stale_recheck_delay = min(delay * 2, ROAD_EVENT_STALE_RETRY_MAX_SECONDS)
-        LOG.info("overview_reopen_stale version=%s next_retry_seconds=%d", self.stale_generation.isoformat(), delay)
+        generation = self.stale_generation or self.overview_refresh_generation
+        if self.stale_generation is not None:
+            LOG.info("overview_reopen_stale version=%s next_retry_seconds=%d", generation.isoformat(), delay)
+        else:
+            LOG.info("overview_reopen_stagnant version=%s next_retry_seconds=%d", generation.isoformat(), delay)
         try:
-            controller.adapter.navigate(controller.page, controller.page.reload)
+            self.reload_overview_page()
         except PlaywrightError as error:
             controller.adapter.check_halted()
             reason = type(error).__name__
@@ -1370,6 +1423,19 @@ class YandexMapsSource:
             return replace(previous, available=False, source_state="error", error=reason)
         # A reload alone does not establish freshness. Inspect all tiles of the verified view again.
         return controller.capture(previous.view, self.timings, current_view=True)
+
+    def watch_overview_generation(self, generation, age, captured_monotonic):
+        previous = self.overview_refresh_generation
+        if previous is None or generation > previous:
+            if previous is not None and self.stale_recheck_at is not None:
+                LOG.info("overview_stagnation_ended previous=%s current=%s", previous.isoformat(), generation.isoformat())
+            self.overview_refresh_generation = generation
+            self.overview_generation_started_at = captured_monotonic
+            self.stale_recheck_at = None
+            self.stale_recheck_delay = ROAD_EVENT_RECHECK_SECONDS
+        elif (generation == previous and self.stale_recheck_at is None and age >= ROAD_EVENT_STAGNATION_MIN_AGE
+              and captured_monotonic - self.overview_generation_started_at >= ROAD_EVENT_STAGNATION_SECONDS):
+            self.stale_recheck_at = captured_monotonic
 
     def update_removal_recheck(self, pending_absences, fresh_overview):
         if not pending_absences:
@@ -1461,7 +1527,8 @@ class YandexMapsSource:
         if not timedelta() <= age <= ROAD_EVENT_MAX_AGE:
             if self.profile.overview is not None and age > ROAD_EVENT_MAX_AGE:
                 if self.stale_generation is None:
-                    self.stale_recheck_at = time.monotonic()
+                    if self.stale_recheck_at is None:
+                        self.stale_recheck_at = time.monotonic()
                     self.stale_generation = generation
                 else:
                     self.stale_generation = max(self.stale_generation, generation)
@@ -1476,6 +1543,8 @@ class YandexMapsSource:
             self.stale_generation = None
             self.stale_recheck_at = None
             self.stale_recheck_delay = ROAD_EVENT_RECHECK_SECONDS
+        if self.early_overview_refresh:
+            self.watch_overview_generation(generation, age, overview.captured_monotonic)
         self.road_event_generation = generation
         if self.last_road_event_generation is None or generation > self.last_road_event_generation:
             self.last_road_event_generation = generation
@@ -1608,6 +1677,7 @@ class YandexMapsSource:
         self.overview_fingerprints.clear()
         observed = {}
         selected = []
+        required_rechecks = []
         due_for_recheck = []
         due_for_details = []
         now = time.monotonic()
@@ -1621,11 +1691,13 @@ class YandexMapsSource:
             if fingerprint is not None:
                 self.overview_fingerprints[position] = fingerprint
                 marker = self.confirmed_overview_markers.get(position)
-                if (not force_reobserve and marker is not None
-                        and self.overview_marker_matches(marker.fingerprint, fingerprint)):
+                if marker is not None and self.overview_marker_matches(marker.fingerprint, fingerprint):
+                    if force_reobserve:
+                        required_rechecks.append(hit)
+                        continue
                     needs_details = retry_details is not None and retry_details(marker.identifier)
                     if needs_details and not limit_detail_rechecks:
-                        selected.append(hit)
+                        required_rechecks.append(hit)
                         continue
                     observed[position] = marker
                     if needs_details:
@@ -1634,6 +1706,7 @@ class YandexMapsSource:
                         due_for_recheck.append((marker.checked_at, position, hit))
                     continue
             selected.append(hit)
+        selected.extend(required_rechecks)
         due = due_for_details or (due_for_recheck if not selected else [])
         if due:
             _, position, hit = min(due, key=lambda entry: entry[0])

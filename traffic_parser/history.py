@@ -17,7 +17,8 @@ def utc_now():
 
 
 def location_is_more_precise(previous, refined):
-    if previous.get("method") == refined.get("method") == "map_center":
+    map_estimates = ("map_center", "map_detail_projection")
+    if previous.get("method") in map_estimates and refined.get("method") in map_estimates:
         old_radius = previous.get("accuracy_m")
         new_radius = refined.get("accuracy_m")
         if all(type(radius) in (int, float) and math.isfinite(radius) and radius > 0

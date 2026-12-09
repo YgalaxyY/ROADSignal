@@ -129,6 +129,7 @@ class LiveMonitor:
         self.stop_watcher = None
         self.delivery_queue = None
         self.delivery_task = None
+        self.managed = False
         self.managed_exit = ManagedLiveExit.STOPPED
 
     async def start(self, application):
@@ -181,6 +182,7 @@ class LiveMonitor:
         if stop_file.exists():
             application.stop_running()
             return
+        self.managed = True
         await self.start(application)
         if self.task is None:
             if self.managed_exit != ManagedLiveExit.RESTRICTED:
@@ -470,6 +472,13 @@ class LiveMonitor:
             return boundary.classify({"latitude": point.latitude, "longitude": point.longitude},
                                      margin_m=OVERVIEW_CITY_MARGIN_M) != "outside"
 
+        def accept_projected_detail(event, location):
+            key = f"live:{event['trfev']}"
+            delivery = self.handlers.delivery
+            return (event.get("overview_point") is not None and not event["card"].get("coordinates")
+                    and delivery.early_rejection_reason(key, event) is None
+                    and delivery.rejection_reason(key, {**event, "location": location}) is None)
+
         adapter = YandexMapAdapter(self.profile)
         if self.delivery_queue is not None:
             self.delivery_queue.access_allowed = lambda: queue_ready and resuming is None and not adapter.blocked
@@ -486,7 +495,10 @@ class LiveMonitor:
                                           card_timeout_ms=8_500 if self.profile.attach_map_preview else 2_000,
                                           detail_detector=self.detail_detector if use_detail else None,
                                           overview_filter=near_city if boundary is not None else None,
-                                          quick_overview_details=early_delivery_enabled)
+                                          quick_overview_details=early_delivery_enabled,
+                                          accept_projected_detail=accept_projected_detail
+                                          if self.managed and self.delivery_queue is not None and boundary else None,
+                                          early_overview_refresh=self.managed and self.delivery_queue is not None)
                 try:
                     summary = run(source, self.detector, self.cycle_config, store.live_parser_path, output=publish,
                                   stop_event=self.stop_event, quiet_first_pass=self.quiet_first_pass,
