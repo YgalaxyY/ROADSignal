@@ -34,15 +34,17 @@ class LocationLookupHalted(SourceHalted):
 
 
 class CardReply(TypedDict):
-    status: Literal["ok", "card_error", "not_accident"]
+    status: Literal["ok", "card_error", "card_deferred", "not_accident"]
     trfev: str | None
     card: dict | None
     event_url: NotRequired[str | None]
     verified_window_bounds: NotRequired[dict | None]
     map_observation: NotRequired[dict]
     overview_point: NotRequired[dict[str, float]]
+    first_candidate_at: NotRequired[str]
     view_invalidated: NotRequired[bool]
     halt_after_record: NotRequired[SourceHalted]
+    kept_open: NotRequired[bool]
 
 
 CardReader = Callable[[int, int], CardReply]
@@ -188,6 +190,8 @@ class Processor:
                     event[key] = response[key]
             if event["observation_valid"] and "overview_point" in response:
                 event["overview_point"] = response["overview_point"]
+                if "first_candidate_at" in response:
+                    event["first_candidate_at"] = response["first_candidate_at"]
         return event
 
     def _publish_confirmed(self, event, result, fields):

@@ -36,6 +36,7 @@ from .road_event_tiles import RoadEventTiles, tiles_covering
 
 
 CARD_ERROR = {"status": "card_error", "trfev": None, "card": None}
+CARD_DEFERRED = {"status": "card_deferred", "trfev": None, "card": None}
 ACCESS_STATUSES = {401, 403, 407, 429, 451}
 CHALLENGE_PATHS = {"captcha", "showcaptcha", "checkcaptcha"}
 SOURCE_DOMAINS = PUBLIC_MAP_HOSTS | {REGIONAL_MAP_HOST, "yandex.net", "yastatic.net"}
@@ -53,6 +54,7 @@ GRID_PROBE_Y_CSS = 64
 OVERVIEW_MARKER_RECHECK_SECONDS = 120
 OVERVIEW_MARKER_SEPARATION_CSS = 24
 OVERVIEW_FOCUS_TOLERANCE_CSS = 6
+DIRECT_CARD_SWITCH_TIMEOUT_MS = 3500
 DETAIL_PROJECTION_MARGIN_M = 100
 ROAD_EVENT_RENDER_SETTLE_SECONDS = 1
 ROAD_EVENT_LOAD_WAIT_SECONDS = 8
@@ -150,14 +152,14 @@ class FreshCardReader:
         page.wait_for_function("() => !new URL(location.href).searchParams.has('trfev')", timeout=timeout_ms)
         self.check_access(page)
 
-    def wait_card(self, page, previous, timeout_ms, *, expected=None):
+    def wait_card(self, page, previous, timeout_ms, *, previous_root=None, previous_card=None):
         # The card can disappear between browser calls. Read its fields and URL in one DOM task.
-        observation = page.wait_for_function(r"""({selector, prefix, titles, previous, expected}) => {
+        observation = page.wait_for_function(r"""({selector, prefix, titles, previous, previousRoot, previousCard}) => {
             const visible = [...document.querySelectorAll(selector)].filter(element => {
                 const rect = element.getBoundingClientRect();
                 return rect.width && rect.height && getComputedStyle(element).visibility === 'visible';
             });
-            if (visible.length !== 1) return null;
+            if (visible.length !== 1 || visible[0] === previousRoot) return null;
             const field = suffix => visible[0].querySelector(prefix + suffix)?.innerText ?? null;
             const title = field('title')?.trim().replace(/\s+/g, ' ');
             if (!title) return null;
@@ -168,12 +170,14 @@ class FreshCardReader:
             }
             const fields = {title, description: field('description'),
                 shown_time: field('time'), address: field('address')};
-            if (expected && (url.searchParams.get('trfev') !== expected.trfev ||
-                Object.entries(fields).some(([key, value]) =>
-                    (value?.trim().replace(/\s+/g, ' ') || null) !== expected.card[key]))) return null;
+            const normalized = value => value?.trim().replace(/\s+/g, ' ') || null;
+            if (previousCard && (!titles.includes(title.toLowerCase()) ||
+                (!normalized(fields.shown_time) && !normalized(fields.description) && !normalized(fields.address)) ||
+                Object.entries(fields).every(([key, value]) => normalized(value) === previousCard[key]))) return null;
             return {url: url.href, fields};
         }""", arg={"selector": BALLOON.removesuffix(":visible"), "prefix": FIELD,
-                   "titles": sorted(ACCIDENT_TITLES), "previous": previous, "expected": expected}, timeout=timeout_ms)
+                   "titles": sorted(ACCIDENT_TITLES), "previous": previous,
+                   "previousRoot": previous_root, "previousCard": previous_card}, timeout=timeout_ms)
         try:
             captured = observation.json_value()
         finally:
@@ -188,14 +192,28 @@ class FreshCardReader:
             return {"status": "ok", "trfev": identifier, "card": asdict(card), "event_url": url}
         return CARD_ERROR
 
-    def read(self, page, click, timeout_ms, *, before_close=None):
+    def read(self, page, click, timeout_ms, *, before_close=None, keep_open=None, previous_reply=None):
         previous = trfev_from_url(page.url)
-        self.clear(page, timeout_ms)
-        reply = CARD_ERROR
-        try:
-            click()
+        previous_root = None
+        leave_open = False
+        if previous_reply is None:
+            self.clear(page, timeout_ms)
+        else:
             self.check_access(page)
-            reply = self.wait_card(page, previous, timeout_ms)
+            balloon = page.locator(BALLOON)
+            if previous != previous_reply["trfev"] or balloon.count() != 1:
+                self.clear(page, timeout_ms)
+                return CARD_DEFERRED
+            previous_root = balloon.element_handle(timeout=timeout_ms)
+        reply = CARD_ERROR if previous_reply is None else CARD_DEFERRED
+        try:
+            if click() or previous_reply is None:
+                self.check_access(page)
+                if previous_reply is None:
+                    reply = self.wait_card(page, previous, timeout_ms)
+                elif previous_root is not None:
+                    reply = self.wait_card(page, previous, min(timeout_ms, DIRECT_CARD_SWITCH_TIMEOUT_MS),
+                                           previous_root=previous_root, previous_card=previous_reply["card"])
         except SourceHalted:
             raise
         except (PlaywrightTimeout, ValueError):
@@ -203,15 +221,23 @@ class FreshCardReader:
         else:
             if before_close is not None and reply["status"] == "ok":
                 before_close(reply)
+            if keep_open is not None and reply["status"] == "ok" and keep_open():
+                leave_open = True
+                reply["kept_open"] = True
         finally:
             try:
-                self.clear(page, timeout_ms)
+                if not leave_open:
+                    self.clear(page, timeout_ms)
             except (SourceHalted, PlaywrightError) as error:
                 if reply["status"] != "ok":
                     raise
                 reply["view_invalidated"] = True
                 if isinstance(error, SourceHalted):
                     reply["halt_after_record"] = error
+            finally:
+                if previous_root is not None:
+                    with suppress(PlaywrightError):
+                        previous_root.dispose()
         return reply
 
 
@@ -642,6 +668,13 @@ class YandexMapAdapter:
             raise ValueError("Точка перекрыта элементом вне карты.")
         return point
 
+    @staticmethod
+    def map_canvas_at(region, point):
+        return region.evaluate("""(map, point) => {
+            const element = document.elementFromPoint(...point);
+            return !!element?.closest('canvas') && map.contains(element);
+        }""", point)
+
     def drag_map(self, page, region, start, end, original, timeout_ms, *, camera_matches):
         def drag():
             if not camera_matches():
@@ -835,7 +868,8 @@ class YandexMapAdapter:
             finally:
                 self.marker_lookup_host = None
 
-    def read_card(self, page, region, x, y, timeout_ms, *, camera_matches=None, before_close=None):
+    def read_card(self, page, region, x, y, timeout_ms, *, camera_matches=None, before_close=None,
+                  keep_open=None, previous_reply=None):
         self.require_event_access()
         verified_bounds = None
 
@@ -855,13 +889,19 @@ class YandexMapAdapter:
                         and (observed.netloc, observed.path.rstrip("/")) == (configured.netloc, configured.path.rstrip("/"))
                         and window.matches(camera | {"capture_box_css": box})):
                     verified_bounds = asdict(window.bounds)
-            page.mouse.click(*self.visible_map_point(page, region, box, x, y))
+            point = self.visible_map_point(page, region, box, x, y)
+            if previous_reply is not None and (trfev_from_url(page.url) != previous_reply["trfev"]
+                                               or not self.map_canvas_at(region, point)):
+                return False
+            page.mouse.click(*point)
+            return True
 
         def confirm(reply):
             before_close({**reply, "verified_window_bounds": verified_bounds})
 
         options = {"before_close": confirm} if before_close is not None else {}
-        reply = self.card_reader.read(page, lambda: self.perform_action(page, click), timeout_ms, **options)
+        reply = self.card_reader.read(page, lambda: self.perform_action(page, click), timeout_ms,
+                                      keep_open=keep_open, previous_reply=previous_reply, **options)
         if reply["status"] == "ok":
             reply["verified_window_bounds"] = verified_bounds
         return reply
@@ -871,7 +911,8 @@ class YandexMapsSource:
     name = "yandex_live"
 
     def __init__(self, controller, profile, card_timeout_ms, detail_detector=None, overview_filter=None, *,
-                 quick_overview_details=False, early_overview_refresh=False, accept_projected_detail=None):
+                 quick_overview_details=False, early_overview_refresh=False, accept_projected_detail=None,
+                 direct_overview_reads=False):
         self.controller = controller
         self.profile = profile
         self.card_timeout_ms = card_timeout_ms
@@ -879,6 +920,7 @@ class YandexMapsSource:
         self.overview_filter = overview_filter
         self.quick_overview_details = quick_overview_details
         self.accept_projected_detail = accept_projected_detail
+        self.direct_overview_reads = direct_overview_reads
         self.timings = Measurements()
         self.areas = None
         self.grid_size = None
@@ -890,6 +932,7 @@ class YandexMapsSource:
         self.overview_fingerprints = {}
         self.confirmed_overview_markers: dict[tuple[int, int], ConfirmedOverviewMarker] = {}
         self.overview_attempt_times: dict[tuple[int, int], float] = {}
+        self.overview_candidate_sightings: dict[tuple[int, int], tuple] = {}
         self.road_event_layer = None
         self.road_event_generation = None
         self.road_event_batch = None
@@ -1579,16 +1622,17 @@ class YandexMapsSource:
         box = self.snapshot.camera["capture_box_css"]
         try:
             previous = event["map_observation"]
-            if previous["zoom"] != view.zoom:
+            if previous["zoom"] != view.zoom and self.profile.overview is None:
                 return False
             center = previous["center"]
             old_x, old_y = project(center["longitude"], center["latitude"])
             new_x, new_y = project(view.longitude, view.latitude)
             scale = 2 ** (view.zoom - 15)
+            old_scale = 2 ** (previous["zoom"] - 15)
             old_box, marker = previous["capture_box_css"], previous["marker_css"]
-            x = marker["x"] + (old_x - new_x) * scale + (box["width"] - old_box["width"]) / 2
-            y = marker["y"] + (old_y - new_y) * scale + (box["height"] - old_box["height"]) / 2
-        except (KeyError, TypeError, ValueError, OverflowError):
+            x = (old_x - new_x + (marker["x"] - old_box["width"] / 2) / old_scale) * scale + box["width"] / 2
+            y = (old_y - new_y + (marker["y"] - old_box["height"] / 2) / old_scale) * scale + box["height"] / 2
+        except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
             return False
         margin = OVERVIEW_MARKER_SEPARATION_CSS
         return (margin <= x <= box["width"] - margin and margin <= y <= box["height"] - margin
@@ -1701,12 +1745,14 @@ class YandexMapsSource:
                           paced=False, reuse_batch=False):
         if self.profile.overview is None:
             return hits
+        self.paced_selection = paced
         self.overview_fingerprints.clear()
         observed = {}
         selected = []
         required_rechecks = []
         due_for_recheck = []
         due_for_details = []
+        sightings = {}
         now = time.monotonic()
         for hit in hits:
             if (self.overview_filter is not None
@@ -1733,12 +1779,18 @@ class YandexMapsSource:
                         due_for_recheck.append((marker.checked_at, position, hit))
                     continue
             selected.append(hit)
+            if paced and fingerprint is not None and self.snapshot.observed_at:
+                previous = self.overview_candidate_sightings.get(position)
+                since = (previous[1] if previous and self.overview_marker_matches(previous[0], fingerprint)
+                         else self.snapshot.observed_at)
+                sightings[position] = fingerprint, since
         if paced:
             positions = {(hit.x, hit.y) for hit in hits}
             self.overview_attempt_times = {pos: checked for pos, checked in self.overview_attempt_times.items()
                                            if pos in positions}
             selected.sort(key=lambda hit: self.overview_attempt_times.get((hit.x, hit.y), 0))
             required_rechecks.sort(key=lambda item: item[0])
+        new_candidates = len(selected)
         selected.extend(hit for _, hit in required_rechecks)
         due = due_for_details or (due_for_recheck if not selected else [])
         if due:
@@ -1746,12 +1798,17 @@ class YandexMapsSource:
             selected.append(hit)
         wanted = len(selected)
         if paced:
-            selected = selected[:1] if self.controller.adapter.action_ready(now) else []
+            limit = 1
+            if self.direct_overview_reads and new_candidates >= 2 and self.road_event_batch is not None:
+                first, second = selected[:2]
+                if math.hypot(first.x - second.x, first.y - second.y) >= OVERVIEW_MARKER_SEPARATION_CSS:
+                    self.planned_pair = ((first.x, first.y), (second.x, second.y))
+                    limit = 2
+            selected = selected[:limit] if self.controller.adapter.action_ready(now) else []
         for hit in selected:
             position = hit.x, hit.y
             observed.pop(position, None)
-            if paced:
-                self.overview_attempt_times[position] = now
+        self.overview_candidate_sightings = sightings
         self.confirmed_overview_markers = observed
         self.cached_candidates = len(observed)
         self.deferred_candidates = wanted - len(selected)
@@ -1791,6 +1848,8 @@ class YandexMapsSource:
         self.cached_candidates = 0
         self.deferred_candidates = 0
         self.selected_candidates = None
+        self.paced_selection = False
+        self.planned_pair = None
         self.outside_candidates = 0
         self.area_id, camera = next(self.areas) if self.areas is not None else ("pilot", self.profile.camera)
         overview, image = self.decode_overview(self.capture_overview(camera, self.snapshot))
@@ -1841,15 +1900,44 @@ class YandexMapsSource:
             if layout != self.overview_layout or layout is None:
                 self.confirmed_overview_markers.clear()
                 self.overview_attempt_times.clear()
+                self.overview_candidate_sightings.clear()
                 self.overview_layout = layout
         overview = self.inspect_road_event_layer(overview, image)
         self.snapshot = overview
 
+        open_pair_card = None
+
         def read_card(x, y, before_close=None):
+            nonlocal open_pair_card
+            position = x, y
+            keep_open = None
+            previous_reply = None
+            if self.planned_pair is not None:
+                first, second = self.planned_pair
+                if position == first:
+                    keep_open = lambda: self.can_switch_overview_card(overview, *second)
+                elif position == second:
+                    if open_pair_card is None:
+                        self.deferred_candidates += 1
+                        return CARD_DEFERRED
+                    previous_reply = open_pair_card
+                    open_pair_card = None
             try:
-                reply = self.timings.measure("card", self.read_overview, overview, x, y, before_close)
+                if self.paced_selection:
+                    self.overview_attempt_times[position] = time.monotonic()
+                reply = self.timings.measure("card", lambda: self.read_overview(
+                    overview, x, y, before_close, keep_open=keep_open, previous_reply=previous_reply,
+                ))
+                if reply.get("kept_open") and not reply.get("view_invalidated"):
+                    open_pair_card = reply
+                if previous_reply is not None:
+                    if reply["status"] == "ok" and not reply.get("view_invalidated"):
+                        LOG.info("overview_card_direct_switch_confirmed")
+                    else:
+                        self.direct_overview_reads = False
+                        self.deferred_candidates += 1
+                        LOG.info("overview_card_direct_switch_deferred")
                 self.rejected += reply["status"] == "not_accident"
-                position = x, y
                 fingerprint = self.overview_fingerprints.get(position)
                 if (fingerprint is not None and reply["status"] == "ok" and reply["trfev"]
                         and not reply.get("view_invalidated") and not reply.get("halt_after_record")):
@@ -1860,6 +1948,9 @@ class YandexMapsSource:
                 return reply
             except PlaywrightError:
                 self.controller.reload_required = True
+                if previous_reply is not None:
+                    self.direct_overview_reads = False
+                    LOG.info("overview_card_direct_switch_deferred")
                 return CARD_ERROR
 
         def locate(x, y):
@@ -1963,34 +2054,16 @@ class YandexMapsSource:
                 result["status"] = "pair_indistinguishable"
                 return
             result["passive_verified"] = first_id == first_card["trfev"] and second_id == reference["trfev"]
-
-            def choose_second():
-                if not controller.camera_matches(overview) or not self.road_event_batch_unchanged():
-                    return "view_changed"
-                surface = surface_at(second)
-                if not (surface["canvas"] or visible_identifier(surface) == reference["trfev"]):
-                    return "target_obscured"
-                current_box = region.bounding_box(timeout=self.card_timeout_ms)
-                if current_box is None or current_box != box:
-                    return "view_changed"
-                page.mouse.click(*adapter.visible_map_point(page, region, current_box, second.x, second.y))
-                return None
-
-            # Use the same guarded action as the ordinary card path. This trial never publishes a card.
-            try:
-                if reason := adapter.perform_action(page, choose_second):
-                    result["status"] = reason
-                    return
-                reply = adapter.card_reader.wait_card(page, first_card["trfev"], self.card_timeout_ms,
-                                                     expected=reference)
-                adapter.check_access(page)
-                result["direct_transition_verified"] = (reply["status"] == "ok"
-                                                        and controller.camera_matches(overview)
-                                                        and self.road_event_batch_unchanged())
-                result["status"] = "verified" if result["direct_transition_verified"] else "view_changed"
-            except PlaywrightTimeout:
-                adapter.check_access(page)
-                result["status"] = "exact_switch_not_observed"
+            if not self.can_switch_overview_card(overview, second.x, second.y):
+                result["status"] = "view_changed_or_target_obscured"
+                return
+            reply = self.read_overview(overview, second.x, second.y, previous_reply=first_card)
+            if restriction := reply.get("halt_after_record"):
+                raise restriction
+            result["direct_transition_verified"] = (reply["status"] == "ok" and not reply.get("view_invalidated")
+                                                    and reply["trfev"] == reference["trfev"]
+                                                    and reply["card"] == reference["card"])
+            result["status"] = "verified" if result["direct_transition_verified"] else reply["status"]
 
         if not self.road_event_batch_unchanged():
             return {**result, "status": "view_changed"}
@@ -1999,7 +2072,22 @@ class YandexMapsSource:
             raise restriction
         return result
 
-    def read_overview(self, overview, x, y, before_close=None):
+    def can_switch_overview_card(self, overview, x, y):
+        controller = self.controller
+        try:
+            if not (controller.camera_matches(overview) and self.road_event_batch_unchanged()):
+                return False
+            box = overview.camera["capture_box_css"]
+            if controller.region.bounding_box(timeout=self.card_timeout_ms) != box:
+                return False
+            point = click_point(box, controller.page.viewport_size, x, y)
+            return controller.adapter.map_canvas_at(controller.region, point)
+        except SourceHalted:
+            raise
+        except (PlaywrightError, ValueError):
+            return False
+
+    def read_overview(self, overview, x, y, before_close=None, *, keep_open=None, previous_reply=None):
         if not self.controller.camera_matches(overview):
             return CARD_ERROR
         map_observation = {
@@ -2011,16 +2099,20 @@ class YandexMapsSource:
         def add_overview_point(reply):
             if overview.camera.get("overview_projection_verified"):
                 reply["overview_point"] = asdict(self.overview_focus_hint(overview, x, y))
+                if sighting := self.overview_candidate_sightings.get((x, y)):
+                    reply["first_candidate_at"] = sighting[1]
 
         def confirm(reply):
             if (self.controller.camera_matches(overview)
+                    and (previous_reply is None or self.road_event_batch_unchanged())
                     and trfev_from_url(self.controller.page.url) == reply["trfev"]):
                 reply["map_observation"] = map_observation
                 add_overview_point(reply)
                 before_close(reply)
 
         options = {"before_close": confirm} if before_close is not None else {}
-        reply = self.controller.read_card(x, y, self.card_timeout_ms, snapshot=overview, **options)
+        reply = self.controller.read_card(x, y, self.card_timeout_ms, snapshot=overview,
+                                          keep_open=keep_open, previous_reply=previous_reply, **options)
         if reply["status"] == "card_error":
             # A late DOM response from this click must not be reused for the next candidate.
             self.controller.reload_required = True
@@ -2028,7 +2120,8 @@ class YandexMapsSource:
         if reply["status"] == "ok":
             reply["map_observation"] = map_observation
         try:
-            same_view = not reply.get("view_invalidated") and self.controller.camera_matches(overview)
+            same_view = (not reply.get("view_invalidated") and self.controller.camera_matches(overview)
+                         and (previous_reply is None or self.road_event_batch_unchanged()))
         except (SourceHalted, PlaywrightError) as error:
             if reply["status"] != "ok":
                 raise

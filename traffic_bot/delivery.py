@@ -361,9 +361,9 @@ class Delivery:
                         self.store.finish_attempt(event_key, chat_id, None)
                     if early:
                         LOG.info("telegram_live_initial_sent event_key=%s message_id=%d confirmed_at=%s "
-                                 "first_captured_at=%s protected=%s",
+                                 "first_captured_at=%s protected=%s first_candidate_at=%s",
                                  event_key, message.message_id, event.get("confirmed_at"), event.get("first_captured_at"),
-                                 getattr(message, "has_protected_content", None))
+                                 getattr(message, "has_protected_content", None), event.get("first_candidate_at"))
                     elif strict_photo:
                         action = "telegram_photo_pilot_sent" if require_photo else "telegram_live_photo_sent"
                         LOG.info("%s event_key=%s message_id=%d confirmed_at=%s first_captured_at=%s protected=%s",

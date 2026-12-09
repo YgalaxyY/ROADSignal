@@ -36,6 +36,15 @@ def prefer_refined_location(previous, refined):
     return not previous.get("address") and bool(refined.get("address"))
 
 
+def same_covered_area(previous, current):
+    if previous == current:
+        return True
+    # Fixed overviews include the declared geographic bounds as the final segment.
+    return (isinstance(previous, str) and isinstance(current, str)
+            and previous.startswith("overview:") and current.startswith("overview:")
+            and previous.rsplit(":", 1)[-1] == current.rsplit(":", 1)[-1])
+
+
 class ParserState(SQLiteState):
     def __init__(self, database, timings, source):
         super().__init__(database)
@@ -142,6 +151,8 @@ class ParserState(SQLiteState):
             event.get("observation_valid") is True and event.get("observed_at")
         ):
             event["first_captured_at"] = event["observed_at"]
+        if previous.get("first_captured_at"):
+            event.pop("first_candidate_at", None)
         if "confirmed_at" in event and previous and previous.get("observation_valid") is not False:
             if "confirmed_at" in previous:
                 event["confirmed_at"] = previous["confirmed_at"]
@@ -227,7 +238,7 @@ class ParserState(SQLiteState):
             if identifier in cached_ids:
                 continue
             event = json.loads(payload)
-            if event.get("area_id") != area_id or event.get("observation_valid") is not True:
+            if not same_covered_area(event.get("area_id"), area_id) or event.get("observation_valid") is not True:
                 continue
             location = event.get("location") or verified_overview_location(event)
             if location is not None and self.covers_location(bounds, location) and absence_possible(event):
@@ -273,7 +284,7 @@ class ParserState(SQLiteState):
                     continue
                 event = json.loads(payload)
                 location = event.get("location") or verified_overview_location(event)
-                if (event.get("area_id") != area_id or event.get("observation_valid") is not True
+                if (not same_covered_area(event.get("area_id"), area_id) or event.get("observation_valid") is not True
                         or location is None or not self.covers_location(bounds, location)):
                     continue
                 if absence_visible is not None and not absence_visible(event):

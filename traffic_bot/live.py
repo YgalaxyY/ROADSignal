@@ -505,7 +505,8 @@ class LiveMonitor:
         if self.delivery_queue is not None:
             self.delivery_queue.access_allowed = lambda: queue_ready and resuming is None and not adapter.blocked
         try:
-            with open_controller(self.channel, 1280, 720, 22_000 if self.profile.attach_map_preview else 5_000,
+            width, height = self.profile.overview_viewport or (1280, 720)
+            with open_controller(self.channel, width, height, 22_000 if self.profile.attach_map_preview else 5_000,
                                  headless=not self.headed, adapter=adapter,
                                  live_permit=self.permit) as ctl:
                 browser_ready = True
@@ -520,7 +521,8 @@ class LiveMonitor:
                                           quick_overview_details=early_delivery_enabled,
                                           accept_projected_detail=accept_projected_detail
                                           if self.managed and self.delivery_queue is not None and boundary else None,
-                                          early_overview_refresh=self.managed and self.delivery_queue is not None)
+                                          early_overview_refresh=self.managed and self.delivery_queue is not None,
+                                          direct_overview_reads=fast_overview_enabled)
                 try:
                     summary = run(source, self.detector, self.cycle_config, store.live_parser_path, output=publish,
                                   stop_event=self.stop_event, quiet_first_pass=self.quiet_first_pass,

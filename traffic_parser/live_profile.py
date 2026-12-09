@@ -102,6 +102,7 @@ class LiveProfile:
     overview: Bounds | None = None
     overview_detector_threshold: float | None = None
     overview_frame_interval_ms: int | None = None
+    overview_viewport: tuple[int, int] | None = None
     removal_observations: int = 3
 
     @property
@@ -141,14 +142,21 @@ class LiveProfile:
         overview = raw.get("overview")
         overview_threshold = None
         overview_interval = None
+        overview_viewport = None
         if overview is not None:
             if (not isinstance(overview, dict) or "bounds" not in overview
-                    or overview.keys() - {"bounds", "detector_threshold", "frame_interval_ms"}):
-                raise ValueError("Таблица overview принимает bounds, detector_threshold и frame_interval_ms.")
+                    or overview.keys() - {"bounds", "detector_threshold", "frame_interval_ms", "viewport"}):
+                raise ValueError("Таблица overview принимает bounds, detector_threshold, frame_interval_ms и viewport.")
             if grid is not None or window is not None or refresh != "in_place":
                 raise ValueError("Общий обзор требует refresh = 'in_place' без сетки и verified_window.")
             overview_threshold = overview.get("detector_threshold")
             overview_interval = overview.get("frame_interval_ms")
+            viewport = overview.get("viewport")
+            if viewport is not None:
+                if (not isinstance(viewport, list) or len(viewport) != 2
+                        or any(type(size) is not int or size <= 0 for size in viewport)):
+                    raise ValueError("viewport задаётся шириной и высотой в целых CSS-пикселях.")
+                overview_viewport = tuple(viewport)
             if overview_interval is not None and (type(overview_interval) is not int or overview_interval <= 0):
                 raise ValueError("frame_interval_ms задаётся целым положительным числом.")
             if overview_threshold is not None and (type(overview_threshold) not in (int, float)
@@ -213,7 +221,8 @@ class LiveProfile:
                    center_marker_location=center_marker_location,
                    osm_roads=(path.parent / osm_roads).resolve() if osm_roads is not None else None,
                    overview=overview, overview_detector_threshold=overview_threshold,
-                   overview_frame_interval_ms=overview_interval, removal_observations=removal_observations)
+                   overview_frame_interval_ms=overview_interval, overview_viewport=overview_viewport,
+                   removal_observations=removal_observations)
 
     def authorize(self, basis):
         if not basis or not basis.strip() or self.min_interval_ms <= 0:
