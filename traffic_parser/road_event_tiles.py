@@ -2,7 +2,7 @@
 
 import math
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import parse_qs, urlsplit
@@ -11,11 +11,17 @@ from playwright.sync_api import Request, Response
 
 from experiments.traffic_canvas.coverage import Bounds
 
+from .browser import network_error_code
+
 
 ROAD_EVENT_TILE_HOST = "core-road-events-renderer.maps.yandex.net"
 MAX_TILE_ZOOM = 24
 MAX_TRACKED_TILES = 512
 WGS84_ECCENTRICITY = 0.0818191908426
+DIAGNOSTIC_CONTENT_TYPES = frozenset({
+    "image/png", "image/jpeg", "image/webp", "image/avif", "image/gif", "image/svg+xml",
+    "application/json", "application/octet-stream", "text/plain", "text/html",
+})
 
 
 @dataclass(frozen=True, order=True)
@@ -35,6 +41,7 @@ class RoadEventCoverage:
     revision: tuple[int, ...] | None = None
     finished_at: float | None = None
     version: str | None = None
+    failure_reasons: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass
@@ -44,6 +51,8 @@ class _TileTransfer:
     version: str | None
     state: Literal["loading", "complete", "failed"] = "loading"
     valid_response: bool = False
+    response_summary: str | None = None
+    failure_reason: str | None = None
     finished_at: float = 0.0
 
 
@@ -133,12 +142,25 @@ class RoadEventTiles:
             transfer.valid_response = (
                 response.status in (200, 204) and content_type == "image/png" and not response.from_service_worker
             )
+            mime_label = content_type or "missing_type"
+            if content_type and content_type not in DIAGNOSTIC_CONTENT_TYPES:
+                mime_label = "other_type"
+            status = response.status if 100 <= response.status <= 599 else "unknown"
+            transfer.response_summary = f"http_{status}/{mime_label}"
+            if response.from_service_worker:
+                transfer.response_summary += "/service_worker"
 
     def _finish(self, request: Request, *, completed: bool) -> None:
         transfer = self._pending.pop(request, None)
         if transfer is not None:
             transfer.request = None
             transfer.state = "complete" if completed and transfer.valid_response else "failed"
+            if transfer.state == "failed":
+                reason = transfer.response_summary
+                if not completed:
+                    error = network_error_code(request.failure) or "request_failed"
+                    reason = f"{reason}/{error[:64]}" if reason else error[:64]
+                transfer.failure_reason = reason or "missing_response"
             transfer.finished_at = time.monotonic()
 
     def request_finished(self, request: Request) -> None:
@@ -168,4 +190,6 @@ class RoadEventTiles:
             state = "partial"
         else:
             state = "unverified"
-        return RoadEventCoverage(state, len(required), loaded, pending, failed)
+        failures = Counter(t.failure_reason for t in transfers if t.failure_reason is not None)
+        return RoadEventCoverage(state, len(required), loaded, pending, failed,
+                                 failure_reasons=tuple(sorted(failures.items())))

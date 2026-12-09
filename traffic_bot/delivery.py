@@ -4,6 +4,8 @@ import asyncio
 import json
 import logging
 import math
+import re
+from datetime import datetime, timedelta, timezone
 from html import unescape
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -17,14 +19,14 @@ from experiments.traffic_canvas.monitor import DEFAULT_MANIFEST
 from experiments.traffic_canvas.probe import trfev_from_url
 from experiments.traffic_canvas.replay import ReplaySource
 from traffic_parser.__main__ import run
-from traffic_parser.card_text import card_lane_note, russian_card_text
+from traffic_parser.card_text import MONTHS_RU, card_lane_note, russian_card_text, russian_time_label
 from traffic_parser.city_boundary import CityBoundary
 from traffic_parser.geo import verified_overview_location
 from traffic_parser.live_profile import is_krasnodar_traffic_page
 from traffic_parser.sources import RecordedSource
 
 from .storage import TelegramStore, is_live_alert, is_publication_alert
-from .ui import EVENT_TITLES, display_observed_duration, display_time, field, short_text
+from .ui import EVENT_TITLES, KRASNODAR_TIME, display_observed_duration, display_time, field, parse_time, short_text
 
 
 LOG = logging.getLogger(__name__)
@@ -172,6 +174,76 @@ def photo_caption(event: dict) -> tuple[str, InlineKeyboardMarkup | None] | None
     if len(plain.encode("utf-16-le")) // 2 <= MAP_PREVIEW_CAPTION_LIMIT:
         return caption, keyboard
     return None
+
+
+def displayed_card_minute(value, observed_at):
+    """Resolve the displayed minute against the date when the browser read the card."""
+    if not isinstance(value, str) or observed_at is None:
+        return None
+    observed = observed_at.astimezone(KRASNODAR_TIME)
+    minute = parse_time(value, require_offset=True)
+    try:
+        if minute is not None:
+            minute = minute.astimezone(KRASNODAR_TIME).replace(second=0, microsecond=0)
+        else:
+            label = russian_time_label(value).strip().casefold()
+            match = re.fullmatch(r"(.+),\s*([0-9]{1,2}):([0-5][0-9])", label)
+            if match is None:
+                return None
+            day_label, hour, minute_text = match.groups()
+            if day_label in ("сегодня", "вчера"):
+                day = observed.date() - timedelta(days=int(day_label == "вчера"))
+                year, month, day_number = day.year, day.month, day.day
+            else:
+                date_match = re.fullmatch(r"([0-9]{1,2})\s+([а-я]+)(?:\s+([0-9]{4}))?", day_label)
+                if date_match is None:
+                    return None
+                day_text, month_text, explicit_year = date_match.groups()
+                day_number, month = int(day_text), MONTHS_RU.index(month_text) + 1
+                year = int(explicit_year) if explicit_year else observed.year
+                if not explicit_year and observed.month == 1 and month == 12:
+                    year -= 1
+            minute = datetime(year, month, day_number, int(hour), int(minute_text), tzinfo=KRASNODAR_TIME)
+    except (ValueError, OverflowError):
+        return None
+    return minute if minute <= observed else None
+
+
+def first_delivery_timing(event, received_at, telegram_date):
+    """Bound the delay using the precision of the card (minute) and Telegram Message.date (second)."""
+    # A card may be read after midnight from an overview captured the evening before.
+    observed = (parse_time(event.get("processed_at"), require_offset=True)
+                or parse_time(event.get("confirmed_at"), require_offset=True)
+                or parse_time(event.get("observed_at"), require_offset=True))
+    card_minute = displayed_card_minute((event.get("card") or {}).get("shown_time"), observed)
+    candidate = parse_time(event.get("first_candidate_at"), require_offset=True)
+    candidate_seconds = None
+    if candidate is not None and candidate <= received_at:
+        candidate_seconds = round((received_at - candidate).total_seconds(), 3)
+    if isinstance(telegram_date, datetime) and telegram_date.utcoffset() is not None:
+        telegram_date = telegram_date.astimezone(timezone.utc).replace(microsecond=0)
+    else:
+        telegram_date = None
+    endpoint = telegram_date or received_at
+    lower = upper = None
+    verdict = "unknown"
+    if card_minute is not None and endpoint >= card_minute:
+        seconds = (endpoint - card_minute).total_seconds()
+        # The card represents [minute, minute + 60s). Telegram timestamps are whole Unix seconds.
+        earliest = seconds - 60
+        latest = seconds + (1 if telegram_date is not None else 0)
+        lower, upper = max(0, math.floor(earliest)), math.ceil(latest)
+        if latest <= 60:
+            verdict = "within"
+        elif earliest >= 60:
+            verdict = "over"
+        else:
+            verdict = "indeterminate"
+    return {"card_minute": card_minute.isoformat() if card_minute else None,
+            "telegram_message_at": telegram_date.isoformat() if telegram_date else None,
+            "api_response_received_at": received_at.isoformat(), "candidate_to_response_s": candidate_seconds,
+            "endpoint": "telegram_message_date" if telegram_date is not None else "api_response_received",
+            "card_delay_min_s": lower, "card_delay_max_s": upper, "card_delay_60s": verdict}
 
 
 async def send_map_preview(bot, chat_id, map_preview, content):
@@ -362,8 +434,19 @@ class Delivery:
                     message_id = getattr(message, "message_id", None)
                     if live_alert and type(message_id) is int:
                         kind = "photo" if getattr(message, "photo", None) else "text"
-                        self.store.finish_attempt(event_key, chat_id, None, message_id=message_id,
-                                                  message_kind=kind, event_status="ACTIVE", details_pending=early)
+                        first_sent_at = self.store.finish_attempt(event_key, chat_id, None, message_id=message_id,
+                                                                  message_kind=kind, event_status="ACTIVE",
+                                                                  details_pending=early)
+                        if first_sent_at is not None:
+                            timing = first_delivery_timing(event, datetime.fromisoformat(first_sent_at),
+                                                           getattr(message, "date", None))
+                            LOG.info("telegram_live_first_delivery_latency event_key=%(key)s message_id=%(id)d "
+                                     "kind=%(kind)s card_minute=%(card_minute)s telegram_message_at=%(telegram_message_at)s "
+                                     "api_response_received_at=%(api_response_received_at)s "
+                                     "candidate_to_response_s=%(candidate_to_response_s)s endpoint=%(endpoint)s "
+                                     "card_delay_min_s=%(card_delay_min_s)s card_delay_max_s=%(card_delay_max_s)s "
+                                     "card_delay_60s=%(card_delay_60s)s",
+                                     {**timing, "key": event_key, "id": message_id, "kind": kind})
                     else:
                         self.store.finish_attempt(event_key, chat_id, None)
                     if early:

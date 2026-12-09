@@ -518,23 +518,35 @@ class TelegramStore:
 
     def finish_attempt(self, event_key: str, chat_id: int, error: str | None, *, cancelled=False,
                        message_id: int | None = None, message_kind: str | None = None,
-                       event_status: str | None = None, details_pending: bool = False):
+                       event_status: str | None = None, details_pending: bool = False) -> str | None:
+        """Record the result and return the receipt time for the first new LIVE alert across chats."""
         status = "cancelled" if cancelled else "failed" if error else "sent"
         if (status != "sent" or type(message_id) is not int or message_id <= 0
                 or message_kind not in ("photo", "text") or event_status not in ("ACTIVE", "REMOVED")):
             message_id = message_kind = event_status = None
         details_pending = (details_pending and message_kind == "text" and event_status == "ACTIVE"
                            and event_key.startswith("live:") and bool(event_key[5:].strip()))
+        sent_at = utc_now() if status == "sent" else None
         with self.connection() as db:
-            db.execute("""
+            changed = db.execute("""
                 UPDATE telegram_deliveries SET status = ?, last_error = ?, sent_at = ?,
                     message_id = ?, message_kind = ?, message_event_status = ?,
                     message_details_pending = CASE WHEN attempts = 1 THEN ? ELSE 0 END
                 WHERE event_key = ? AND chat_id = ?
                     AND (status IN ('pending', 'failed')
                          OR (status = 'cancelled' AND last_error = 'delivery_unconfirmed' AND ? IS NOT NULL))
-            """, (status, error, utc_now() if status == "sent" else None,
-                  message_id, message_kind, event_status, int(details_pending), event_key, chat_id, message_id))
+            """, (status, error, sent_at, message_id, message_kind, event_status, int(details_pending),
+                  event_key, chat_id, message_id)).rowcount
+            if changed and message_id is not None and event_status == "ACTIVE" and event_key.startswith("live:"):
+                # The write transaction identifies the first regular alert, including across restarts.
+                first = db.execute("""
+                    SELECT chat_id FROM telegram_deliveries
+                    WHERE event_key = ? AND status = 'sent' AND observed_only = 0
+                    LIMIT 2
+                """, (event_key,)).fetchall()
+                if first == [(chat_id,)]:
+                    return sent_at
+        return None
 
     def pending_message_edits(self, *, recipient_id: int | None = None) -> list[MessageEdit]:
         with self.connection() as db:

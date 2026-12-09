@@ -395,7 +395,8 @@ class LiveMonitor:
                     if catchup_enabled and store.has_pending_observed_catchup(exclude_recipient_id=self.handlers.admin_id):
                         if queued := store.enqueue_observed(observed_ids, **catchup_options):
                             LOG.info("telegram_current_events_queued count=%d", queued)
-                        if not (record.get("partial_overview") or record["cached_candidates"] or record["deferred_candidates"]
+                        if record["data_freshness"] == "confirmed" and not (
+                                record.get("partial_overview") or record["cached_candidates"] or record["deferred_candidates"]
                                 or record["invalidated_reads"] or record["unknown"]):
                             store.finish_observed_catchup(**catchup_options)
                     if self.delivery_queue is not None and record["data_freshness"] == "confirmed":

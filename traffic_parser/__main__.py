@@ -184,7 +184,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                               on_confirmed=publish_confirmed if on_confirmed is not None else None,
                               enrichment_limit=1 if on_confirmed is not None else None,
                               fast_overview_preview=fast_overview_preview,
-                              defer_enrichment=lambda: (source.deferred_candidates > 0 or source.stale_recheck_at is not None
+                              defer_enrichment=lambda: (source.deferred_candidates > 0 or source.overview_recheck_due(time.monotonic())
                                                         or source.parked_overview_card is not None)
                               if paced_overview else False)
         for cycle, name, result in monitor(source, processor, cycle_config, sleep=wait, stop_event=stop_event):

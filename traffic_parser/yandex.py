@@ -60,8 +60,9 @@ DETAIL_PROJECTION_MARGIN_M = 100
 ROAD_EVENT_RENDER_SETTLE_SECONDS = 1
 ROAD_EVENT_LOAD_WAIT_SECONDS = 8
 ROAD_EVENT_MAX_AGE = timedelta(minutes=10)
-ROAD_EVENT_STAGNATION_MIN_AGE = timedelta(minutes=3)
-ROAD_EVENT_STAGNATION_SECONDS = 120
+ROAD_EVENT_STAGNATION_MIN_AGE = timedelta(seconds=45)
+ROAD_EVENT_REFRESH_SECONDS = 30
+ROAD_EVENT_INCOMPLETE_GRACE_SECONDS = 15
 ROAD_EVENT_RECHECK_SECONDS = 75
 ROAD_EVENT_STALE_RETRY_MAX_SECONDS = 600
 ROAD_EVENT_CONTROL_RADIUS_CSS = 128
@@ -773,6 +774,9 @@ class YandexMapAdapter:
             coverage = self.road_event_tiles.inspect(required)
             if coverage.finished_at is not None and time.monotonic() - coverage.finished_at >= ROAD_EVENT_RENDER_SETTLE_SECONDS:
                 return True
+            if coverage.failed and coverage.loaded + coverage.failed == coverage.required:
+                # All requests have finished. The visible markers can already be scanned.
+                return False
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
@@ -940,6 +944,7 @@ class YandexMapsSource:
         self.confirmed_overview_markers: dict[tuple[int, int], ConfirmedOverviewMarker] = {}
         self.overview_attempt_times: dict[tuple[int, int], float] = {}
         self.overview_candidate_sightings: dict[tuple[int, int], tuple] = {}
+        self.unread_overview_positions = set()
         self.parked_overview_card = None
         self.overview_card_box = None
         self.overview_card_marker = None
@@ -960,6 +965,8 @@ class YandexMapsSource:
         self.overview_refresh_generation = None
         self.overview_generation_started_at = None
         self.overview_reloaded_at = None
+        self.incomplete_recheck_at = None
+        self.incomplete_retry_delay = ROAD_EVENT_REFRESH_SECONDS
         self.removal_recheck_at = None
         self.removal_rechecks = 0
         self.removal_recheck_limit = 0
@@ -1407,19 +1414,23 @@ class YandexMapsSource:
             # Keep taking overview frames while an optional reload waits for its turn.
             can_reopen = (controller.adapter.action_ready(now)
                           and (self.overview_reloaded_at is None
-                               or now - self.overview_reloaded_at >= ROAD_EVENT_RECHECK_SECONDS))
-        if (can_reopen and self.stale_recheck_at is not None and now >= self.stale_recheck_at
-                and previous is not None and previous.available):
+                               or now - self.overview_reloaded_at >= ROAD_EVENT_REFRESH_SECONDS))
+        recheck_at = self.overview_recheck_at()
+        if (can_reopen and recheck_at is not None and now >= recheck_at and reuse_view
+                and not self.unread_candidate_has_priority(now, recheck_at)):
             with suppress(PlaywrightError):
                 if controller.camera_matches(previous) and self.overview_is_current():
                     if (self.early_overview_refresh and self.road_event_required
                             and self._next_road_event_layer(controller.page) is not None):
                         if (current := self.capture_current_overview(previous)) is not None:
                             return current
-                    if self.stale_generation is not None or self.overview_still_stagnant():
+                    if (self.incomplete_recheck_at is not None or self.stale_generation is not None
+                            or self.overview_still_stagnant()):
                         return self.recheck_stale_overview(previous, now)
-        if (can_reopen and self.removal_recheck_at is not None and now >= self.removal_recheck_at
-                and previous is not None and previous.available and controller.camera_matches(previous)):
+        if (can_reopen and self.incomplete_recheck_at is None and self.removal_recheck_at is not None
+                and now >= self.removal_recheck_at and reuse_view
+                and not self.unread_candidate_has_priority(now, self.removal_recheck_at)
+                and controller.camera_matches(previous) and self.overview_is_current()):
             self.removal_rechecks += 1
             self.removal_recheck_at = None
             LOG.info("overview_reopen_for_removal_confirmation attempt=%d", self.removal_rechecks)
@@ -1530,6 +1541,19 @@ class YandexMapsSource:
         url = self.controller.page.url
         return is_krasnodar_traffic_page(urlsplit(url)) and not trfev_from_url(url)
 
+    def overview_recheck_at(self):
+        return self.incomplete_recheck_at if self.incomplete_recheck_at is not None else self.stale_recheck_at
+
+    def overview_recheck_due(self, now):
+        deadline = self.overview_recheck_at()
+        return deadline is not None and now >= deadline
+
+    def unread_candidate_has_priority(self, now, deadline):
+        # Give a newly seen marker the next click. A continuously changing cluster must
+        # still allow the source to recover if earlier reads cannot confirm it.
+        return (self.early_overview_refresh and now - deadline < ROAD_EVENT_REFRESH_SECONDS
+                and any(pos not in self.overview_attempt_times for pos in self.unread_overview_positions))
+
     def overview_still_stagnant(self):
         if not self.early_overview_refresh or not self.road_event_required:
             return False
@@ -1547,14 +1571,20 @@ class YandexMapsSource:
 
     def recheck_stale_overview(self, previous, now):
         controller = self.controller
-        delay = self.stale_recheck_delay
-        self.stale_recheck_at = now + delay
-        self.stale_recheck_delay = min(delay * 2, ROAD_EVENT_STALE_RETRY_MAX_SECONDS)
-        generation = self.stale_generation or self.overview_refresh_generation
-        if self.stale_generation is not None:
-            LOG.info("overview_reopen_stale version=%s next_retry_seconds=%d", generation.isoformat(), delay)
+        if self.incomplete_recheck_at is not None:
+            delay = self.incomplete_retry_delay
+            self.incomplete_recheck_at = now + delay
+            self.incomplete_retry_delay = min(delay * 2, ROAD_EVENT_STALE_RETRY_MAX_SECONDS)
+            LOG.info("overview_reopen_incomplete layer=%s next_retry_seconds=%d", self.road_event_layer, delay)
+        elif self.stale_generation is not None:
+            delay = self.stale_recheck_delay
+            self.stale_recheck_at = now + delay
+            self.stale_recheck_delay = min(delay * 2, ROAD_EVENT_STALE_RETRY_MAX_SECONDS)
+            LOG.info("overview_reopen_stale version=%s next_retry_seconds=%d", self.stale_generation.isoformat(), delay)
         else:
-            LOG.info("overview_reopen_stagnant version=%s next_retry_seconds=%d", generation.isoformat(), delay)
+            self.stale_recheck_at = now + ROAD_EVENT_REFRESH_SECONDS
+            LOG.info("overview_reopen_stagnant version=%s next_retry_seconds=%d",
+                     self.overview_refresh_generation.isoformat(), ROAD_EVENT_REFRESH_SECONDS)
         try:
             self.reload_overview_page()
         except PlaywrightError as error:
@@ -1575,8 +1605,20 @@ class YandexMapsSource:
             self.stale_recheck_at = None
             self.stale_recheck_delay = ROAD_EVENT_RECHECK_SECONDS
         elif (generation == previous and self.stale_recheck_at is None and age >= ROAD_EVENT_STAGNATION_MIN_AGE
-              and captured_monotonic - self.overview_generation_started_at >= ROAD_EVENT_STAGNATION_SECONDS):
+              and captured_monotonic - self.overview_generation_started_at >= ROAD_EVENT_REFRESH_SECONDS):
             self.stale_recheck_at = captured_monotonic
+
+    def watch_incomplete_overview(self, overview):
+        if not self.early_overview_refresh or not self.road_event_required:
+            return
+        if overview.data_freshness == "confirmed" or (overview.data_freshness == "stale" and self.stale_generation):
+            if self.incomplete_recheck_at is not None:
+                if self.incomplete_retry_delay != ROAD_EVENT_REFRESH_SECONDS:
+                    LOG.info("overview_tile_coverage_recovered layer=%s", self.road_event_layer)
+                self.incomplete_recheck_at = None
+                self.incomplete_retry_delay = ROAD_EVENT_REFRESH_SECONDS
+        elif self.incomplete_recheck_at is None:
+            self.incomplete_recheck_at = overview.captured_monotonic + ROAD_EVENT_INCOMPLETE_GRACE_SECONDS
 
     def update_removal_recheck(self, pending_absences, fresh_overview):
         if not pending_absences:
@@ -1646,11 +1688,15 @@ class YandexMapsSource:
             self.road_event_layout = layout
             self.last_captured_road_event_layer = None
             self.last_road_event_wakeup = None
+            self.incomplete_recheck_at = None
+            self.incomplete_retry_delay = ROAD_EVENT_REFRESH_SECONDS
         coverage = tiles.inspect(required)
         self.road_event_layer = {
             "state": coverage.state, "required": coverage.required, "loaded": coverage.loaded,
             "pending": coverage.pending, "failed": coverage.failed, "version": coverage.version,
         }
+        if coverage.failure_reasons:
+            self.road_event_layer["failure_reasons"] = dict(coverage.failure_reasons)
         if coverage.state != "complete":
             return replace(overview, data_freshness=coverage.state)
         last_change = max(coverage.finished_at, self.controller.adapter.road_event_view_changed_at)
@@ -1666,6 +1712,9 @@ class YandexMapsSource:
             generation = datetime.strptime(coverage.version, "%Y.%m.%d.%H.%M.%S").replace(tzinfo=timezone.utc)
         except ValueError:
             return overview
+        if self.early_overview_refresh and self.overview_refresh_generation and generation < self.overview_refresh_generation:
+            self.road_event_layer["state"] = "regressed"
+            return replace(overview, data_freshness="unverified")
         age = datetime.fromisoformat(overview.observed_at) - generation
         if not timedelta() <= age <= ROAD_EVENT_MAX_AGE:
             if self.profile.overview is not None and age > ROAD_EVENT_MAX_AGE:
@@ -1870,10 +1919,15 @@ class YandexMapsSource:
             selected.append(hit)
             if paced and fingerprint is not None and self.snapshot.observed_at:
                 previous = self.overview_candidate_sightings.get(position)
-                since = (previous[1] if previous and self.overview_marker_matches(previous[0], fingerprint)
-                         else self.snapshot.observed_at)
+                if previous and self.overview_marker_matches(previous[0], fingerprint):
+                    since = previous[1]
+                else:
+                    # The pixel may now represent a different accident.
+                    self.overview_attempt_times.pop(position, None)
+                    since = self.snapshot.observed_at
                 sightings[position] = fingerprint, since, self.road_event_batch
         if paced:
+            self.unread_overview_positions = {(hit.x, hit.y) for hit in selected}
             positions = {(hit.x, hit.y) for hit in hits}
             self.overview_attempt_times = {pos: checked for pos, checked in self.overview_attempt_times.items()
                                            if pos in positions or self.overview_card_covers(pos)}
@@ -1892,7 +1946,8 @@ class YandexMapsSource:
             if partial:
                 # Return to a full frame after a direct switch so occluded markers and maintenance get a turn.
                 refresh_due = any(deadline is not None and deadline <= now
-                                  for deadline in (self.stale_recheck_at, self.removal_recheck_at))
+                                  and not self.unread_candidate_has_priority(now, deadline)
+                                  for deadline in (self.overview_recheck_at(), self.removal_recheck_at))
                 can_switch = self.parked_overview_card["switches"] == 0 and not refresh_due
                 selected = ([hit for hit in selected[:new_candidates]
                              if self.can_switch_overview_card(self.snapshot, hit.x, hit.y)][:1]
@@ -2005,8 +2060,10 @@ class YandexMapsSource:
                 self.confirmed_overview_markers.clear()
                 self.overview_attempt_times.clear()
                 self.overview_candidate_sightings.clear()
+                self.unread_overview_positions.clear()
                 self.overview_layout = layout
         overview = self.inspect_road_event_layer(overview, image)
+        self.watch_incomplete_overview(overview)
         self.snapshot = overview
 
         def read_card(x, y, before_close=None):
