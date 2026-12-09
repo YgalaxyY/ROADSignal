@@ -19,7 +19,7 @@ from experiments.traffic_canvas.replay import ReplaySource
 from traffic_parser.__main__ import run
 from traffic_parser.card_text import card_lane_note, russian_card_text
 from traffic_parser.city_boundary import CityBoundary
-from traffic_parser.geo import OVERVIEW_CITY_MARGIN_M, verified_overview_location
+from traffic_parser.geo import verified_overview_location
 from traffic_parser.live_profile import is_krasnodar_traffic_page
 from traffic_parser.sources import RecordedSource
 
@@ -30,6 +30,8 @@ from .ui import EVENT_TITLES, display_observed_duration, display_time, field, sh
 LOG = logging.getLogger(__name__)
 MAP_PREVIEW_CAPTION_LIMIT = 1024
 CITY_BOUNDARY_MARGIN_M = 30
+# At this geometry 40 LIVE pairs differed by at most 300 m from the centered view.
+Z11_OVERVIEW_MARGIN_M = 600
 OSM_ADDRESS_SUFFIX = " (© OpenStreetMap contributors)"
 
 
@@ -264,11 +266,16 @@ class Delivery:
         if event.get("observation_valid") is not True or not live_event_url(event):
             return "live_observation_unverified"
         reason = self.rejection_reason(event_key, event)
-        point = event.get("overview_point")
-        if reason != "live_coordinates_missing" or self.live_boundary is None or not isinstance(point, dict):
+        if reason != "live_coordinates_missing" or self.live_boundary is None:
             return reason
-        projected_event = {**event, "location": {"coordinates": point, "accuracy_m": OVERVIEW_CITY_MARGIN_M}}
-        return self.rejection_reason(event_key, projected_event)
+        location = verified_overview_location(event)
+        if location is None:
+            return reason
+        observation = event.get("map_observation") or {}
+        box = observation.get("capture_box_css") or {}
+        if observation.get("zoom") == 11 and (box.get("width"), box.get("height")) == (860, 720):
+            location["accuracy_m"] = Z11_OVERVIEW_MARGIN_M
+        return self.rejection_reason(event_key, {**event, "location": location})
 
     async def send(self, bot, include_failed=False, *, only_event_key: str | None = None,
                    require_photo=False, observed_ids=(), early=False, should_pause=None,

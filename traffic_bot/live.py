@@ -16,10 +16,10 @@ from telegram.error import TelegramError
 from experiments.traffic_canvas.core import SourceHalted
 from traffic_parser.__main__ import run
 from traffic_parser.browser import open_controller
+from traffic_parser.geo import OVERVIEW_CITY_MARGIN_M
 from traffic_parser.history import utc_now
 from traffic_parser.yandex import YandexMapAdapter, YandexMapsSource
 
-from .delivery import OVERVIEW_CITY_MARGIN_M
 from .panel import last_success
 
 
@@ -395,14 +395,15 @@ class LiveMonitor:
                     if catchup_enabled and store.has_pending_observed_catchup(exclude_recipient_id=self.handlers.admin_id):
                         if queued := store.enqueue_observed(observed_ids, **catchup_options):
                             LOG.info("telegram_current_events_queued count=%d", queued)
-                        if not (record["cached_candidates"] or record["deferred_candidates"]
+                        if not (record.get("partial_overview") or record["cached_candidates"] or record["deferred_candidates"]
                                 or record["invalidated_reads"] or record["unknown"]):
                             store.finish_observed_catchup(**catchup_options)
                     if self.delivery_queue is not None and record["data_freshness"] == "confirmed":
                         # The adapter retains only current, matching marker fingerprints.
                         # Actual card reads above still gate adding new catch-up rows.
                         observed_ids = tuple(sorted(set(observed_ids) | {
-                            marker.identifier for marker in source.confirmed_overview_markers.values()
+                            marker.identifier for position, marker in source.confirmed_overview_markers.items()
+                            if not source.overview_card_covers(position)
                         }))
                         if fast_overview_enabled:
                             verified_overview_ids = observed_ids
@@ -435,14 +436,15 @@ class LiveMonitor:
                         failed += queued_failed
                 delivery_ms = (monotonic() - delivery_started) * 1000
                 candidates = len(record["candidates"])
-                errors = record["read_errors"] + record["delivery_errors"] + failed + (not record["frame_available"])
+                unavailable = not record["frame_available"] and record["status"] != "loading"
+                errors = record["read_errors"] + record["delivery_errors"] + failed + unavailable
                 totals.update(cycles=1, successful=successful, candidates=candidates, confirmed=record["confirmed"],
                               new=record["new"], duplicates=record["duplicates"], sent=sent, errors=errors,
                               read_errors=record["read_errors"], send_errors=failed)
                 LOG.info("LIVE · цикл %s · источник %s/%s · свежесть %s · кандидатов %s · подтверждено %s · "
                          "новых %s · дубликатов %s · доставлено %s · ошибок %s · "
                          "без повторного клика %s · отложено %s · за городом на обзоре %s · область %s · кадр %s · "
-                         "дорожный слой %s · язык карты %s · "
+                         "дорожный слой %s · язык карты %s · обзор с карточкой %s · "
                          "последний успешный цикл %s · "
                          "обработка %.0f мс · %s %.0f мс · ошибка источника %s · ошибок чтения %s · ошибок Telegram %s",
                          record["cycle"], record["source_state"], record["status"], record["data_freshness"],
@@ -450,6 +452,7 @@ class LiveMonitor:
                          record["cached_candidates"], record["deferred_candidates"], record["outside_candidates"], record["area_id"],
                          record["observed_at"],
                          (record["camera"] or {}).get("layer_enabled"), (record["camera"] or {}).get("page_language"),
+                         record.get("partial_overview", False),
                          record["last_success_at"], record["ms"]["total"],
                          "сигнал очереди" if self.delivery_queue is not None else "очередь", delivery_ms,
                          record["source_error"],
@@ -458,7 +461,7 @@ class LiveMonitor:
                     visited, total = record["coverage"]
                     LOG.info("LIVE обход · покрыто %s из %s · первый проход завершён %s",
                              visited, total, visited == total)
-                failed_read = not record["frame_available"] or record["read_errors"] > 0
+                failed_read = unavailable or record["read_errors"] > 0
                 if failed_read and not source_issue:
                     reason = "кадр недоступен." if not record["frame_available"] else "возникли ошибки чтения карточек."
                     report_admin("⚠️ Проблема с источником", reason,

@@ -134,9 +134,12 @@ class BrowserController:
                                 source_state="loading" if isinstance(error, PlaywrightTimeout) else "error",
                                 application_ready=application_ready, data_freshness=data_freshness)
 
-    def read_card(self, x, y, timeout_ms, *, snapshot=None, before_close=None, keep_open=None, previous_reply=None):
+    def read_card(self, x, y, timeout_ms, *, snapshot=None, before_close=None, keep_open=None, previous_reply=None,
+                  defer_failed_close=False):
         options = {key: value for key, value in (("before_close", before_close), ("keep_open", keep_open),
                                                  ("previous_reply", previous_reply)) if value is not None}
+        if defer_failed_close:
+            options["defer_failed_close"] = True
         if snapshot is None:
             return self.adapter.read_card(self.page, self.region, x, y, timeout_ms, **options)
         return self.adapter.read_card(self.page, self.region, x, y, timeout_ms,

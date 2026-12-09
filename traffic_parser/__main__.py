@@ -116,8 +116,14 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
         nonlocal pending_presence_check
         source.candidates = timings.measure("detect", detector, image)
         if isinstance(source, YandexMapsSource):
+            partial = source.overview_card_box is not None
+            if partial:
+                source.candidates = [hit for hit in source.candidates if not source.overview_card_covers(
+                    (hit.x, hit.y), radius=max(hit.width or 18, hit.height or 18) / 2 + 5,
+                )]
             generation = source.road_event_generation
-            fresh_batch = generation is not None and (source.area_id, generation) != last_removal_attempt
+            fresh_batch = (not partial and generation is not None
+                           and (source.area_id, generation) != last_removal_attempt)
             pending_presence_check = fresh_batch
             if fresh_batch and paced_overview and source.profile.overview is not None:
                 cached = source.cached_overview_ids(source.candidates, image)
@@ -178,7 +184,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                               on_confirmed=publish_confirmed if on_confirmed is not None else None,
                               enrichment_limit=1 if on_confirmed is not None else None,
                               fast_overview_preview=fast_overview_preview,
-                              defer_enrichment=lambda: source.deferred_candidates > 0 or source.stale_recheck_at is not None
+                              defer_enrichment=lambda: (source.deferred_candidates > 0 or source.stale_recheck_at is not None
+                                                        or source.parked_overview_card is not None)
                               if paced_overview else False)
         for cycle, name, result in monitor(source, processor, cycle_config, sleep=wait, stop_event=stop_event):
             snapshot = source.snapshot
@@ -190,7 +197,11 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             attempted_candidates = (candidate_count - cached_candidates - outside_candidates
                                     if selected_candidates is None else selected_candidates)
             read_failed = result["available"] and 0 < result["read_errors"] == attempted_candidates
-            if not result["available"]:
+            partial_overview = isinstance(source, YandexMapsSource) and source.overview_card_box is not None
+            resting_overview = snapshot.error == "OverviewCardCleanupPending"
+            if resting_overview:
+                status = "loading"
+            elif not result["available"]:
                 status = "unavailable"
             elif read_failed:
                 status = "read_error"
@@ -198,8 +209,9 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 status = "degraded"
             else:
                 status = "events" if result["events"] or cached_candidates or deferred_candidates else "empty"
-            timings.measure("sqlite", state.record_area, source.area_id, status)
-            if covered is not None and status in ("empty", "events"):
+            if not (partial_overview or resting_overview):
+                timings.measure("sqlite", state.record_area, source.area_id, status)
+            if covered is not None and not partial_overview and status in ("empty", "events"):
                 covered.add(source.area_id)
             coverage_ids = source.coverage_ids if covered is not None else ()
             observed_ids = result["observed_ids"]
@@ -208,14 +220,16 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             if isinstance(source, YandexMapsSource):
                 road_event_layer = source.road_event_layer
                 generation = source.road_event_generation
-                complete_read = (bounds is None and status in ("empty", "events") and snapshot.application_ready is True
+                complete_read = (not partial_overview and bounds is None and status in ("empty", "events")
+                                 and snapshot.application_ready is True
                                  and source.coverage_ids == {source.area_id}
                                  and not (result["invalidated_reads"] or result["unknown"]))
                 # The geographic filter excludes distant candidates, but they still block nearby
                 # absence checks through the unfiltered source.candidates in absence_visible().
                 empty_overview = (source.profile.overview is not None and status == "empty"
                                   and candidate_count == outside_candidates)
-                if not complete_read or (generation is None and snapshot.data_freshness != "loading"):
+                if (not partial_overview and not resting_overview
+                        and (not complete_read or (generation is None and snapshot.data_freshness != "loading"))):
                     state.absent.clear()
                 if (pending_presence_check and generation is not None and (observed_ids or cached_candidates or empty_overview)
                         and (source.area_id, generation) != last_removal_attempt):
@@ -258,7 +272,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                     elif not paced_overview:
                         last_removal_attempt = source.area_id, generation
                         state.absent.clear()
-                source.update_removal_recheck(len(state.absent), generation is not None)
+                if not partial_overview and not resting_overview:
+                    source.update_removal_recheck(len(state.absent), generation is not None)
             if output_directory is not None and cycle <= diagnostic_limit:
                 timings.measure("diagnostics", diagnostics, output_directory, cycle, source.snapshot, source.candidates)
             ms = timings.report()
@@ -281,6 +296,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 "kind": "cycle", "source": source.name, "cycle": cycle, "frame": name, "status": status,
                 "area_id": source.area_id, "observed_at": source.snapshot.observed_at,
                 "source_state": snapshot.source_state, "frame_available": result["available"],
+                "partial_overview": partial_overview,
                 "application_ready": snapshot.application_ready, "data_freshness": snapshot.data_freshness,
                 "camera": snapshot.camera, "source_error": snapshot.error,
                 "road_event_layer": road_event_layer,
