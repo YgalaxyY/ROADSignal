@@ -29,4 +29,4 @@ flat = ".map-tilt-rotate-control__tilt:not(._tilted)"
 # WGS 84, порядок west,south,east,north.
 bounds = [38.76, 44.96, 39.16, 45.19]
 detector_threshold = 0.70
-frame_interval_ms = 4000
+frame_interval_ms = 2000

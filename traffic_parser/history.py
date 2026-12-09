@@ -7,6 +7,8 @@ from datetime import datetime, timedelta, timezone
 from experiments.traffic_canvas.core import MAX_MAP_PREVIEW_BYTES
 from experiments.traffic_canvas.state import SQLiteState
 
+from .geo import verified_overview_location
+
 
 MAX_DETAIL_ATTEMPTS = 3
 MAX_ABSENCE_OBSERVATION_GAP = timedelta(minutes=10)
@@ -84,9 +86,15 @@ class ParserState(SQLiteState):
             """)
             database.execute("""
                 CREATE TABLE IF NOT EXISTS parser_map_previews (
-                    trfev TEXT PRIMARY KEY NOT NULL, image BLOB NOT NULL
+                    trfev TEXT PRIMARY KEY NOT NULL, image BLOB NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'detail' CHECK (kind IN ('detail', 'overview'))
                 )
             """)
+            if not any(row[1] == "kind" for row in database.execute("PRAGMA table_info(parser_map_previews)")):
+                database.execute("""
+                    ALTER TABLE parser_map_previews ADD COLUMN kind TEXT NOT NULL DEFAULT 'detail'
+                    CHECK (kind IN ('detail', 'overview'))
+                """)
 
     def register(self, event):
         return self.timings.measure("sqlite", super().register, event)
@@ -94,16 +102,18 @@ class ParserState(SQLiteState):
     def update_location(self, identifier, location):
         return self.timings.measure("sqlite", super().update_location, identifier, location)
 
-    def store_map_preview(self, identifier, image):
+    def store_map_preview(self, identifier, image, *, kind="detail"):
         if (not isinstance(image, bytes) or len(image) > MAX_MAP_PREVIEW_BYTES
                 or not image.startswith(b"\xff\xd8") or not image.endswith(b"\xff\xd9")):
             raise ValueError("Снимок карты должен быть JPEG размером до 1 МиБ.")
         with self.database:
-            self.timings.measure("sqlite", self.database.execute, """
-                INSERT INTO parser_map_previews (trfev, image)
-                SELECT trfev, ? FROM parser_events WHERE trfev = ?
-                ON CONFLICT (trfev) DO NOTHING
-            """, (image, identifier))
+            changed = self.timings.measure("sqlite", self.database.execute, """
+                INSERT INTO parser_map_previews (trfev, image, kind)
+                SELECT trfev, ?, ? FROM parser_events WHERE trfev = ?
+                ON CONFLICT (trfev) DO UPDATE SET image = excluded.image, kind = excluded.kind
+                WHERE parser_map_previews.kind = 'overview' AND excluded.kind = 'detail'
+            """, (image, kind, identifier)).rowcount
+        return bool(changed)
 
     def pending(self):
         return self.timings.measure("sqlite", super().pending)
@@ -175,18 +185,20 @@ class ParserState(SQLiteState):
                 UPDATE parser_events SET detail_attempts = detail_attempts + 1 WHERE trfev = ?
             """, (identifier,))
 
-    def can_retry_details(self, identifier):
+    def can_retry_details(self, identifier, *, overview_sufficient=False):
         row = self.database.execute("""
-            SELECT e.payload, p.trfev FROM parser_events AS e
+            SELECT e.payload, p.kind FROM parser_events AS e
             LEFT JOIN parser_map_previews AS p USING (trfev)
             WHERE e.trfev = ? AND e.detail_attempts < ?
         """, (identifier, MAX_DETAIL_ATTEMPTS)).fetchone()
         if row is None:
             return False
-        payload, preview_id = row
+        payload, preview_kind = row
+        if overview_sufficient and preview_kind == "overview":
+            return False
         event = json.loads(payload)
         location = event.get("location") or {}
-        return (preview_id is None or not location.get("coordinates")
+        return (preview_kind is None or not location.get("coordinates")
                 or not (location.get("address") or (event.get("card") or {}).get("address")))
 
     @staticmethod
@@ -243,8 +255,9 @@ class ParserState(SQLiteState):
                 if identifier in observed_ids:
                     continue
                 event = json.loads(payload)
+                location = event.get("location") or verified_overview_location(event)
                 if (event.get("area_id") != area_id or event.get("observation_valid") is not True
-                        or not self.covers_location(bounds, event.get("location") or {})):
+                        or location is None or not self.covers_location(bounds, location)):
                     continue
                 if absence_visible is not None and not absence_visible(event):
                     continue

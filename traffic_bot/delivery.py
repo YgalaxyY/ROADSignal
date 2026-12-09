@@ -19,6 +19,7 @@ from experiments.traffic_canvas.replay import ReplaySource
 from traffic_parser.__main__ import run
 from traffic_parser.card_text import card_lane_note, russian_card_text
 from traffic_parser.city_boundary import CityBoundary
+from traffic_parser.geo import OVERVIEW_CITY_MARGIN_M
 from traffic_parser.live_profile import is_krasnodar_traffic_page
 from traffic_parser.sources import RecordedSource
 
@@ -29,7 +30,6 @@ from .ui import EVENT_TITLES, display_observed_duration, display_time, field, sh
 LOG = logging.getLogger(__name__)
 MAP_PREVIEW_CAPTION_LIMIT = 1024
 CITY_BOUNDARY_MARGIN_M = 30
-OVERVIEW_CITY_MARGIN_M = 800
 OSM_ADDRESS_SUFFIX = " (© OpenStreetMap contributors)"
 
 
@@ -266,7 +266,8 @@ class Delivery:
         return self.rejection_reason(event_key, projected_event)
 
     async def send(self, bot, include_failed=False, *, only_event_key: str | None = None,
-                   require_photo=False, observed_ids=(), early=False, should_pause=None) -> tuple[int, int]:
+                   require_photo=False, observed_ids=(), early=False, should_pause=None,
+                   fast_overview=False) -> tuple[int, int]:
         if require_photo and (only_event_key is None or self.recipient_id is None or include_failed):
             raise ValueError("Фото-пилот использует одну выбранную отметку и чат владельца.")
         if early and (require_photo or include_failed or (only_event_key and not only_event_key.startswith("live:"))):
@@ -282,7 +283,7 @@ class Delivery:
             preview = None
             for event_key, chat_id, payload in self.store.outstanding(
                     include_failed, observed_ids=observed_ids, only_event_key=only_event_key,
-                    initial_text_only=early and only_event_key is None):
+                    initial_text_only=early and only_event_key is None, allow_observed_initial=fast_overview):
                 if should_pause is not None and should_pause():
                     break
                 if self.recipient_id is not None and chat_id != self.recipient_id:
@@ -336,7 +337,8 @@ class Delivery:
                         if not message.photo:
                             raise TelegramError("Telegram did not return a photo message")
                     else:
-                        message = await send_notification(bot, chat_id, {**event, "details_pending": early},
+                        message = await send_notification(bot, chat_id,
+                                                          {**event, "details_pending": early and not fast_overview},
                                                           map_preview=map_preview)
                 except TelegramError as error:
                     kind = type(error).__name__
@@ -365,7 +367,7 @@ class Delivery:
                     sent += 1
         return sent, failed
 
-    async def update_live_messages(self, bot, *, should_pause=None) -> int:
+    async def update_live_messages(self, bot, *, should_pause=None, fast_overview=False) -> int:
         updated = 0
         async with self.lock:
             if should_pause is not None and should_pause():
@@ -385,6 +387,9 @@ class Delivery:
                     preview = self.store.map_preview(event["trfev"])
                     if self.photo_rejection_reason(edit.event_key, event, preview) is None:
                         photo = preview
+                    elif (fast_overview and edit.event_status == "ACTIVE"
+                          and self.early_rejection_reason(edit.event_key, event) is None and photo_caption(event)):
+                        photo = self.store.map_preview(event["trfev"], kind="overview")
                 if photo is None and not changed_status:
                     continue
                 common = {"chat_id": edit.chat_id, "message_id": edit.message_id}

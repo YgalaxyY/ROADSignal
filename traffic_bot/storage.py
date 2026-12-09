@@ -328,15 +328,18 @@ class TelegramStore:
                         events[event_key] = dict(event, event_status=status, removed_at=removed_at)
         return events
 
-    def map_preview(self, identifier: str) -> bytes | None:
+    def map_preview(self, identifier: str, *, kind: str = "detail") -> bytes | None:
         try:
             with self._live_history() as db:
                 if db is None:
                     return None
-                row = db.execute("""
+                columns = {column[1] for column in db.execute("PRAGMA table_info(parser_map_previews)")}
+                preview_kind = "kind" if "kind" in columns else "'detail'"
+                row = db.execute(f"""
                     SELECT image FROM parser_map_previews
                     WHERE trfev = ? AND typeof(image) = 'blob' AND length(image) BETWEEN 4 AND ?
-                """, (identifier, MAX_MAP_PREVIEW_BYTES)).fetchone()
+                        AND {preview_kind} = ?
+                """, (identifier, MAX_MAP_PREVIEW_BYTES, kind)).fetchone()
         except (OSError, sqlite3.Error):
             return None
         if row is not None:
@@ -437,23 +440,27 @@ class TelegramStore:
             """, (observed_at, exclude_recipient_id, exclude_recipient_id))
 
     def outstanding(self, include_failed: bool, *, observed_ids=(), only_event_key: str | None = None,
-                    initial_text_only=False):
+                    initial_text_only=False, allow_observed_initial=False):
         observed_keys = {f"live:{identifier}" for identifier in observed_ids}
         with self.connection() as db:
             rows = db.execute("""
-                SELECT d.event_key, d.chat_id, e.payload, d.observed_only
+                SELECT d.event_key, d.chat_id, e.payload, d.observed_only, d.initial_text
                 FROM telegram_deliveries AS d JOIN telegram_events AS e USING (event_key)
                 WHERE (d.status = 'pending' OR (? AND d.status = 'failed' AND d.last_error IS NOT 'delivery_unconfirmed'))
                     AND (d.observed_only = 0 OR ?)
                     AND (? IS NULL OR d.event_key = ?)
-                    AND (NOT ? OR (d.initial_text = 1 AND d.attempts = 0 AND d.observed_only = 0))
-                ORDER BY e.rowid, d.chat_id
-            """, (include_failed, bool(observed_keys), only_event_key, only_event_key, initial_text_only)).fetchall()
+                    AND (NOT ? OR d.attempts = 0)
+                ORDER BY CASE WHEN ? THEN d.initial_text ELSE 0 END DESC, e.rowid, d.chat_id
+            """, (include_failed, bool(observed_keys), only_event_key, only_event_key,
+                  initial_text_only, initial_text_only)).fetchall()
         rows = [row for row in rows if not row[3] or row[0] in observed_keys]
-        queued = {key: json.loads(payload) for key, _, payload, _ in rows}
+        if initial_text_only:
+            rows = [row for row in rows
+                    if (row[4] and not row[3]) or (allow_observed_initial and row[0] in observed_keys)]
+        queued = {key: json.loads(payload) for key, _, payload, _, _ in rows}
         latest = self._live_events(key for key, event in queued.items() if is_live_alert(key, event))
         result = []
-        for key, chat_id, payload, observed_only in rows:
+        for key, chat_id, payload, observed_only, _ in rows:
             event = latest.get(key)
             if initial_text_only and event is None:
                 continue

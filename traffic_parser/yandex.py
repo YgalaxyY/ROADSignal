@@ -26,7 +26,7 @@ from experiments.traffic_canvas.probe import (
 )
 
 from .browser import Measurements, NavigationHTTPError, click_point, network_error_code
-from .geo import distance_m
+from .geo import distance_m, verified_overview_location
 from .live_profile import (
     PUBLIC_MAP_HOSTS, REGIONAL_MAP_HOST, REGIONAL_TRAFFIC_ROUTE, ROUTES, Camera, LivePermit,
     is_krasnodar_traffic_page,
@@ -890,7 +890,7 @@ class YandexMapsSource:
         self.road_event_batch = None
         self.road_event_required = None
         self.road_event_layout = None
-        self.last_road_event_generation = None
+        self.last_captured_road_event_layer = None
         self.last_road_event_wakeup = None
         self.road_event_wakeup = False
         self.stale_generation = None
@@ -933,16 +933,18 @@ class YandexMapsSource:
             try:
                 layer = self._next_road_event_layer(page) if watch_layer else None
                 if layer is not None:
-                    generation, ready_at = layer
+                    observation, ready_at = layer
                     render_wait = ready_at - time.monotonic()
                     if render_wait > 0:
                         page.wait_for_timeout(min(remaining, 1.0, render_wait) * 1000)
                     else:
                         adapter.check_access(page)
                         if self._next_road_event_layer(page) == layer:
-                            self.last_road_event_wakeup = generation
+                            self.last_road_event_wakeup = observation
                             self.road_event_wakeup = True
-                            LOG.info("overview_layer_wakeup version=%s timer_remaining_ms=%d", generation.isoformat(),
+                            generation, revision = observation
+                            LOG.info("overview_layer_wakeup version=%s transport_revision=%d timer_remaining_ms=%d",
+                                     generation.isoformat(), revision,
                                      round(max(0, deadline - time.monotonic()) * 1000))
                             return
                 elif watch_layer:
@@ -965,21 +967,25 @@ class YandexMapsSource:
             return None
         adapter = self.controller.adapter
         coverage = adapter.road_event_tiles.inspect(self.road_event_required)
-        if coverage.state != "complete" or coverage.version is None:
+        if coverage.state != "complete" or coverage.version is None or coverage.revision is None:
             return None
         try:
             generation = datetime.strptime(coverage.version, "%Y.%m.%d.%H.%M.%S").replace(tzinfo=timezone.utc)
         except ValueError:
             return None
-        # A failed capture of this version goes back to the timer and scheduled maintenance.
-        if any(previous is not None and generation <= previous for previous in (
-            self.last_road_event_generation, self.last_road_event_wakeup, self.stale_generation,
+        if self.stale_generation is not None and generation <= self.stale_generation:
+            return None
+        # A tile can finish with new content under the same timestamp. Wake once per completed transport,
+        # then fall back to the timer and scheduled maintenance if capture did not consume it.
+        observation = generation, max(coverage.revision)
+        if any(previous is not None and observation <= previous for previous in (
+            self.last_captured_road_event_layer, self.last_road_event_wakeup,
         )):
             return None
         if not timedelta() <= datetime.now(timezone.utc) - generation <= ROAD_EVENT_MAX_AGE:
             return None
         ready_at = max(coverage.finished_at, adapter.road_event_view_changed_at) + ROAD_EVENT_RENDER_SETTLE_SECONDS
-        return generation, ready_at
+        return observation, ready_at
 
     def locate(self, snapshot, x, y):
         for calibration in self.profile.calibrations:
@@ -1503,7 +1509,7 @@ class YandexMapsSource:
                   tuple(box[key] for key in ("x", "y", "width", "height")))
         if layout != self.road_event_layout:
             self.road_event_layout = layout
-            self.last_road_event_generation = None
+            self.last_captured_road_event_layer = None
             self.last_road_event_wakeup = None
         coverage = tiles.inspect(required)
         self.road_event_layer = {
@@ -1516,9 +1522,11 @@ class YandexMapsSource:
         if overview.captured_monotonic - last_change < ROAD_EVENT_RENDER_SETTLE_SECONDS:
             self.road_event_layer["state"] = "settling"
             return replace(overview, data_freshness="loading")
-        if coverage.version is None:
+        if coverage.version is None or coverage.revision is None:
             self.road_event_layer["state"] = "mixed"
             return replace(overview, data_freshness="loading")
+        revision = max(coverage.revision)
+        self.road_event_layer["transport_revision"] = revision
         try:
             generation = datetime.strptime(coverage.version, "%Y.%m.%d.%H.%M.%S").replace(tzinfo=timezone.utc)
         except ValueError:
@@ -1546,8 +1554,9 @@ class YandexMapsSource:
         if self.early_overview_refresh:
             self.watch_overview_generation(generation, age, overview.captured_monotonic)
         self.road_event_generation = generation
-        if self.last_road_event_generation is None or generation > self.last_road_event_generation:
-            self.last_road_event_generation = generation
+        observation = generation, revision
+        if self.last_captured_road_event_layer is None or observation > self.last_captured_road_event_layer:
+            self.last_captured_road_event_layer = observation
         self.road_event_batch = required, coverage.revision
         return replace(overview, data_freshness="confirmed")
 
@@ -1589,14 +1598,18 @@ class YandexMapsSource:
         parts = urlsplit(event.get("event_url") or "")
         if not is_krasnodar_traffic_page(parts) or trfev_from_url(parts.geturl()) != identifier:
             return False
-        location = event["location"]
+        location = event.get("location")
+        detail_zoom = self.profile.detail_zoom if self.profile.overview is not None and location else None
+        if not location and self.profile.overview is not None:
+            location = verified_overview_location(event)
+        if not location:
+            return False
         point = location["coordinates"]
         latitude, longitude = point["latitude"], point["longitude"]
         radius = max(100, location.get("accuracy_m") or 0)
         lat_margin = radius / 110_000
         lon_margin = lat_margin / math.cos(math.radians(latitude))
         bounds = Bounds(longitude - lon_margin, latitude - lat_margin, longitude + lon_margin, latitude + lat_margin)
-        detail_zoom = self.profile.detail_zoom if self.profile.overview is not None else None
         camera = Camera(latitude, longitude, max(14, int(self.snapshot.view.zoom), int(detail_zoom or 0)))
         try:
             confirmed, reason = self.read_removal_link(identifier, parts, camera, bounds, generation)
@@ -1819,13 +1832,19 @@ class YandexMapsSource:
         def lookup(event, x, y):
             return self.timings.measure("marker_location", self.lookup_location, overview, event, x, y)
 
+        def overview_preview(hit):
+            if overview.data_freshness != "confirmed" or overview.png is None:
+                return None
+            return encode_map_preview(overview.png, hit)
+
         use_lookup = (self.profile.lookup_marker_location or self.profile.attach_map_preview
                       or self.profile.center_marker_location)
         yield Frame(self.area_id, self.name, image, read_card, locate, observation={
             "observed_at": self.snapshot.observed_at, "area_id": self.area_id, "origin": "live",
             "data_freshness": self.snapshot.data_freshness,
         }, lookup_location=lookup if use_lookup else None, capture_map_preview=self.profile.attach_map_preview,
-            read_confirmed_card=read_card if self.profile.overview is not None and self.profile.attach_map_preview else None)
+            read_confirmed_card=read_card if self.profile.overview is not None and self.profile.attach_map_preview else None,
+            overview_preview=overview_preview if self.profile.overview is not None and self.profile.attach_map_preview else None)
 
     def probe_overview_cards(self, detector):
         frame = next(self.frames())
@@ -1844,9 +1863,8 @@ class YandexMapsSource:
             return {**result, "status": "fresh_overview_unavailable"}
         hits = detector(frame.image)
         result["candidates"] = len(hits)
-        if len(hits) < 2:
+        if not hits:
             return {**result, "status": "waiting_for_two_markers"}
-        first, second = hits[:2]
         controller = self.controller
         adapter = controller.adapter
         page = controller.page
@@ -1869,6 +1887,32 @@ class YandexMapsSource:
         adapter.check_access(page)
         if trfev_from_url(page.url) or not controller.camera_matches(overview):
             return {**result, "status": "view_changed"}
+        if len(hits) == 1:
+            hit = hits[0]
+            surface = surface_at(hit)
+            public_id = visible_identifier(surface)
+            result.update(passive_ids=int(public_id is not None), marker_on_canvas=surface["canvas"],
+                          status="single_card_not_confirmed")
+
+            def compare_single(card):
+                if not controller.camera_matches(overview) or not self.road_event_batch_unchanged():
+                    result["status"] = "view_changed"
+                elif public_id is None:
+                    result["status"] = "single_marker_no_public_id"
+                elif public_id != card["trfev"]:
+                    result["status"] = "single_marker_public_id_mismatch"
+                else:
+                    result.update(passive_verified=True, status="single_marker_public_id_verified")
+
+            if not self.road_event_batch_unchanged():
+                return {**result, "status": "view_changed"}
+            reply = controller.read_card(hit.x, hit.y, self.card_timeout_ms, snapshot=overview,
+                                         before_close=compare_single)
+            if restriction := reply.get("halt_after_record"):
+                raise restriction
+            return result
+
+        first, second = hits[:2]
         first_id, second_id = (visible_identifier(surface_at(hit)) for hit in (first, second))
         result["passive_ids"] = int(first_id is not None) + int(second_id is not None)
         reference = controller.read_card(second.x, second.y, self.card_timeout_ms, snapshot=overview)

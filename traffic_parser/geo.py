@@ -9,6 +9,21 @@ import numpy as np
 from experiments.traffic_canvas.probe import Coordinates, Location
 
 
+OVERVIEW_CITY_MARGIN_M = 800
+
+
+def verified_overview_location(event):
+    point = event.get("overview_point")
+    if (event.get("source") != "yandex_live" or event.get("observation_valid") is not True
+            or not isinstance(point, dict)):
+        return None
+    latitude, longitude = point.get("latitude"), point.get("longitude")
+    if (type(latitude) not in (int, float) or type(longitude) not in (int, float)
+            or not (-90 <= latitude <= 90 and -180 <= longitude <= 180)):
+        return None
+    return {"coordinates": point, "accuracy_m": OVERVIEW_CITY_MARGIN_M}
+
+
 def distance_m(first, second):
     lat_1, lon_1, lat_2, lon_2 = map(math.radians, (*first, *second))
     a = math.sin((lat_2 - lat_1) / 2)**2 + math.cos(lat_1) * math.cos(lat_2) * math.sin((lon_2 - lon_1) / 2)**2

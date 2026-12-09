@@ -43,14 +43,16 @@ class ManagedLiveExit(IntEnum):
 class LiveDeliveryQueue:
     """Coalesce wakeups on the bot loop. SQLite holds the deliveries themselves."""
 
-    def __init__(self, delivery, stop_event):
+    def __init__(self, delivery, stop_event, *, fast_overview=False):
         self.delivery = delivery
         self.stop_event = stop_event
+        self.fast_overview = fast_overview
         self.ready = asyncio.Event()
         self.initial_waiting = False
         self.cycle_waiting = False
         self.edits_waiting = False
         self.observed_ids = ()
+        self.verified_overview_ids = ()
         self.counts = (0, 0)
         self.access_allowed = lambda: False
 
@@ -58,8 +60,9 @@ class LiveDeliveryQueue:
         self.initial_waiting = True
         self.ready.set()
 
-    def notify_cycle(self, observed_ids, edit_existing):
+    def notify_cycle(self, observed_ids, edit_existing, verified_overview_ids=()):
         self.observed_ids = observed_ids
+        self.verified_overview_ids = verified_overview_ids
         self.cycle_waiting = True
         self.edits_waiting |= edit_existing
         self.ready.set()
@@ -90,7 +93,14 @@ class LiveDeliveryQueue:
                 continue
             self.initial_waiting = False
             try:
-                self.record_counts(await self.delivery.send(bot, early=True, should_pause=self.paused))
+                verified_overview_ids = self.verified_overview_ids
+                initial = await self.delivery.send(
+                    bot, early=True, observed_ids=verified_overview_ids, fast_overview=self.fast_overview,
+                    should_pause=lambda: self.paused() or self.verified_overview_ids != verified_overview_ids,
+                )
+                self.record_counts(initial)
+                if self.fast_overview and initial[0]:
+                    self.edits_waiting = True
                 if self.initial_waiting or self.paused():
                     continue
                 if self.cycle_waiting:
@@ -101,7 +111,8 @@ class LiveDeliveryQueue:
                     ))
                 if self.edits_waiting and not self.initial_waiting and not self.paused():
                     self.edits_waiting = False
-                    await self.delivery.update_live_messages(bot, should_pause=self.pause_edits)
+                    await self.delivery.update_live_messages(bot, should_pause=self.pause_edits,
+                                                             fast_overview=self.fast_overview)
             except (OSError, sqlite3.Error) as error:
                 self.record_counts((0, 1))
                 LOG.warning("telegram_live_queue_failed error=%s", type(error).__name__)
@@ -145,7 +156,8 @@ class LiveMonitor:
         background_delivery = (self.complete_alerts and self.profile.overview is not None
                                and self.cycle_config.cycles is None and not self.single_event_pilot)
         if background_delivery:
-            self.delivery_queue = LiveDeliveryQueue(self.handlers.delivery, self.stop_event)
+            self.delivery_queue = LiveDeliveryQueue(self.handlers.delivery, self.stop_event,
+                                                    fast_overview=self.managed)
             self.delivery_task = asyncio.create_task(self.run_delivery(application))
         elif not self.single_event_pilot and restriction is None:
             await self.handlers.recover_pending(application)
@@ -267,6 +279,7 @@ class LiveMonitor:
         selection_cycles = self.cycle_config.cycles - 1 if self.photo_pilot else 1
         send_options = {"require_photo": True} if self.photo_pilot else {}
         early_delivery_enabled = self.complete_alerts and self.profile.overview is not None
+        fast_overview_enabled = self.delivery_queue is not None and self.delivery_queue.fast_overview
         catchup_enabled = self.complete_alerts and self.profile.overview is not None and not self.handlers.owner_only
         catchup_after = 0.0
         edit_after = 0.0
@@ -308,6 +321,10 @@ class LiveMonitor:
                                             early=True), loop,
             ).result()
             early_counts.update(sent=sent, failed=failed)
+
+        def fast_overview_preview(event):
+            key = f"live:{event['trfev']}"
+            return self.handlers.delivery.early_rejection_reason(key, event) is None
 
         def report_admin(title, state, detail):
             if not (self.single_event_pilot or self.complete_alerts or self.stop_event.is_set()):
@@ -369,14 +386,14 @@ class LiveMonitor:
                     loop.call_soon_threadsafe(self.handlers.set_monitor_status, "running", record)
                     if can_publish and record["application_ready"] is True:
                         queue_ready = True
-                observed_ids = ()
-                if (resuming is None and catchup_enabled and can_publish
+                observed_ids = verified_overview_ids = ()
+                if (resuming is None and (catchup_enabled or fast_overview_enabled) and can_publish
                         and record["observed_at"] and record["application_ready"] is True
                         and (record["camera"] or {}).get("overview_projection_verified")):
                     observed_ids = record["observed_ids"]
                     catchup_options = {"observed_at": record["observed_at"],
                                        "exclude_recipient_id": self.handlers.admin_id}
-                    if store.has_pending_observed_catchup(exclude_recipient_id=self.handlers.admin_id):
+                    if catchup_enabled and store.has_pending_observed_catchup(exclude_recipient_id=self.handlers.admin_id):
                         if queued := store.enqueue_observed(observed_ids, **catchup_options):
                             LOG.info("telegram_current_events_queued count=%d", queued)
                         if not (record["cached_candidates"] or record["invalidated_reads"] or record["unknown"]):
@@ -387,6 +404,8 @@ class LiveMonitor:
                         observed_ids = tuple(sorted(set(observed_ids) | {
                             marker.identifier for marker in source.confirmed_overview_markers.values()
                         }))
+                        if fast_overview_enabled:
+                            verified_overview_ids = observed_ids
                 sent, failed = early_counts["sent"], early_counts["failed"]
                 early_counts.clear()
                 if self.delivery_queue is not None:
@@ -398,12 +417,15 @@ class LiveMonitor:
                         and (not self.single_event_pilot or pilot_event is not None)):
                     only_event_key = f"live:{pilot_event['trfev']}" if pilot_event is not None else None
                     now = monotonic()
+                    overview_ready_for_edit = bool(verified_overview_ids and record["confirmed"])
                     edit_existing = (can_publish and not self.single_event_pilot
-                                     and (sent > 0 or now >= edit_after or bool(record["removed_ids"])))
+                                     and (sent > 0 or now >= edit_after or bool(record["removed_ids"])
+                                          or overview_ready_for_edit))
                     if edit_existing:
                         edit_after = now + MESSAGE_EDIT_RECHECK_SECONDS
                     if self.delivery_queue is not None:
-                        loop.call_soon_threadsafe(self.delivery_queue.notify_cycle, observed_ids, edit_existing)
+                        loop.call_soon_threadsafe(self.delivery_queue.notify_cycle, observed_ids, edit_existing,
+                                                  verified_overview_ids)
                     else:
                         delivery = asyncio.run_coroutine_threadsafe(
                             deliver_cycle(only_event_key, observed_ids, edit_existing), loop,
@@ -505,7 +527,8 @@ class LiveMonitor:
                                   on_reobserved=verify_repeat if self.single_event_pilot else None,
                                   on_confirmed=deliver_confirmed if early_delivery_enabled else None,
                                   force_reobserve=refresh_for_new_subscribers if catchup_enabled else None,
-                                  retry_pending_details=details_needed if self.complete_alerts else None)
+                                  retry_pending_details=details_needed if self.complete_alerts else None,
+                                  fast_overview_preview=fast_overview_preview if fast_overview_enabled else None)
                 finally:
                     if adapter.access_restriction is not None:
                         store.set_live_restriction(adapter.access_restriction)

@@ -97,7 +97,8 @@ def diagnostics(directory, sequence, snapshot, candidates):
 
 def run(source, detector, cycle_config, state_path, output_directory=None, output=emit, *, bounds=None,
         max_errors=5, diagnostic_limit=40, startup_ms=None, stop_event=None, quiet_first_pass=False,
-        on_reobserved=None, retry_pending_details=None, force_reobserve=None, on_confirmed=None):
+        on_reobserved=None, retry_pending_details=None, force_reobserve=None, on_confirmed=None,
+        fast_overview_preview=None):
     if output_directory is not None:
         output_directory.mkdir(parents=True, exist_ok=True)
     timings = source.timings
@@ -138,7 +139,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 on_confirmed(event)
 
         def retry_details(identifier):
-            return state.can_retry_details(identifier) and retry_pending_details(identifier)
+            return (state.can_retry_details(identifier, overview_sufficient=fast_overview_preview is not None)
+                    and retry_pending_details(identifier))
 
         retry_delay = 0.0
         sleep = time.sleep if stop_event is None else stop_event.wait
@@ -158,7 +160,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                               retry_details=retry_details if retry_pending_details is not None else None,
                               record_detail_attempt=state.record_detail_attempt if isinstance(source, YandexMapsSource) else None,
                               on_confirmed=publish_confirmed if on_confirmed is not None else None,
-                              enrichment_limit=1 if on_confirmed is not None else None)
+                              enrichment_limit=1 if on_confirmed is not None else None,
+                              fast_overview_preview=fast_overview_preview)
         for cycle, name, result in monitor(source, processor, cycle_config, sleep=wait, stop_event=stop_event):
             snapshot = source.snapshot
             candidate_count = len(source.candidates)
@@ -428,7 +431,7 @@ def main():
     diagnostic_mode.add_argument("--diagnostic-pilot", action="store_true",
                                  help="дважды прочитать события при подтверждённом доступе")
     parser.add_argument("--probe-overview-cards", action="store_true",
-                        help="проверить публичные ссылки и переключение двух карточек в одном LIVE-виде")
+                        help="проверить публичную ссылку отметки и переход между двумя карточками в одном LIVE-виде")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--replay-speed", type=float, default=0)
     parser.add_argument("--state", type=Path)
@@ -608,6 +611,8 @@ def main():
                         emit({"kind": "overview_cards_probe", "status": "source_halted"})
                         raise
                     emit({"kind": "overview_cards_probe", **result})
+                    if result["candidates"] == 1:
+                        return int(not result["passive_verified"])
                     return int(not result["direct_transition_verified"])
                 if pilot:
                     source.name = mode

@@ -73,6 +73,7 @@ class Frame:
     lookup_location: EventLocator | None = None
     capture_map_preview: bool = False
     read_confirmed_card: ConfirmingCardReader | None = None
+    overview_preview: Callable[[Detection], bytes | None] | None = None
 
 
 class FrameSource(Protocol):
@@ -84,7 +85,7 @@ class FrameSource(Protocol):
 class State(Protocol):
     def register(self, event: dict) -> bool | None: ...
     def update_location(self, identifier: str, location: dict) -> dict: ...
-    def store_map_preview(self, identifier: str, image: bytes) -> None: ...
+    def store_map_preview(self, identifier: str, image: bytes, *, kind: str = "detail") -> bool: ...
     def pending(self) -> list[dict]: ...
     def acknowledge(self, identifier: str) -> None: ...
 
@@ -155,7 +156,8 @@ def normalize_event(response: CardReply, estimate: Callable[[], Location | None]
 class Processor:
     def __init__(self, detector: Detector, state: State, notify: NotificationSink, bounds: Bounds | None = None,
                  *, measure=None, enrich_new=None, retry_details=None, record_detail_attempt=None,
-                 on_confirmed: NotificationSink | None = None, enrichment_limit: int | None = None):
+                 on_confirmed: NotificationSink | None = None, enrichment_limit: int | None = None,
+                 fast_overview_preview: Callable[[dict], bool] | None = None):
         self.detector = detector
         self.state = state
         self.notify = notify
@@ -166,6 +168,7 @@ class Processor:
         self.record_detail_attempt = record_detail_attempt
         self.on_confirmed = on_confirmed
         self.enrichment_limit = enrichment_limit
+        self.fast_overview_preview = fast_overview_preview
 
     def _normalize_observation(self, frame, response, x, y):
         event = self.measure(
@@ -257,6 +260,19 @@ class Processor:
         if halt is not None:
             raise halt
 
+    def _save_overview_preview(self, frame, hit, event, fields):
+        identifier = event["trfev"]
+        try:
+            preview = frame.overview_preview(hit)
+            if preview is not None and self.state.store_map_preview(identifier, preview, kind="overview"):
+                LOG.info("overview_map_preview_saved trfev=%s", identifier)
+        except SourceHalted:
+            raise
+        except Exception as error:
+            LOG.warning("map_preview_store_failed", extra={"fields": {
+                **fields, "trfev": identifier, "error_type": type(error).__name__,
+            }})
+
     def process(self, frame: Frame):
         started = time.perf_counter()
         fields = {"source": frame.source, "frame": frame.name}
@@ -331,6 +347,12 @@ class Processor:
                 result["duplicates"].append(identifier)
             elif new is None:
                 result["unknown"] += 1
+            if (identifier is not None and observed.get("observation_valid") is True
+                    and not response.get("view_invalidated") and frame.overview_preview is not None
+                    and self.fast_overview_preview is not None and self.fast_overview_preview(observed)):
+                if new is True or (self.retry_details is not None and self.retry_details(identifier)):
+                    self._save_overview_preview(frame, hit, observed, fields)
+                continue
             if (lookup is not None and identifier is not None and identifier not in location_lookups
                     and not response.get("view_invalidated") and (location is None or frame.capture_map_preview)):
                 if new is True and (self.enrich_new is None or self.enrich_new()):
