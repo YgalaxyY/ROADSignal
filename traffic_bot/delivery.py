@@ -150,8 +150,8 @@ def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, In
         lines.append(f"📝 {description}")
     if removed and (removed_at := display_time(event.get("removed_at"), date=True, require_offset=True)):
         lines.append(f"Снятие отметки обнаружено · {removed_at}")
-        if duration := display_observed_duration(event.get("first_seen_at"), event.get("removed_at")):
-            lines.append(f"Активна по наблюдениям ROADSignal · {duration}")
+        if duration := display_observed_duration(event.get("first_seen_at"), event.get("last_seen_at")):
+            lines.append(f"Период наблюдения отметки · {duration}")
     if lines:
         sections.append("\n".join(lines))
     sections.append(footer)

@@ -56,12 +56,12 @@ def display_time(value, *, date=False, require_offset=False):
     return f"{moment.astimezone(KRASNODAR_TIME):{pattern}} МСК"
 
 
-def display_observed_duration(first_seen_at, removed_at):
+def display_observed_duration(first_seen_at, last_seen_at):
     first_seen = parse_time(first_seen_at, require_offset=True)
-    removed = parse_time(removed_at, require_offset=True)
-    if first_seen is None or removed is None or removed <= first_seen:
+    last_seen = parse_time(last_seen_at, require_offset=True)
+    if first_seen is None or last_seen is None or last_seen <= first_seen:
         return None
-    minutes = (removed - first_seen) // timedelta(minutes=1)
+    minutes = (last_seen - first_seen) // timedelta(minutes=1)
     if minutes == 0:
         return "менее минуты"
     days, minutes = divmod(minutes, 24 * 60)
