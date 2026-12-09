@@ -266,20 +266,25 @@ class Delivery:
         return self.rejection_reason(event_key, projected_event)
 
     async def send(self, bot, include_failed=False, *, only_event_key: str | None = None,
-                   require_photo=False, observed_ids=(), early=False) -> tuple[int, int]:
+                   require_photo=False, observed_ids=(), early=False, should_pause=None) -> tuple[int, int]:
         if require_photo and (only_event_key is None or self.recipient_id is None or include_failed):
             raise ValueError("Фото-пилот использует одну выбранную отметку и чат владельца.")
-        if early and (not only_event_key or not only_event_key.startswith("live:") or require_photo or include_failed):
-            raise ValueError("Первичная доставка использует одну подтверждённую LIVE-отметку.")
+        if early and (require_photo or include_failed or (only_event_key and not only_event_key.startswith("live:"))):
+            raise ValueError("Первичная доставка использует подтверждённые LIVE-отметки.")
         sent = failed = 0
         async with self.lock:
+            if should_pause is not None and should_pause():
+                return sent, failed
             live_available = self.live_enabled and self.store.live_restriction() is None
             if not (live_available or self.publications_enabled) or not self.store.sending_enabled():
                 return 0, 0
             preview_event_key = None
             preview = None
             for event_key, chat_id, payload in self.store.outstanding(
-                    include_failed, observed_ids=observed_ids, only_event_key=only_event_key):
+                    include_failed, observed_ids=observed_ids, only_event_key=only_event_key,
+                    initial_text_only=early and only_event_key is None):
+                if should_pause is not None and should_pause():
+                    break
                 if self.recipient_id is not None and chat_id != self.recipient_id:
                     continue
                 event = json.loads(payload)
@@ -290,6 +295,12 @@ class Delivery:
                 else:
                     if not live_available:
                         continue
+                    if should_pause is not None:
+                        current = self.store.current_live_event(event_key)
+                        if current is None and (early or event.get("current_delivery")):
+                            continue
+                        if current is not None:
+                            event = dict(current, current_delivery=bool(event.get("current_delivery")))
                     check = self.early_rejection_reason if early else self.rejection_reason
                     reason = "event_removed" if event.get("event_status") == "REMOVED" else check(event_key, event)
                 if reason:
@@ -315,6 +326,8 @@ class Delivery:
                         failed += 1
                     continue
                 single_attempt = strict_photo or early
+                if should_pause is not None and should_pause():
+                    break
                 if not self.store.begin_attempt(event_key, chat_id, single_attempt=single_attempt):
                     continue
                 try:
@@ -352,12 +365,16 @@ class Delivery:
                     sent += 1
         return sent, failed
 
-    async def update_live_messages(self, bot) -> int:
+    async def update_live_messages(self, bot, *, should_pause=None) -> int:
         updated = 0
         async with self.lock:
+            if should_pause is not None and should_pause():
+                return updated
             if not self.live_enabled or self.store.live_restriction() is not None or not self.store.sending_enabled():
                 return updated
             for edit in self.store.pending_message_edits(recipient_id=self.recipient_id):
+                if should_pause is not None and should_pause():
+                    break
                 if not self.store.can_edit_message(edit):
                     continue
                 changed_status = edit.event_status != edit.previous_status

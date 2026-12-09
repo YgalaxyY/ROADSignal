@@ -40,6 +40,73 @@ class ManagedLiveExit(IntEnum):
     IN_USE = 4
 
 
+class LiveDeliveryQueue:
+    """Coalesce wakeups on the bot loop. SQLite holds the deliveries themselves."""
+
+    def __init__(self, delivery, stop_event):
+        self.delivery = delivery
+        self.stop_event = stop_event
+        self.ready = asyncio.Event()
+        self.initial_waiting = False
+        self.cycle_waiting = False
+        self.edits_waiting = False
+        self.observed_ids = ()
+        self.counts = (0, 0)
+        self.access_allowed = lambda: False
+
+    def notify_initial(self):
+        self.initial_waiting = True
+        self.ready.set()
+
+    def notify_cycle(self, observed_ids, edit_existing):
+        self.observed_ids = observed_ids
+        self.cycle_waiting = True
+        self.edits_waiting |= edit_existing
+        self.ready.set()
+
+    def paused(self):
+        return self.stop_event.is_set() or not self.access_allowed()
+
+    def pause_cycle(self, observed_ids):
+        if self.initial_waiting:
+            self.cycle_waiting = True
+        return self.initial_waiting or self.observed_ids != observed_ids or self.paused()
+
+    def pause_edits(self):
+        if self.initial_waiting or self.paused():
+            self.edits_waiting = True
+            return True
+        return False
+
+    def record_counts(self, counts):
+        self.counts = (self.counts[0] + counts[0], self.counts[1] + counts[1])
+
+    async def run(self, bot):
+        LOG.info("telegram_live_queue_started")
+        while not self.stop_event.is_set():
+            await self.ready.wait()
+            self.ready.clear()
+            if self.paused():
+                continue
+            self.initial_waiting = False
+            try:
+                self.record_counts(await self.delivery.send(bot, early=True, should_pause=self.paused))
+                if self.initial_waiting or self.paused():
+                    continue
+                if self.cycle_waiting:
+                    self.cycle_waiting = False
+                    observed_ids = self.observed_ids
+                    self.record_counts(await self.delivery.send(
+                        bot, observed_ids=observed_ids, should_pause=lambda: self.pause_cycle(observed_ids),
+                    ))
+                if self.edits_waiting and not self.initial_waiting and not self.paused():
+                    self.edits_waiting = False
+                    await self.delivery.update_live_messages(bot, should_pause=self.pause_edits)
+            except (OSError, sqlite3.Error) as error:
+                self.record_counts((0, 1))
+                LOG.warning("telegram_live_queue_failed error=%s", type(error).__name__)
+
+
 class LiveMonitor:
     def __init__(self, profile, permit, detector, cycle_config, handlers, *, channel=None, headed=False,
                  quiet_first_pass=False, single_event_pilot=False, resume_live=False, detail_detector=None):
@@ -60,6 +127,8 @@ class LiveMonitor:
         self.stop_event = Event()
         self.task = None
         self.stop_watcher = None
+        self.delivery_queue = None
+        self.delivery_task = None
         self.managed_exit = ManagedLiveExit.STOPPED
 
     async def start(self, application):
@@ -72,7 +141,12 @@ class LiveMonitor:
                           restriction["reason"], restriction["observed_at"])
                 return
             LOG.info("LIVE · ожидается первое успешное чтение карты для снятия сохранённой паузы")
-        if not self.single_event_pilot and restriction is None:
+        background_delivery = (self.complete_alerts and self.profile.overview is not None
+                               and self.cycle_config.cycles is None and not self.single_event_pilot)
+        if background_delivery:
+            self.delivery_queue = LiveDeliveryQueue(self.handlers.delivery, self.stop_event)
+            self.delivery_task = asyncio.create_task(self.run_delivery(application))
+        elif not self.single_event_pilot and restriction is None:
             await self.handlers.recover_pending(application)
         self.handlers.set_monitor_status("starting")
         loop = asyncio.get_running_loop()
@@ -86,6 +160,22 @@ class LiveMonitor:
                 # Observe the exception even then. Normal startup still propagates it to main.
                 asyncio.current_task().add_done_callback(asyncio.Future.exception)
                 raise LiveBrowserStartupError
+
+    async def run_delivery(self, application):
+        try:
+            await self.delivery_queue.run(application.bot)
+        except Exception as error:
+            LOG.error("telegram_live_queue_stopped error=%s", type(error).__name__)
+        if self.stop_event.is_set() or self.managed_exit == ManagedLiveExit.RESTRICTED:
+            return
+        self.managed_exit = ManagedLiveExit.RETRY
+        self.handlers.set_monitor_status("failed")
+        # PTB enters run_forever only after its startup hooks have returned.
+        while not application.running and not self.stop_event.is_set():
+            await asyncio.sleep(0.25)
+        if not self.stop_event.is_set() and self.managed_exit != ManagedLiveExit.RESTRICTED:
+            self.stop_event.set()
+            application.stop_running()
 
     async def start_managed(self, application, stop_file):
         if stop_file.exists():
@@ -124,13 +214,20 @@ class LiveMonitor:
 
     async def stop(self, _application):
         self.stop_event.set()
+        if self.delivery_queue is not None:
+            self.delivery_queue.ready.set()
         if self.stop_watcher is not None:
             self.stop_watcher.cancel()
             with suppress(asyncio.CancelledError):
                 await self.stop_watcher
             self.stop_watcher = None
-        if self.task is not None:
-            await self.task
+        try:
+            if self.task is not None:
+                await self.task
+        finally:
+            if self.delivery_task is not None:
+                await self.delivery_task
+                self.delivery_task = None
 
     async def run_pilot(self, application):
         async with application:
@@ -173,6 +270,8 @@ class LiveMonitor:
         edit_after = 0.0
         last_road_event_layer = None
         early_counts = Counter()
+        queue_counts = (0, 0)
+        queue_ready = False
 
         def refresh_for_new_subscribers():
             nonlocal catchup_after
@@ -190,10 +289,16 @@ class LiveMonitor:
             return counts
 
         def deliver_confirmed(event):
+            nonlocal queue_ready
             if resuming is not None or adapter.blocked or self.stop_event.is_set():
                 return
             event_key = f"live:{event['trfev']}"
             if self.handlers.delivery.early_rejection_reason(event_key, event):
+                return
+            if self.delivery_queue is not None:
+                queue_ready = True
+                if store.enqueue(event_key, event, recipient_id=recipient_id, initial_text=True):
+                    loop.call_soon_threadsafe(self.delivery_queue.notify_initial)
                 return
             store.enqueue(event_key, event, recipient_id=recipient_id)
             sent, failed = asyncio.run_coroutine_threadsafe(
@@ -220,7 +325,7 @@ class LiveMonitor:
 
         def publish(record):
             nonlocal source_issue, last_cycle, pilot_event, pilot_selection_cycle, edit_after, resuming
-            nonlocal last_road_event_layer
+            nonlocal last_road_event_layer, queue_counts, queue_ready
             if record["kind"] == "new_event":
                 event = {key: value for key, value in record.items() if key != "kind"}
                 event_key = f"live:{event['trfev']}"
@@ -260,6 +365,8 @@ class LiveMonitor:
                     LOG.info("LIVE · успешный цикл %s · сохранённая пауза снята", record["cycle"])
                 if resuming is None:
                     loop.call_soon_threadsafe(self.handlers.set_monitor_status, "running", record)
+                    if can_publish and record["application_ready"] is True:
+                        queue_ready = True
                 observed_ids = ()
                 if (resuming is None and catchup_enabled and can_publish
                         and record["observed_at"] and record["application_ready"] is True
@@ -272,8 +379,18 @@ class LiveMonitor:
                             LOG.info("telegram_current_events_queued count=%d", queued)
                         if not (record["cached_candidates"] or record["invalidated_reads"] or record["unknown"]):
                             store.finish_observed_catchup(**catchup_options)
+                    if self.delivery_queue is not None and record["data_freshness"] == "confirmed":
+                        # The adapter retains only current, matching marker fingerprints.
+                        # Actual card reads above still gate adding new catch-up rows.
+                        observed_ids = tuple(sorted(set(observed_ids) | {
+                            marker.identifier for marker in source.confirmed_overview_markers.values()
+                        }))
                 sent, failed = early_counts["sent"], early_counts["failed"]
                 early_counts.clear()
+                if self.delivery_queue is not None:
+                    delivered, failures = self.delivery_queue.counts
+                    sent, failed = delivered - queue_counts[0], failures - queue_counts[1]
+                    queue_counts = (delivered, failures)
                 delivery_started = monotonic()
                 if (resuming is None and not adapter.blocked and not self.stop_event.is_set()
                         and (not self.single_event_pilot or pilot_event is not None)):
@@ -283,12 +400,15 @@ class LiveMonitor:
                                      and (sent > 0 or now >= edit_after or bool(record["removed_ids"])))
                     if edit_existing:
                         edit_after = now + MESSAGE_EDIT_RECHECK_SECONDS
-                    delivery = asyncio.run_coroutine_threadsafe(
-                        deliver_cycle(only_event_key, observed_ids, edit_existing), loop,
-                    )
-                    queued_sent, queued_failed = delivery.result()
-                    sent += queued_sent
-                    failed += queued_failed
+                    if self.delivery_queue is not None:
+                        loop.call_soon_threadsafe(self.delivery_queue.notify_cycle, observed_ids, edit_existing)
+                    else:
+                        delivery = asyncio.run_coroutine_threadsafe(
+                            deliver_cycle(only_event_key, observed_ids, edit_existing), loop,
+                        )
+                        queued_sent, queued_failed = delivery.result()
+                        sent += queued_sent
+                        failed += queued_failed
                 delivery_ms = (monotonic() - delivery_started) * 1000
                 candidates = len(record["candidates"])
                 errors = record["read_errors"] + record["delivery_errors"] + failed + (not record["frame_available"])
@@ -300,13 +420,15 @@ class LiveMonitor:
                          "без повторного клика %s · за городом на обзоре %s · область %s · кадр %s · "
                          "дорожный слой %s · язык карты %s · "
                          "последний успешный цикл %s · "
-                         "обработка %.0f мс · очередь %.0f мс · ошибка источника %s · ошибок чтения %s · ошибок Telegram %s",
+                         "обработка %.0f мс · %s %.0f мс · ошибка источника %s · ошибок чтения %s · ошибок Telegram %s",
                          record["cycle"], record["source_state"], record["status"], record["data_freshness"],
                          candidates, record["confirmed"], record["new"], record["duplicates"], sent, errors,
                          record["cached_candidates"], record["outside_candidates"], record["area_id"],
                          record["observed_at"],
                          (record["camera"] or {}).get("layer_enabled"), (record["camera"] or {}).get("page_language"),
-                         record["last_success_at"], record["ms"]["total"], delivery_ms, record["source_error"],
+                         record["last_success_at"], record["ms"]["total"],
+                         "сигнал очереди" if self.delivery_queue is not None else "очередь", delivery_ms,
+                         record["source_error"],
                          record["read_errors"], failed)
                 if record["coverage"] is not None:
                     visited, total = record["coverage"]
@@ -349,6 +471,8 @@ class LiveMonitor:
                                      margin_m=OVERVIEW_CITY_MARGIN_M) != "outside"
 
         adapter = YandexMapAdapter(self.profile)
+        if self.delivery_queue is not None:
+            self.delivery_queue.access_allowed = lambda: queue_ready and resuming is None and not adapter.blocked
         try:
             with open_controller(self.channel, 1280, 720, 22_000 if self.profile.attach_map_preview else 5_000,
                                  headless=not self.headed, adapter=adapter,
@@ -407,6 +531,8 @@ class LiveMonitor:
                     return True
                 report_admin("🔴 Мониторинг остановлен", "сбой источника или приложения.", "Подробности в журнале.")
         finally:
+            if self.delivery_queue is not None:
+                self.delivery_queue.access_allowed = lambda: False
             report_pilot(False)
             LOG.info("LIVE итог · начало %s · конец %s · длительность %.1f с · причина %s · "
                      "циклов %s · успешных %s · прочих %s · свежесть %s · последний успешный цикл %s · "

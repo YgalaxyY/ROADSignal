@@ -102,6 +102,7 @@ class TelegramStore:
                 ("telegram_deliveries", (
                     ("sent_at", "TEXT"),
                     ("observed_only", "INTEGER NOT NULL DEFAULT 0 CHECK (observed_only IN (0, 1))"),
+                    ("initial_text", "INTEGER NOT NULL DEFAULT 0 CHECK (initial_text IN (0, 1))"),
                     ("message_id", "INTEGER"),
                     ("message_kind", "TEXT CHECK (message_kind IN ('photo', 'text'))"),
                     ("message_event_status", "TEXT CHECK (message_event_status IN ('ACTIVE', 'REMOVED'))"),
@@ -364,8 +365,10 @@ class TelegramStore:
         return [dict(json.loads(payload), first_seen_at=first, last_seen_at=last, status=status)
                 for payload, first, last, status in rows]
 
-    def enqueue(self, event_key: str, event: dict, *, recipient_id: int | None = None) -> bool:
-        if not is_live_alert(event_key, event) and not (
+    def enqueue(self, event_key: str, event: dict, *, recipient_id: int | None = None, initial_text=False) -> bool:
+        """Store a new alert or promote a previously queued first delivery."""
+        live = is_live_alert(event_key, event)
+        if not live and not (
                 recipient_id is not None and is_publication_alert(event_key, event)):
             return False
         payload = json.dumps(event, ensure_ascii=False)
@@ -376,10 +379,18 @@ class TelegramStore:
             """, (event_key, payload)).rowcount
             if inserted:
                 db.execute("""
-                    INSERT INTO telegram_deliveries (event_key, chat_id, status)
-                    SELECT ?, chat_id, 'pending' FROM telegram_recipients
+                    INSERT INTO telegram_deliveries (event_key, chat_id, status, initial_text)
+                    SELECT ?, chat_id, 'pending', ? FROM telegram_recipients
                     WHERE active = 1 AND (? IS NULL OR chat_id = ?)
-                """, (event_key, recipient_id, recipient_id))
+                """, (event_key, int(initial_text and live), recipient_id, recipient_id))
+            elif initial_text and live:
+                # Catch-up remains gated by the current scan, including after a restart.
+                return bool(db.execute("""
+                    UPDATE telegram_deliveries SET initial_text = 1
+                    WHERE event_key = ? AND status = 'pending'
+                        AND attempts = 0 AND observed_only = 0 AND initial_text = 0
+                        AND (? IS NULL OR chat_id = ?)
+                """, (event_key, recipient_id, recipient_id)).rowcount)
         return bool(inserted)
 
     def has_pending_observed_catchup(self, *, exclude_recipient_id: int | None = None) -> bool:
@@ -425,7 +436,8 @@ class TelegramStore:
                     AND (? IS NULL OR chat_id <> ?)
             """, (observed_at, exclude_recipient_id, exclude_recipient_id))
 
-    def outstanding(self, include_failed: bool, *, observed_ids=(), only_event_key: str | None = None):
+    def outstanding(self, include_failed: bool, *, observed_ids=(), only_event_key: str | None = None,
+                    initial_text_only=False):
         observed_keys = {f"live:{identifier}" for identifier in observed_ids}
         with self.connection() as db:
             rows = db.execute("""
@@ -434,14 +446,17 @@ class TelegramStore:
                 WHERE (d.status = 'pending' OR (? AND d.status = 'failed' AND d.last_error IS NOT 'delivery_unconfirmed'))
                     AND (d.observed_only = 0 OR ?)
                     AND (? IS NULL OR d.event_key = ?)
+                    AND (NOT ? OR (d.initial_text = 1 AND d.attempts = 0 AND d.observed_only = 0))
                 ORDER BY e.rowid, d.chat_id
-            """, (include_failed, bool(observed_keys), only_event_key, only_event_key)).fetchall()
+            """, (include_failed, bool(observed_keys), only_event_key, only_event_key, initial_text_only)).fetchall()
         rows = [row for row in rows if not row[3] or row[0] in observed_keys]
         queued = {key: json.loads(payload) for key, _, payload, _ in rows}
         latest = self._live_events(key for key, event in queued.items() if is_live_alert(key, event))
         result = []
         for key, chat_id, payload, observed_only in rows:
             event = latest.get(key)
+            if initial_text_only and event is None:
+                continue
             if observed_only:
                 # Catch-up requires a current parser record even when a chat has an outbox row.
                 if event is None:
@@ -451,6 +466,9 @@ class TelegramStore:
                 payload = json.dumps(event, ensure_ascii=False)
             result.append((key, chat_id, payload))
         return result
+
+    def current_live_event(self, event_key: str) -> dict | None:
+        return self._live_events((event_key,)).get(event_key)
 
     def has_unattempted_delivery(self, event_key: str, recipient_id: int | None) -> bool:
         with self.connection() as db:

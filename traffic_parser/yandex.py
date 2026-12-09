@@ -146,6 +146,44 @@ class FreshCardReader:
         page.wait_for_function("() => !new URL(location.href).searchParams.has('trfev')", timeout=timeout_ms)
         self.check_access(page)
 
+    def wait_card(self, page, previous, timeout_ms, *, expected=None):
+        # The card can disappear between browser calls. Read its fields and URL in one DOM task.
+        observation = page.wait_for_function(r"""({selector, prefix, titles, previous, expected}) => {
+            const visible = [...document.querySelectorAll(selector)].filter(element => {
+                const rect = element.getBoundingClientRect();
+                return rect.width && rect.height && getComputedStyle(element).visibility === 'visible';
+            });
+            if (visible.length !== 1) return null;
+            const field = suffix => visible[0].querySelector(prefix + suffix)?.innerText ?? null;
+            const title = field('title')?.trim().replace(/\s+/g, ' ');
+            if (!title) return null;
+            const url = new URL(location.href);
+            if (titles.includes(title.toLowerCase())) {
+                const ids = url.searchParams.getAll('trfev');
+                if (ids.length !== 1 || !ids[0].trim() || ids[0].trim() === previous) return null;
+            }
+            const fields = {title, description: field('description'),
+                shown_time: field('time'), address: field('address')};
+            if (expected && (url.searchParams.get('trfev') !== expected.trfev ||
+                Object.entries(fields).some(([key, value]) =>
+                    (value?.trim().replace(/\s+/g, ' ') || null) !== expected.card[key]))) return null;
+            return {url: url.href, fields};
+        }""", arg={"selector": BALLOON.removesuffix(":visible"), "prefix": FIELD,
+                   "titles": sorted(ACCIDENT_TITLES), "previous": previous, "expected": expected}, timeout=timeout_ms)
+        try:
+            captured = observation.json_value()
+        finally:
+            with suppress(PlaywrightError):
+                observation.dispose()
+        card = parse_card_fields(captured["fields"])
+        url = captured["url"]
+        identifier = trfev_from_url(url)
+        if card is None:
+            return {"status": "not_accident", "trfev": None, "card": None}
+        if identifier and identifier != previous and is_krasnodar_traffic_page(urlsplit(url)):
+            return {"status": "ok", "trfev": identifier, "card": asdict(card), "event_url": url}
+        return CARD_ERROR
+
     def read(self, page, click, timeout_ms, *, before_close=None):
         previous = trfev_from_url(page.url)
         self.clear(page, timeout_ms)
@@ -153,37 +191,7 @@ class FreshCardReader:
         try:
             click()
             self.check_access(page)
-            # The card can disappear between browser calls. Read its fields and URL in one DOM task.
-            observation = page.wait_for_function(r"""({selector, prefix, titles, previous}) => {
-                const visible = [...document.querySelectorAll(selector)].filter(element => {
-                    const rect = element.getBoundingClientRect();
-                    return rect.width && rect.height && getComputedStyle(element).visibility === 'visible';
-                });
-                if (visible.length !== 1) return null;
-                const field = suffix => visible[0].querySelector(prefix + suffix)?.innerText ?? null;
-                const title = field('title')?.trim().replace(/\s+/g, ' ');
-                if (!title) return null;
-                const url = new URL(location.href);
-                if (titles.includes(title.toLowerCase())) {
-                    const ids = url.searchParams.getAll('trfev');
-                    if (ids.length !== 1 || !ids[0].trim() || ids[0].trim() === previous) return null;
-                }
-                return {url: url.href, fields: {title, description: field('description'),
-                    shown_time: field('time'), address: field('address')}};
-            }""", arg={"selector": BALLOON.removesuffix(":visible"), "prefix": FIELD,
-                       "titles": sorted(ACCIDENT_TITLES), "previous": previous}, timeout=timeout_ms)
-            try:
-                captured = observation.json_value()
-            finally:
-                with suppress(PlaywrightError):
-                    observation.dispose()
-            card = parse_card_fields(captured["fields"])
-            url = captured["url"]
-            identifier = trfev_from_url(url)
-            if card is None:
-                reply = {"status": "not_accident", "trfev": None, "card": None}
-            elif identifier and identifier != previous and is_krasnodar_traffic_page(urlsplit(url)):
-                reply = {"status": "ok", "trfev": identifier, "card": asdict(card), "event_url": url}
+            reply = self.wait_card(page, previous, timeout_ms)
         except SourceHalted:
             raise
         except (PlaywrightTimeout, ValueError):
@@ -876,6 +884,11 @@ class YandexMapsSource:
         self.road_event_layer = None
         self.road_event_generation = None
         self.road_event_batch = None
+        self.road_event_required = None
+        self.road_event_layout = None
+        self.last_road_event_generation = None
+        self.last_road_event_wakeup = None
+        self.road_event_wakeup = False
         self.stale_generation = None
         self.stale_recheck_at = None
         self.stale_recheck_delay = ROAD_EVENT_RECHECK_SECONDS
@@ -889,7 +902,7 @@ class YandexMapsSource:
             except (OSError, ValueError) as error:
                 LOG.warning("osm_roads_unavailable error=%s", type(error).__name__)
 
-    def wait_between_views(self, seconds, stop_event):
+    def wait_between_views(self, seconds, stop_event, *, wake_on_layer=False):
         page = self.controller.page
         if page is None or page.is_closed():
             if stop_event is None:
@@ -898,16 +911,66 @@ class YandexMapsSource:
                 stop_event.wait(seconds)
             return
 
+        adapter = self.controller.adapter
+        watch_layer = (wake_on_layer and self.profile.grid is None and self.profile.refresh == "in_place"
+                       and bool(self.road_event_required) and not self.controller.reload_required)
+
+        def layer_changed(_request):
+            return adapter.blocked or self._next_road_event_layer(page) is not None
+
         deadline = time.monotonic() + seconds
         while (remaining := deadline - time.monotonic()) > 0 and not (stop_event and stop_event.is_set()):
+            adapter.check_halted()
             try:
-                page.wait_for_timeout(min(remaining, 1.0) * 1000)
+                layer = self._next_road_event_layer(page) if watch_layer else None
+                if layer is not None:
+                    generation, ready_at = layer
+                    render_wait = ready_at - time.monotonic()
+                    if render_wait > 0:
+                        page.wait_for_timeout(min(remaining, 1.0, render_wait) * 1000)
+                    else:
+                        adapter.check_access(page)
+                        if self._next_road_event_layer(page) == layer:
+                            self.last_road_event_wakeup = generation
+                            self.road_event_wakeup = True
+                            LOG.info("overview_layer_wakeup version=%s timer_remaining_ms=%d", generation.isoformat(),
+                                     round(max(0, deadline - time.monotonic()) * 1000))
+                            return
+                elif watch_layer:
+                    # The context already tracks network completion before this waiter is installed.
+                    # Pump Playwright on its owning thread without refreshing the map.
+                    with suppress(PlaywrightTimeout):
+                        page.context.wait_for_event("requestfinished", predicate=layer_changed,
+                                                    timeout=min(remaining, 1.0) * 1000)
+                else:
+                    page.wait_for_timeout(min(remaining, 1.0) * 1000)
             except PlaywrightError:
-                self.controller.adapter.check_halted()
+                adapter.check_halted()
                 if not page.is_closed():
                     raise
                 return
-            self.controller.adapter.check_halted()
+            adapter.check_halted()
+
+    def _next_road_event_layer(self, page):
+        if not self.overview_is_current() or not matches_camera(camera_from_url(page.url), self.snapshot.view):
+            return None
+        adapter = self.controller.adapter
+        coverage = adapter.road_event_tiles.inspect(self.road_event_required)
+        if coverage.state != "complete" or coverage.version is None:
+            return None
+        try:
+            generation = datetime.strptime(coverage.version, "%Y.%m.%d.%H.%M.%S").replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+        # A failed capture of this version goes back to the timer and scheduled maintenance.
+        if any(previous is not None and generation <= previous for previous in (
+            self.last_road_event_generation, self.last_road_event_wakeup, self.stale_generation,
+        )):
+            return None
+        if not timedelta() <= datetime.now(timezone.utc) - generation <= ROAD_EVENT_MAX_AGE:
+            return None
+        ready_at = max(coverage.finished_at, adapter.road_event_view_changed_at) + ROAD_EVENT_RENDER_SETTLE_SECONDS
+        return generation, ready_at
 
     def locate(self, snapshot, x, y):
         for calibration in self.profile.calibrations:
@@ -1235,6 +1298,13 @@ class YandexMapsSource:
 
     def capture_overview(self, camera, previous):
         controller = self.controller
+        reuse_view = self.profile.overview is not None and previous is not None and previous.available
+        prefer_fresh = self.road_event_wakeup and reuse_view
+        self.road_event_wakeup = False
+        if prefer_fresh and (current := self.capture_current_overview(previous)) is not None:
+            # A naturally updated layer can already satisfy a pending freshness or removal check.
+            return current
+
         now = time.monotonic()
         if (self.stale_recheck_at is not None and now >= self.stale_recheck_at
                 and previous is not None and previous.available):
@@ -1248,18 +1318,8 @@ class YandexMapsSource:
             LOG.info("overview_reopen_for_removal_confirmation attempt=%d", self.removal_rechecks)
             controller.adapter.navigate(controller.page, controller.page.reload)
             return controller.capture(previous.view, self.timings, current_view=True)
-        if self.profile.overview is not None and previous and previous.available:
-            with suppress(PlaywrightError):
-                # A measured round trip can leave the camera a few pixels from the nominal center.
-                # Keep the measured camera only while the same unobstructed map view is still current.
-                if controller.camera_matches(previous) and self.overview_is_current():
-                    current = controller.capture(previous.view, self.timings, current_view=True)
-                    if (current.available and current.view == previous.view
-                            and current.camera.get("capture_box_css") == previous.camera.get("capture_box_css")
-                            and is_krasnodar_traffic_page(urlsplit(current.camera["url"]))
-                            and not trfev_from_url(current.camera["url"])
-                            and controller.camera_matches(previous)):
-                        return current
+        if reuse_view and not prefer_fresh and (current := self.capture_current_overview(previous)) is not None:
+            return current
         if self.profile.grid is not None and self.profile.refresh == "in_place" and previous and previous.available:
             def still_current():
                 return controller.camera_matches(previous)
@@ -1275,6 +1335,21 @@ class YandexMapsSource:
                     if current is not None:
                         return controller.capture(current, self.timings, current_view=True)
         return controller.capture(camera, self.timings)
+
+    def capture_current_overview(self, previous):
+        controller = self.controller
+        with suppress(PlaywrightError):
+            # A measured round trip can leave the camera a few pixels from the nominal center.
+            # Keep the measured camera only while the same unobstructed map view is still current.
+            if controller.camera_matches(previous) and self.overview_is_current():
+                current = controller.capture(previous.view, self.timings, current_view=True)
+                if (current.available and current.view == previous.view
+                        and current.camera.get("capture_box_css") == previous.camera.get("capture_box_css")
+                        and is_krasnodar_traffic_page(urlsplit(current.camera["url"]))
+                        and not trfev_from_url(current.camera["url"])
+                        and controller.camera_matches(previous)):
+                    return current
+        return None
 
     def overview_is_current(self):
         url = self.controller.page.url
@@ -1344,6 +1419,7 @@ class YandexMapsSource:
         self.road_event_layer = None
         self.road_event_generation = None
         self.road_event_batch = None
+        self.road_event_required = None
         tiles = getattr(self.controller.adapter, "road_event_tiles", None)
         if image is None or tiles is None or not overview.observed_at or overview.captured_monotonic is None:
             return overview
@@ -1354,6 +1430,15 @@ class YandexMapsSource:
         if bounds is None or int(zoom) != zoom:
             return overview
         required = tiles_covering(bounds, int(zoom))
+        self.road_event_required = required
+        url = urlsplit(overview.camera["url"])
+        box = overview.camera["capture_box_css"]
+        layout = (self.controller.page, url.netloc, url.path, overview.view, required,
+                  tuple(box[key] for key in ("x", "y", "width", "height")))
+        if layout != self.road_event_layout:
+            self.road_event_layout = layout
+            self.last_road_event_generation = None
+            self.last_road_event_wakeup = None
         coverage = tiles.inspect(required)
         self.road_event_layer = {
             "state": coverage.state, "required": coverage.required, "loaded": coverage.loaded,
@@ -1392,6 +1477,8 @@ class YandexMapsSource:
             self.stale_recheck_at = None
             self.stale_recheck_delay = ROAD_EVENT_RECHECK_SECONDS
         self.road_event_generation = generation
+        if self.last_road_event_generation is None or generation > self.last_road_event_generation:
+            self.last_road_event_generation = generation
         self.road_event_batch = required, coverage.revision
         return replace(overview, data_freshness="confirmed")
 
@@ -1666,6 +1753,98 @@ class YandexMapsSource:
             "data_freshness": self.snapshot.data_freshness,
         }, lookup_location=lookup if use_lookup else None, capture_map_preview=self.profile.attach_map_preview,
             read_confirmed_card=read_card if self.profile.overview is not None and self.profile.attach_map_preview else None)
+
+    def probe_overview_cards(self, detector):
+        frame = next(self.frames())
+        # A newly opened view can still be settling after the projection check.
+        for _ in range(3):
+            if self.snapshot.data_freshness not in ("loading", "partial"):
+                break
+            self.wait_between_views(self.profile.frame_interval_ms / 1000, None)
+            frame = next(self.frames())
+        overview = self.snapshot
+        generation = self.road_event_generation
+        result = {"candidates": 0, "freshness": overview.data_freshness, "passive_ids": 0,
+                  "passive_verified": False, "direct_transition_verified": False,
+                  "observed_at": overview.observed_at, "layer_version": generation.isoformat() if generation else None}
+        if frame.image is None or overview.data_freshness != "confirmed":
+            return {**result, "status": "fresh_overview_unavailable"}
+        hits = detector(frame.image)
+        result["candidates"] = len(hits)
+        if len(hits) < 2:
+            return {**result, "status": "waiting_for_two_markers"}
+        first, second = hits[:2]
+        controller = self.controller
+        adapter = controller.adapter
+        page = controller.page
+        region = controller.region
+        box = overview.camera["capture_box_css"]
+
+        def surface_at(hit):
+            point = click_point(box, page.viewport_size, hit.x, hit.y)
+            return region.evaluate("""(map, point) => {
+                const element = document.elementFromPoint(...point);
+                if (!map.contains(element)) return {canvas: false, href: null};
+                const link = element.closest('a[href]');
+                return {canvas: !!element.closest('canvas'), href: map.contains(link) ? link.href : null};
+            }""", point)
+
+        def visible_identifier(surface):
+            href = surface["href"]
+            return trfev_from_url(href) if href and is_krasnodar_traffic_page(urlsplit(href)) else None
+
+        adapter.check_access(page)
+        if trfev_from_url(page.url) or not controller.camera_matches(overview):
+            return {**result, "status": "view_changed"}
+        first_id, second_id = (visible_identifier(surface_at(hit)) for hit in (first, second))
+        result["passive_ids"] = int(first_id is not None) + int(second_id is not None)
+        reference = controller.read_card(second.x, second.y, self.card_timeout_ms, snapshot=overview)
+        if restriction := reference.get("halt_after_record"):
+            raise restriction
+        if reference["status"] != "ok" or reference.get("view_invalidated"):
+            return {**result, "status": "reference_not_confirmed"}
+        result["status"] = "first_card_not_confirmed"
+
+        def compare(first_card):
+            if first_card["trfev"] == reference["trfev"] or first_card["card"] == reference["card"]:
+                result["status"] = "pair_indistinguishable"
+                return
+            result["passive_verified"] = first_id == first_card["trfev"] and second_id == reference["trfev"]
+
+            def choose_second():
+                if not controller.camera_matches(overview) or not self.road_event_batch_unchanged():
+                    return "view_changed"
+                surface = surface_at(second)
+                if not (surface["canvas"] or visible_identifier(surface) == reference["trfev"]):
+                    return "target_obscured"
+                current_box = region.bounding_box(timeout=self.card_timeout_ms)
+                if current_box is None or current_box != box:
+                    return "view_changed"
+                page.mouse.click(*adapter.visible_map_point(page, region, current_box, second.x, second.y))
+                return None
+
+            # Use the same guarded action as the ordinary card path. This trial never publishes a card.
+            try:
+                if reason := adapter.perform_action(page, choose_second):
+                    result["status"] = reason
+                    return
+                reply = adapter.card_reader.wait_card(page, first_card["trfev"], self.card_timeout_ms,
+                                                     expected=reference)
+                adapter.check_access(page)
+                result["direct_transition_verified"] = (reply["status"] == "ok"
+                                                        and controller.camera_matches(overview)
+                                                        and self.road_event_batch_unchanged())
+                result["status"] = "verified" if result["direct_transition_verified"] else "view_changed"
+            except PlaywrightTimeout:
+                adapter.check_access(page)
+                result["status"] = "exact_switch_not_observed"
+
+        if not self.road_event_batch_unchanged():
+            return {**result, "status": "view_changed"}
+        reply = controller.read_card(first.x, first.y, self.card_timeout_ms, snapshot=overview, before_close=compare)
+        if restriction := reply.get("halt_after_record"):
+            raise restriction
+        return result
 
     def read_overview(self, overview, x, y, before_close=None):
         if not self.controller.camera_matches(overview):

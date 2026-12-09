@@ -146,9 +146,10 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
         def wait(seconds):
             nonlocal retry_delay
             delay = max(seconds, retry_delay)
+            wake_on_layer = cycle_config.cycles is None and retry_delay == 0
             retry_delay = 0.0
             if isinstance(source, YandexMapsSource):
-                source.wait_between_views(delay, stop_event)
+                source.wait_between_views(delay, stop_event, wake_on_layer=wake_on_layer)
             else:
                 sleep(delay)
 
@@ -426,6 +427,8 @@ def main():
                                  help="однократно проверить страницу и дорожный слой без сбора событий")
     diagnostic_mode.add_argument("--diagnostic-pilot", action="store_true",
                                  help="дважды прочитать события при подтверждённом доступе")
+    parser.add_argument("--probe-overview-cards", action="store_true",
+                        help="проверить публичные ссылки и переключение двух карточек в одном LIVE-виде")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--replay-speed", type=float, default=0)
     parser.add_argument("--state", type=Path)
@@ -464,6 +467,9 @@ def main():
         logging.basicConfig(level=args.log_level)
         live = args.source == "live"
         pilot = args.diagnostic_pilot
+        if args.probe_overview_cards and (not live or not pilot or not args.confirm_live_access
+                                          or args.state is not None or args.diagnostics is not None):
+            raise ValueError("Пробе карточек нужен разрешённый --diagnostic-pilot без файлов состояния и снимков.")
         # Preserve the previous page-check invocation without a basis.
         view_only = args.check_page or (pilot and args.confirm_live_access is None)
         if (pilot or view_only) and not live:
@@ -502,7 +508,9 @@ def main():
                     raise ValueError(f"Для проверки страницы явно задайте --interval-ms не ниже {VIEW_MIN_INTERVAL_MS}. "
                                      "Это локальная пауза, а не лимит Яндекса.")
             profile = LiveProfile.load(args.live_profile, view_interval_ms=math.ceil(args.interval_ms) if view_only else None)
-            available_cycles = 1 if view_only else 2
+            available_cycles = 1 if view_only or args.probe_overview_cards else 2
+            if args.probe_overview_cards and profile.overview is None:
+                raise ValueError("Пробе карточек нужен профиль с фиксированным обзором.")
             if (pilot or view_only) and (profile.grid is not None or profile.refresh != "in_place" or args.two_level
                                          or args.continuous or args.cycles not in (None, available_cycles)
                                          or args.theme != "light" or bounds is not None):
@@ -593,6 +601,14 @@ def main():
                 use_detail = (args.two_level or profile.lookup_marker_location or profile.attach_map_preview
                               or profile.center_marker_location)
                 source = YandexMapsSource(ctl, profile, args.card_timeout_ms, detector if use_detail else None)
+                if args.probe_overview_cards:
+                    try:
+                        result = source.probe_overview_cards(overview_detector)
+                    except SourceHalted:
+                        emit({"kind": "overview_cards_probe", "status": "source_halted"})
+                        raise
+                    emit({"kind": "overview_cards_probe", **result})
+                    return int(not result["direct_transition_verified"])
                 if pilot:
                     source.name = mode
                     return run_diagnostic_pilot(source, overview_detector, cycle_config, state_path, args.diagnostics,
