@@ -38,6 +38,7 @@ class CityDetailJobs:
         self.last_sector_attempt = 0.0
         self.last_sector_refresh_slot_at = 0.0
         self.last_sector_photo_turn = None
+        self.last_sector_yield_request = None
         self.last_refinement_attempt = 0.0
         self.reference_path = reference_path
         self.event = None
@@ -78,6 +79,45 @@ class CityDetailJobs:
 
     def sector_before_city(self, now):
         return self.north_has_priority(now) and self.source.last_city_attempt > self.last_sector_attempt
+
+    def refresh_sector_before_capture(self):
+        source = self.source
+        sector = self.sector
+        adapter = source.controller.adapter
+        now = monotonic()
+        if (sector is None or self.reader.busy or source.controller.reload_required or not adapter.action_ready(now)
+                or (self.stop_event is not None and self.stop_event.is_set())):
+            return
+        warmup = (sector.navigated_at is None and sector.started_at is not None
+                  and source.overview_refresh_generation is not None and (source.last_city_attempt or source.overview_reloaded_at))
+        if not warmup and (sector.refresh_requested_at is None or not sector.behind_city):
+            return
+        page = source.controller.page
+        try:
+            if page is None or page.is_closed() or sector.navigation_wait_since(now) is None:
+                return
+            adapter.check_access(page)
+        except PlaywrightError:
+            adapter.check_halted()
+            return
+        requested = sector.started_at if warmup else sector.refresh_requested_at
+        previous = adapter.last_action
+        if (requested != self.last_sector_yield_request and self.on_sector_location is not None
+                and self.first_delivery_before_city(now) == "due"):
+            try:
+                self.refinement.step(allow_action=True, stop_event=self.stop_event, on_location=self.on_sector_location)
+            except PlaywrightError:
+                adapter.check_halted()
+            if previous != adapter.last_action:
+                self.last_refinement_attempt = self.last_sector_attempt = adapter.last_action
+                self.last_sector_yield_request = requested
+                LOG.info("sector_north_yield_first_delivery waited_s=%.2f", adapter.last_action - requested)
+                return
+        sector.tick(allow_action=True, allow_frame=False, refresh_only=not warmup, stop_event=self.stop_event)
+        if previous != adapter.last_action:
+            self.last_sector_refresh_slot_at = source.last_maintenance_city_slot = adapter.last_action
+            LOG.info("sector_north_refresh_before_capture waited_s=%.2f city_popup=%s warmup=%s",
+                     adapter.last_action - requested, source.parked_overview_card is not None, bool(warmup))
 
     def first_delivery_before_city(self, now):
         interval = self.source.profile.min_interval_ms / 1000

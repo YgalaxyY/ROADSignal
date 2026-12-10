@@ -115,7 +115,8 @@ class SectorWatch:
             return None
         if self.navigated_at is None:
             return self.started_at
-        if now - self.navigated_at >= self.refresh_delay and not trfev_from_url(page.url):
+        first_mismatch = self.behind_city and self.refresh_version is None
+        if (first_mismatch or now - self.navigated_at >= self.refresh_delay) and not trfev_from_url(page.url):
             return self.refresh_requested_at
         return None
 
@@ -130,12 +131,24 @@ class SectorWatch:
         return (self.navigated_at is not None and self.version is not None and self.latest_city_generation is not None
                 and self.latest_city_generation.strftime("%Y.%m.%d.%H.%M.%S") > self.version)
 
-    def tick(self, *, allow_action, allow_frame, stop_event=None):
+    def tick(self, *, allow_action, allow_frame, stop_event=None, refresh_only=False):
         """Advance at most one setup, navigation or capture step during a healthy city cycle."""
         try:
             self.adapter.check_halted()
             if stop_event is not None and stop_event.is_set():
                 self.close()
+                return None
+            if refresh_only:
+                # The last sector observation requested this reload. Revalidate it
+                # before changing its page; the layer may have advanced naturally.
+                page = self.background.page
+                now = monotonic()
+                if (not self.behind_city or self.navigation_wait_since(now) is None
+                        or not self.adapter.action_ready(now) or self._geometry() is None):
+                    return None
+                batch, generation, reason = self._batch()
+                if generation is not None and generation < self.latest_city_generation and (batch or reason == "stale_version"):
+                    self._request_refresh(page, generation, "behind_city", now, allow_action, stop_event)
                 return None
             return self._tick(allow_action, allow_frame, stop_event)
         except SourceHalted:

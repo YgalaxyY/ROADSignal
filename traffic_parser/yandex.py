@@ -981,6 +981,7 @@ class YandexMapsSource:
         self.on_detail_card = None
         self.sector_has_priority = None
         self.sector_before_city = None
+        self.refresh_sector_before_capture = None
         self.first_delivery_before_city = None
         self.first_delivery_city_slot = False
         self.background_before_city = None
@@ -1025,6 +1026,7 @@ class YandexMapsSource:
                                        and profile.refresh == "in_place" and profile.grid is None)
         self.overview_refresh_generation = None
         self.last_sector_hint = None
+        self.sector_lead_since = None
         self.overview_generation_started_at = None
         self.overview_reloaded_at = None
         self.pending_overview_refresh_at = None
@@ -1683,23 +1685,26 @@ class YandexMapsSource:
             return False
         # This decision spends one action either way. A recent exact confirmed
         # click may yield to a due refresh; keep untried or changed pixels on screen.
-        for position in self.unread_overview_positions - self.overview_attempt_times.keys():
-            if not self.recently_read_for_refresh(position, now):
-                LOG.info("overview_card_refresh_deferred reason=unread_position")
-                return False
+        peer_refresh = layer_due and self.sector_lead_needs_refresh(now)
+        if not peer_refresh:
+            for position in self.unread_overview_positions - self.overview_attempt_times.keys():
+                if not self.recently_read_for_refresh(position, now):
+                    LOG.info("overview_card_refresh_deferred reason=unread_position")
+                    return False
         clean_overview = card["clean_overview"]
         batch = self.road_event_batch
         if batch is not None and batch != clean_overview["batch"]:
             # A complete batch can bring new pixels even when its version is unchanged.
             LOG.info("overview_card_refresh_deferred reason=new_tile_batch")
             return False
-        sightings = self.overview_candidate_sightings | clean_overview["unread_sightings"]
-        for position, (fingerprint, _, seen_batch) in sightings.items():
-            if (position != card["position"] and position not in self.overview_attempt_times
-                    and seen_batch is not None and seen_batch[0] == self.road_event_required
-                    and self.overview_card_covers(position, radius=max(fingerprint[:2]) / 2 + 5)):
-                LOG.info("overview_card_refresh_deferred reason=occluded_position")
-                return False
+        if not peer_refresh:
+            sightings = self.overview_candidate_sightings | clean_overview["unread_sightings"]
+            for position, (fingerprint, _, seen_batch) in sightings.items():
+                if (position != card["position"] and position not in self.overview_attempt_times
+                        and seen_batch is not None and seen_batch[0] == self.road_event_required
+                        and self.overview_card_covers(position, radius=max(fingerprint[:2]) / 2 + 5)):
+                    LOG.info("overview_card_refresh_deferred reason=occluded_position")
+                    return False
         overview_url = clean_overview["url"]
         target = urlsplit(overview_url)
         page = controller.page
@@ -1790,6 +1795,8 @@ class YandexMapsSource:
                 or (city is not None and generation <= city)):
             return
         now = time.monotonic()
+        if self.sector_lead_since is None:
+            self.sector_lead_since = now
         due = max(now, (self.overview_reloaded_at or 0) + ROAD_EVENT_REFRESH_SECONDS)
         deadline = self.overview_recheck_at()
         if deadline is None or due < deadline:
@@ -1799,6 +1806,13 @@ class YandexMapsSource:
                 self.stale_recheck_at = due
             LOG.info("overview_newer_sector_layer city=%s north=%s recheck_in_s=%.2f",
                      city.isoformat() if city else "unverified", generation.isoformat(), due - now)
+
+    def sector_lead_needs_refresh(self, now):
+        if self.sector_lead_since is None:
+            return False
+        # Reserve one ordinary city read between consecutive refresh attempts.
+        since = max(self.sector_lead_since, self.overview_reloaded_at or 0)
+        return self.last_city_attempt >= since or now - since >= ROAD_EVENT_REFRESH_SECONDS
 
     def first_city_read_waiting(self, *, except_position=None):
         return any(pos != except_position and pos not in self.overview_attempt_times
@@ -1878,7 +1892,8 @@ class YandexMapsSource:
     def unread_candidate_has_priority(self, now, deadline, *, allow_background=False):
         # Give a newly seen marker the next click. A continuously changing cluster must
         # still allow the source to recover if earlier reads cannot confirm it.
-        if not self.early_overview_refresh or now - deadline >= ROAD_EVENT_REFRESH_SECONDS:
+        if (not self.early_overview_refresh or now - deadline >= ROAD_EVENT_REFRESH_SECONDS
+                or self.sector_lead_needs_refresh(now)):
             return False
         # A prepared boundary check may borrow a turn only inside the same
         # grace period as a new city marker. A due source refresh must still run.
@@ -1964,6 +1979,8 @@ class YandexMapsSource:
             if previous is not None and self.last_sector_hint is not None and previous < self.last_sector_hint <= generation:
                 LOG.info("overview_sector_version_reached previous=%s requested=%s current=%s",
                          previous.isoformat(), self.last_sector_hint.isoformat(), generation.isoformat())
+            if self.last_sector_hint is not None and generation >= self.last_sector_hint:
+                self.sector_lead_since = None
             if previous is not None and rechecking:
                 LOG.info("overview_stagnation_ended previous=%s current=%s", previous.isoformat(), generation.isoformat())
             self.overview_refresh_generation = generation
@@ -2429,6 +2446,9 @@ class YandexMapsSource:
                 return bool(repainted and not needs_first_read(hit)), last_attempt(hit)
 
             selected.sort(key=read_order)
+            # A shared action can become ready while capturing or detecting pixels.
+            if self.refresh_sector_before_capture is not None:
+                self.refresh_sector_before_capture()
             ready = self.controller.adapter.action_ready(now)
             first_delivery_priority = self.first_delivery_navigation_priority(now) if ready else None
             self.park_overview_read = self.direct_overview_reads and self.road_event_batch is not None
@@ -2585,6 +2605,8 @@ class YandexMapsSource:
         self.sector_recovery_city_slot = False
         self.outside_candidates = 0
         self.area_id, camera = next(self.areas) if self.areas is not None else ("pilot", self.profile.camera)
+        if self.refresh_sector_before_capture is not None:
+            self.refresh_sector_before_capture()
         overview, image = self.decode_overview(self.capture_overview(camera, self.snapshot))
         if image is not None and self.areas is None and self.profile.grid is not None:
             self.grid_size = width, height = image.shape[::-1]
