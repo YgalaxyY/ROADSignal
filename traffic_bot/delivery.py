@@ -84,11 +84,13 @@ def live_event_url(event: dict) -> str | None:
 
 def notification_map_url(event: dict) -> str | None:
     status = event.get("event_status") or event.get("status")
-    event_url = live_event_url(event) if event.get("source") == "yandex_live" and status != "REMOVED" else None
-    point = event_coordinates(event)
-    zoom = 17
+    public_url = live_event_url(event) if event.get("source") == "yandex_live" else None
+    event_url = public_url if status != "REMOVED" else None
+    point = event_coordinates(event, prefer_card=True)
+    coarse = (event.get("location") or {}).get("method") == "map_overview_projection"
+    zoom = 15 if coarse and point != (event.get("card") or {}).get("coordinates") else 17
     if point is None:
-        overview = verified_overview_location(event) if event_url else None
+        overview = verified_overview_location(event) if public_url else None
         if overview is None:
             return event_url
         point = overview["coordinates"]
@@ -99,7 +101,7 @@ def notification_map_url(event: dict) -> str | None:
         query = [(key, value) for key, value in parse_qsl(url.query) if key not in {"ll", "z"}]
         query.extend([("ll", lon_lat), ("z", str(zoom))])
         return url._replace(query=urlencode(query)).geturl()
-    return "https://yandex.ru/maps/?" + urlencode({"ll": lon_lat, "pt": lon_lat, "z": 17})
+    return "https://yandex.ru/maps/?" + urlencode({"ll": lon_lat, "pt": lon_lat, "z": zoom})
 
 
 def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, InlineKeyboardMarkup | None]:
@@ -136,18 +138,15 @@ def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, In
             lines.append(f"📍 <b>{place}</b>")
         else:
             sections.append(f"📍 <b>{place}</b>")
-    elif source == "yandex_live" and event.get("details_pending") and not removed:
-        sections[0] += "\nКраснодар"
-        lines.append("📍 Место и снимок уточняются")
     elif source == "yandex_live" and url:
-        sections.append("📍 Местоположение доступно по ссылке")
-    shown_time = card.get("shown_time")
-    card_time = display_time(shown_time, require_offset=True) or field(shown_time, 120)
+        lines.append("📍 Краснодар")
+    if source != "yandex_live":
+        shown_time = card.get("shown_time")
+        if card_time := display_time(shown_time, require_offset=True) or field(shown_time, 120):
+            lines.append(f"🕒 Время в карточке: {card_time}")
     description = card.get("description")
     lane_note = card_lane_note(description) if source == "yandex_live" else None
     description = field(lane_note or description, description_limit)
-    if card_time:
-        lines.append(f"🕒 Время в карточке: {card_time}")
     if description:
         lines.append(f"📝 {description}")
     if removed and (removed_at := display_time(event.get("removed_at"), date=True, require_offset=True)):

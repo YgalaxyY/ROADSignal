@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -70,9 +71,24 @@ def _named_road(element: object) -> _Road | None:
 class OsmRoads:
     def __init__(self, roads: tuple[_Road, ...]):
         self._roads = roads
+        # Index a way in every latitude band it crosses, including long through roads.
+        self._bands: dict[int, list[tuple[int, float, float]]] = {}
+        for index, road in enumerate(roads):
+            latitudes, longitudes = zip(*(point for segment in road.segments for point in segment))
+            entry = (index, min(longitudes), max(longitudes))
+            for band in range(math.floor(min(latitudes) * 100), math.floor(max(latitudes) * 100) + 1):
+                self._bands.setdefault(band, []).append(entry)
+        self._first_band = min(self._bands, default=0)
+        self._last_band = max(self._bands, default=-1)
 
     @classmethod
     def load(cls, path: Path) -> OsmRoads:
+        path = path.resolve()
+        return cls._load_extract(path, path.stat().st_mtime_ns)
+
+    @classmethod
+    @lru_cache(maxsize=2)
+    def _load_extract(cls, path: Path, modified_ns: int) -> OsmRoads:
         with path.open(encoding="utf-8-sig") as source:
             document = json.load(source)
         if (not isinstance(document, dict) or not isinstance(document.get("elements"), list)
@@ -80,6 +96,7 @@ class OsmRoads:
             raise ValueError("Нужна полная выгрузка дорог Overpass в JSON.")
         return cls(tuple(road for element in document["elements"] if (road := _named_road(element)) is not None))
 
+    @lru_cache(maxsize=1024)
     def place_near(self, point: Coordinates, radius_m: float) -> str | None:
         if not math.isfinite(radius_m) or radius_m <= 0:
             raise ValueError("Радиус поиска улицы должен быть положительным и конечным.")
@@ -105,8 +122,18 @@ class OsmRoads:
             position = max(0.0, min(1.0, -(x * dx + y * dy) / length_squared)) if length_squared else 0.0
             return (x + position * dx) ** 2 + (y + position * dy) ** 2
 
+        lat_span, lon_span = radius_m / north_per_degree, radius_m / east_per_degree
+        low_band = math.floor(max(-90.0, latitude - lat_span) * 100)
+        high_band = math.floor(min(90.0, latitude + lat_span) * 100)
+        candidates = set()
+        for band in range(max(low_band, self._first_band), min(high_band, self._last_band) + 1):
+            for index, west, east in self._bands.get(band, ()):
+                if west <= longitude + lon_span and east >= longitude - lon_span:
+                    candidates.add(index)
+
         nearby = []
-        for road in self._roads:
+        for index in sorted(candidates):
+            road = self._roads[index]
             distance_squared = min(segment_distance_squared(segment) for segment in road.segments)
             if distance_squared <= limit_squared:
                 nearby.append((distance_squared, road))

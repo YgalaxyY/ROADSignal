@@ -72,8 +72,8 @@ def card_lane_note(value):
         return None
     lanes = [label.removesuffix(" ряд") for label in dict.fromkeys(labels)]
     if len(lanes) == 1:
-        return f"Ряд по карточке — {lanes[0]}"
-    return f"Ряды по карточке — {', '.join(lanes[:-1])} и {lanes[-1]}"
+        return f"{lanes[0].capitalize()} ряд"
+    return f"{', '.join(lanes[:-1]).capitalize()} и {lanes[-1]} ряды"
 
 
 def russian_card_text(card):

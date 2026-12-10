@@ -179,6 +179,7 @@ def main():
             parser.error(str(error))
     live_args = None
     live_boundary = None
+    roads = None
     sector_profile = None
     managed_live = args.managed_stop_file is not None
     if args.live_profile:
@@ -199,7 +200,7 @@ def main():
             if args.require_complete_live_alerts and (args.single_event_pilot or not profile.attach_map_preview):
                 raise ValueError("Для полных LIVE-уведомлений нужен профиль со снимками вне разового пилота.")
             if profile.osm_roads is not None:
-                OsmRoads.load(profile.osm_roads)
+                roads = OsmRoads.load(profile.osm_roads)
             if args.single_event_pilot and (profile.grid is not None or profile.refresh != "in_place"):
                 raise ValueError("Для --single-event-pilot задайте один вид без сетки с refresh = 'in_place'.")
             if args.single_event_pilot:
@@ -258,7 +259,7 @@ def main():
             if not args.identify:
                 db_path.parent.mkdir(parents=True, exist_ok=True)
                 create_publication_owner = publications is not None and not db_path.exists()
-                store = TelegramStore(db_path)
+                store = TelegramStore(db_path, roads=roads)
                 if create_publication_owner:
                     store.add(admin_id)
                 handlers = TelegramHandlers(admin_id, store, live_bounds, live_enabled=live_args is not None,

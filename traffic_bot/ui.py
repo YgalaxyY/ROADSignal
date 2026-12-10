@@ -1,10 +1,15 @@
 """Shared Telegram presentation for ROADSignal."""
 
 import json
+import math
 from datetime import datetime, timedelta, timezone
 from html import escape
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+from experiments.traffic_canvas.probe import Coordinates
+from traffic_parser.geo import verified_overview_location
+from traffic_parser.osm_roads import OsmRoads
 
 
 KRASNODAR_TIME = timezone(timedelta(hours=3), "МСК")
@@ -30,10 +35,9 @@ def short_text(value, limit):
     return value if len(value) <= limit else value[:limit - 1].rstrip() + "…"
 
 
-def event_coordinates(event: dict) -> dict | None:
-    location = event.get("location") or {}
-    card = event.get("card") or {}
-    point = location.get("coordinates") or card.get("coordinates") or {}
+def _coordinates(point) -> dict | None:
+    if not isinstance(point, dict):
+        return None
     latitude, longitude = point.get("latitude"), point.get("longitude")
     if (type(latitude) in (int, float) and type(longitude) in (int, float)
             and -90 <= latitude <= 90 and -180 <= longitude <= 180):
@@ -41,9 +45,23 @@ def event_coordinates(event: dict) -> dict | None:
     return None
 
 
+def event_coordinates(event: dict, *, prefer_card=False) -> dict | None:
+    card = event.get("card") or {}
+    location = event.get("location") or {}
+    if prefer_card:
+        return _coordinates(card.get("coordinates")) or _coordinates(location.get("coordinates"))
+    return _coordinates(location.get("coordinates") or card.get("coordinates"))
+
+
 def event_place(event: dict) -> str:
     card = event.get("card") or {}
     location = event.get("location") or {}
+    if event.get("source") == "yandex_live":
+        if address := short_text(card.get("address"), 300):
+            return address
+        if address := short_text(location.get("address"), 300):
+            return address + (" (приблизительно)" if location.get("accuracy") == "approximate" else "")
+        return short_text(event.get("place_hint"), 300)
     address = short_text(location.get("address"), 300) or short_text(card.get("address"), 300)
     place = address
     if not address and (point := event_coordinates(event)):
@@ -55,12 +73,48 @@ def event_place(event: dict) -> str:
     return place
 
 
+def local_place_hint(event: dict, roads: OsmRoads) -> str | None:
+    """Describe a landmark beside the projected pin without assigning the crash to that road."""
+    location = event.get("location") or {}
+    card = event.get("card") or {}
+    if (event.get("source") != "yandex_live" or short_text(card.get("address"), 300)
+            or short_text(location.get("address"), 300)):
+        return None
+    card_point = _coordinates(card.get("coordinates"))
+    point = card_point or _coordinates(location.get("coordinates"))
+    accuracy_m = None if card_point else location.get("accuracy_m")
+    coarse = card_point is None and (point is None or location.get("method") == "map_overview_projection")
+    if coarse:
+        overview = verified_overview_location(event)
+        if overview is None or (point is not None and point != overview["coordinates"]):
+            return None
+        point = overview["coordinates"]
+        accuracy_m = overview["accuracy_m"]
+    if abs(point["latitude"]) == 90:
+        return None
+    # Match the map landmark at the location of the pin; its uncertainty belongs
+    # in the label. Expanding this search to 800 m could pick a different junction.
+    place = roads.place_near(Coordinates(point["latitude"], point["longitude"]), 25)
+    if not place:
+        return None
+    place = place.removeprefix("Ориентир — ")
+    if place.startswith("У перекрёстка "):
+        place = "перекрёсток " + place.removeprefix("У перекрёстка ")
+    prefix = "Ориентир по общему плану" if coarse else "Ориентир на карте"
+    label = f"{prefix} — {place}"
+    if type(accuracy_m) in (float, int) and math.isfinite(accuracy_m) and accuracy_m > 0:
+        label += f" (радиус около {math.ceil(accuracy_m)} м)"
+    return label
+
+
 def message_place_key(event: dict) -> str | None:
     """Track the place label and the map button's coordinates actually shown to this chat."""
     place = event_place(event)
-    if not place:
+    point = event_coordinates(event, prefer_card=True)
+    if point is None and (overview := verified_overview_location(event)):
+        point = overview["coordinates"]
+    if not place and point is None:
         return None
-    point = event_coordinates(event)
     coordinates = [round(point["latitude"], 6), round(point["longitude"], 6)] if point else None
     return json.dumps([place, coordinates], ensure_ascii=False, separators=(",", ":"))
 

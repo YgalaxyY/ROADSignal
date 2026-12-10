@@ -11,8 +11,9 @@ from urllib.parse import urlsplit
 
 from experiments.traffic_canvas.core import MAX_MAP_PREVIEW_BYTES
 from traffic_parser.history import utc_now
+from traffic_parser.osm_roads import OsmRoads
 
-from .ui import message_place_key
+from .ui import local_place_hint, message_place_key
 
 
 MAX_PUBLICATION_SEND_ATTEMPTS = 8
@@ -86,8 +87,9 @@ def is_publication_alert(event_key: str, event: dict) -> bool:
 
 
 class TelegramStore:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, roads: OsmRoads | None = None):
         self.path = path
+        self.roads = roads
         with self.connection() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS telegram_recipients (
@@ -370,6 +372,12 @@ class TelegramStore:
             is_live = metadata.fetchone() and db.execute("SELECT name FROM parser_source").fetchone() == ("yandex_live",)
             yield db if is_live else None
 
+    def _with_place_hint(self, event):
+        event.pop("place_hint", None)
+        if self.roads is not None and (place := local_place_hint(event, self.roads)):
+            event["place_hint"] = place
+        return event
+
     def _live_events(self, event_keys):
         identifiers = list(dict.fromkeys(key[5:] for key in event_keys if key.startswith("live:")))
         if not identifiers:
@@ -391,7 +399,7 @@ class TelegramStore:
                     event_key = f"live:{identifier}"
                     event = json.loads(payload)
                     if is_live_alert(event_key, event):
-                        events[event_key] = dict(event, event_status=status, removed_at=removed_at)
+                        events[event_key] = self._with_place_hint(dict(event, event_status=status, removed_at=removed_at))
         return events
 
     def map_preview(self, identifier: str, *, kind: str = "detail") -> bytes | None:
@@ -431,7 +439,7 @@ class TelegramStore:
                 WHERE ? IS NULL OR (julianday(first_seen) >= julianday(?) AND julianday(first_seen) < julianday(?))
                 ORDER BY julianday(first_seen) DESC, rowid DESC LIMIT ? OFFSET ?
             """, (start, start, end, limit, offset)).fetchall()
-        return [dict(json.loads(payload), first_seen_at=first, last_seen_at=last, status=status)
+        return [self._with_place_hint(dict(json.loads(payload), first_seen_at=first, last_seen_at=last, status=status))
                 for payload, first, last, status in rows]
 
     def enqueue(self, event_key: str, event: dict, *, recipient_id: int | None = None, initial_text=False) -> bool:
@@ -541,6 +549,8 @@ class TelegramStore:
                 event = dict(event, current_delivery=True)
             if event is not None:
                 payload = json.dumps(event, ensure_ascii=False)
+            elif key.startswith("live:") and self.roads is not None:
+                payload = json.dumps(self._with_place_hint(queued[key]), ensure_ascii=False)
             retry_mode = None
             if retry_at is not None:
                 retry_mode = "text" if initial_text and not observed_only else "normal"
