@@ -981,7 +981,7 @@ class YandexMapsSource:
         self.on_detail_card = None
         self.sector_has_priority = None
         self.sector_before_city = None
-        self.refresh_sector_before_capture = None
+        self.service_before_capture = None
         self.first_delivery_before_city = None
         self.first_delivery_city_slot = False
         self.background_before_city = None
@@ -2446,9 +2446,14 @@ class YandexMapsSource:
                 return bool(repainted and not needs_first_read(hit)), last_attempt(hit)
 
             selected.sort(key=read_order)
+            unread_candidate = any(
+                needs_first_read(hit) and not self.recently_read_for_refresh((hit.x, hit.y), now)
+                for hit in selected
+            )
             # A shared action can become ready while capturing or detecting pixels.
-            if self.refresh_sector_before_capture is not None:
-                self.refresh_sector_before_capture()
+            if self.service_before_capture is not None:
+                self.service_before_capture(first_read_waiting=unread_candidate)
+            now = time.monotonic()
             ready = self.controller.adapter.action_ready(now)
             first_delivery_priority = self.first_delivery_navigation_priority(now) if ready else None
             self.park_overview_read = self.direct_overview_reads and self.road_event_batch is not None
@@ -2507,7 +2512,8 @@ class YandexMapsSource:
                 self.sector_recovery_city_slot = bool(
                     sector_since and (repeat_candidate or now - sector_since >= 6 * interval)
                     and now - self.last_maintenance_city_slot >= interval
-                    and any(identifier and at > self.last_maintenance_city_slot and now - at <= 6 * interval
+                    and any(identifier and at > self.last_maintenance_city_slot
+                            and (not unread_candidate or at >= sector_since) and now - at <= 6 * interval
                             for at, _, _, _, _, identifier in self.overview_recent_attempts)
                 )
                 self.maintenance_city_slot = self.sector_recovery_city_slot or (
@@ -2605,8 +2611,12 @@ class YandexMapsSource:
         self.sector_recovery_city_slot = False
         self.outside_candidates = 0
         self.area_id, camera = next(self.areas) if self.areas is not None else ("pilot", self.profile.camera)
-        if self.refresh_sector_before_capture is not None:
-            self.refresh_sector_before_capture()
+        if self.service_before_capture is not None:
+            now = time.monotonic()
+            self.service_before_capture(first_read_waiting=any(
+                position not in self.overview_attempt_times and not self.recently_read_for_refresh(position, now)
+                for position in self.unread_overview_positions
+            ))
         overview, image = self.decode_overview(self.capture_overview(camera, self.snapshot))
         if image is not None and self.areas is None and self.profile.grid is not None:
             self.grid_size = width, height = image.shape[::-1]

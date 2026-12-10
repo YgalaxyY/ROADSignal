@@ -61,6 +61,10 @@ class SectorRefinement:
         return (job is not None and self.delivery_waiting and monotonic() < job.expires
                 and self.stepper.navigation_prepared)
 
+    @property
+    def first_navigation_ready(self):
+        return self.awaiting_navigation and self.jobs[self.active_id].attempts == 0
+
     def has_room(self):
         now = monotonic()
         return sum(not job.finished and now < job.expires for job in self.jobs.values()) < MAX_QUEUED

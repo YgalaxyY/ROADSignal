@@ -80,39 +80,64 @@ class CityDetailJobs:
     def sector_before_city(self, now):
         return self.north_has_priority(now) and self.source.last_city_attempt > self.last_sector_attempt
 
-    def refresh_sector_before_capture(self):
+    def service_before_capture(self, *, first_read_waiting=False):
         source = self.source
         sector = self.sector
         adapter = source.controller.adapter
         now = monotonic()
-        if (sector is None or self.reader.busy or source.controller.reload_required or not adapter.action_ready(now)
+        if (source.controller.reload_required or not adapter.action_ready(now)
                 or (self.stop_event is not None and self.stop_event.is_set())):
             return
-        warmup = (sector.navigated_at is None and sector.started_at is not None
+        sector_free = sector is not None and not self.reader.busy
+        warmup = (sector_free and sector.navigated_at is None and sector.started_at is not None
                   and source.overview_refresh_generation is not None and (source.last_city_attempt or source.overview_reloaded_at))
-        if not warmup and (sector.refresh_requested_at is None or not sector.behind_city):
+        turns_alternate = (adapter.last_action != self.last_refinement_attempt
+                           or now - self.last_refinement_attempt >= 2 * source.profile.min_interval_ms / 1000)
+        first_ready = (self.refinement is not None and self.on_sector_location is not None and self.event is None
+                       and self.refinement.first_navigation_ready and turns_alternate)
+        if first_read_waiting and not first_ready:
+            return
+        photo_due = self.photo_navigation_before_capture(now)
+        sector_lag = sector_free and sector.refresh_requested_at is not None and sector.behind_city
+        if not (first_ready or photo_due or warmup or sector_lag):
             return
         page = source.controller.page
         try:
-            if page is None or page.is_closed() or sector.navigation_wait_since(now) is None:
+            requested = sector.navigation_wait_since(now) if warmup or sector_lag else None
+            if page is None or page.is_closed() or not (requested is not None or first_ready or photo_due):
                 return
             adapter.check_access(page)
         except PlaywrightError:
             adapter.check_halted()
             return
-        requested = sector.started_at if warmup else sector.refresh_requested_at
         previous = adapter.last_action
-        if (requested != self.last_sector_yield_request and self.on_sector_location is not None
-                and self.first_delivery_before_city(now) == "due"):
+        yield_sector = requested is not None and requested != self.last_sector_yield_request
+        if ((first_ready and (requested is None or yield_sector)) or
+                (yield_sector and not first_read_waiting and self.on_sector_location is not None
+                 and self.first_delivery_before_city(now) == "due")):
+            prepared = self.refinement.navigation_ready_at
             try:
                 self.refinement.step(allow_action=True, stop_event=self.stop_event, on_location=self.on_sector_location)
-            except PlaywrightError:
+            except (PlaywrightError, sqlite3.Error) as error:
                 adapter.check_halted()
+                LOG.warning("boundary_navigation_deferred reason=%s", type(error).__name__)
             if previous != adapter.last_action:
                 self.last_refinement_attempt = self.last_sector_attempt = adapter.last_action
-                self.last_sector_yield_request = requested
-                LOG.info("sector_north_yield_first_delivery waited_s=%.2f", adapter.last_action - requested)
+                if requested is not None:
+                    self.last_sector_yield_request = requested
+                    LOG.info("sector_north_yield_first_delivery waited_s=%.2f", adapter.last_action - requested)
+                if prepared is not None:
+                    LOG.info("boundary_navigation_before_capture prepared_to_action_s=%.2f first_attempt=%s",
+                             adapter.last_action - prepared, first_ready)
                 return
+        if first_read_waiting:
+            return
+        if photo_due and (requested is None or self.photo_selected_at <= requested
+                          or self.last_sector_refresh_slot_at > self.photo_selected_at):
+            if self.navigate_waiting_photo(now):
+                return
+        if requested is None:
+            return
         sector.tick(allow_action=True, allow_frame=False, refresh_only=not warmup, stop_event=self.stop_event)
         if previous != adapter.last_action:
             self.last_sector_refresh_slot_at = source.last_maintenance_city_slot = adapter.last_action
@@ -142,6 +167,38 @@ class CityDetailJobs:
             return False
         since = self.sector.navigation_wait_since(now)
         return since is not None and (not self.photo_before_city(now) or since <= self.photo_selected_at)
+
+    def photo_navigation_before_capture(self, now):
+        source = self.source
+        if (not self.photo_before_city(now) or self.attempt is not None
+                or source.road_event_batch is None or source.stale_generation is not None
+                or source.incomplete_recheck_at is not None or source.first_city_read_waiting()
+                or (source.removal_recheck_at is not None and now >= source.removal_recheck_at)):
+            return False
+        # A routine city reload can yield once, but not indefinitely on a stuck layer.
+        deadline = source.overview_recheck_at()
+        interval = source.profile.min_interval_ms / 1000
+        return deadline is None or now - deadline < interval
+
+    def navigate_waiting_photo(self, now):
+        source = self.source
+        adapter = source.controller.adapter
+        before = adapter.last_action
+        selected_at = self.photo_selected_at
+        identifier = self.event["trfev"]
+        try:
+            self._advance_photo(set(), allow_action=True, photo_turn=True, photo_reserved=True)
+        except SourceHalted:
+            self.close_photo("source_halted")
+            raise
+        except (sqlite3.Error, PlaywrightError, ValueError) as error:
+            self.close_photo(f"error:{type(error).__name__}")
+            adapter.check_halted()
+            LOG.warning("detail_preview_deferred reason=%s", type(error).__name__)
+        if before == adapter.last_action:
+            return False
+        LOG.info("background_marker_navigation_before_capture trfev=%s queued_s=%.2f", identifier, now - selected_at)
+        return True
 
     def overdue_sector_refresh(self, now, *, recovery=False):
         if (self.sector is None or self.reader.busy
@@ -365,9 +422,14 @@ class CityDetailJobs:
             if self.stepper.neighbor_pending:
                 self.stepper.step_neighbor(allow_action=allow_action, stop_event=self.stop_event)
             return False
+        photo_turn = photo_reserved or (background_slot and not refinement_due and self.photo_before_city(monotonic()))
+        return self._advance_photo(confirmed, allow_action=allow_action or photo_turn,
+                                   photo_turn=photo_turn, photo_reserved=photo_reserved)
+
+    def _advance_photo(self, confirmed, *, allow_action, photo_turn, photo_reserved):
+        source = self.source
         identifier = self.event["trfev"]
         location_ready = False
-        photo_turn = photo_reserved or (background_slot and not refinement_due and self.photo_before_city(monotonic()))
 
         def begin_attempt():
             if self.stop_event is not None and self.stop_event.is_set():
@@ -394,7 +456,7 @@ class CityDetailJobs:
             return True
 
         previous_action = source.controller.adapter.last_action
-        result = self.stepper.step(self.event, allow_action=(allow_action or photo_turn), begin_attempt=begin_attempt,
+        result = self.stepper.step(self.event, allow_action=allow_action, begin_attempt=begin_attempt,
                                    allow_setup=True, allow_capture=True, on_location=on_location,
                                    stop_event=self.stop_event)
         if photo_reserved and source.controller.adapter.last_action != previous_action:

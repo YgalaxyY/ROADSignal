@@ -175,10 +175,9 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             cleanup.callback(detail_jobs.close)
             source.background_before_city = detail_jobs.background_before_city
             cleanup.callback(setattr, source, "background_before_city", None)
-            if sector_profile is not None:
-                source.refresh_sector_before_capture = detail_jobs.refresh_sector_before_capture
-                cleanup.callback(setattr, source, "refresh_sector_before_capture", None)
             if sector_profile is not None or sector_needs_location is not None:
+                source.service_before_capture = detail_jobs.service_before_capture
+                cleanup.callback(setattr, source, "service_before_capture", None)
                 source.sector_has_priority = detail_jobs.sector_has_priority
                 source.sector_before_city = detail_jobs.sector_before_city
                 source.first_delivery_before_city = detail_jobs.first_delivery_before_city
