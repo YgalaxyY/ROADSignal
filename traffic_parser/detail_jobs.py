@@ -172,13 +172,23 @@ class CityDetailJobs:
         source = self.source
         if (not self.photo_before_city(now) or self.attempt is not None
                 or source.road_event_batch is None or source.stale_generation is not None
-                or source.incomplete_recheck_at is not None or source.first_city_read_waiting()
+                or source.incomplete_recheck_at is not None
                 or (source.removal_recheck_at is not None and now >= source.removal_recheck_at)):
             return False
-        # A routine city reload can yield once, but not indefinitely on a stuck layer.
+        # Both call sites already protect untried city markers. If tiles changed
+        # after that frame, inspect their pixels before reserving a photo action.
+        required, revision = source.road_event_batch
+        current = source.controller.adapter.road_event_tiles.inspect(required)
+        if current.state != "complete" or current.revision != revision:
+            return False
         deadline = source.overview_recheck_at()
         interval = source.profile.min_interval_ms / 1000
-        return deadline is None or now - deadline < interval
+        if deadline is None or now - deadline < interval:
+            return True
+        # The city has already refreshed during this photo's wait. Let one
+        # queued photo use a turn before the next routine reload.
+        return (source.sector_lead_since is None
+                and (source.overview_reloaded_at or 0) > self.photo_selected_at)
 
     def navigate_waiting_photo(self, now):
         source = self.source
