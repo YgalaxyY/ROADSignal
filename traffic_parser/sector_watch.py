@@ -306,6 +306,7 @@ class SectorWatch:
                  "sector_bounds": asdict(self.profile.overview)}
         snapshot = ViewSnapshot(True, state, camera, png, observed_at=observed_at, source_state="ready",
                                 application_ready=True, data_freshness="confirmed", captured_monotonic=captured_at)
+        self.source.note_sector_generation(generation)
         age = (datetime.fromisoformat(observed_at) - generation).total_seconds()
         self._record_frame(captured_at, batch, len(hits), age)
         return SectorFrame(page, region, snapshot, batch, hits)

@@ -1015,6 +1015,7 @@ class YandexMapsSource:
         self.early_overview_refresh = (early_overview_refresh and profile.overview is not None
                                        and profile.refresh == "in_place" and profile.grid is None)
         self.overview_refresh_generation = None
+        self.last_sector_hint = None
         self.overview_generation_started_at = None
         self.overview_reloaded_at = None
         self.incomplete_recheck_at = None
@@ -1693,6 +1694,20 @@ class YandexMapsSource:
     def overview_recheck_due(self, now):
         deadline = self.overview_recheck_at()
         return deadline is not None and now >= deadline
+
+    def note_sector_generation(self, generation):
+        city = self.road_event_generation
+        if (not self.early_overview_refresh or self.road_event_batch is None or city is None or generation <= city
+                or (self.last_sector_hint is not None and generation <= self.last_sector_hint)
+                or self.stale_generation is not None or self.incomplete_recheck_at is not None):
+            return
+        self.last_sector_hint = generation
+        now = time.monotonic()
+        due = max(now, (self.overview_reloaded_at or 0) + ROAD_EVENT_REFRESH_SECONDS)
+        if self.stale_recheck_at is None or due < self.stale_recheck_at:
+            self.stale_recheck_at = due
+            LOG.info("overview_newer_sector_layer city=%s north=%s recheck_in_s=%.2f",
+                     city.isoformat(), generation.isoformat(), due - now)
 
     def unread_candidate_has_priority(self, now, deadline):
         # Give a newly seen marker the next click. A continuously changing cluster must
