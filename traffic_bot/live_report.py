@@ -11,17 +11,13 @@ from hashlib import sha256
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
+from typing import NamedTuple
 
 from .delivery import event_card_minute, first_delivery_timing
 from .ui import KRASNODAR_TIME, parse_time
 
 
-VERDICTS = {
-    "within": "в пределах 60 с",
-    "over": "более 60 с",
-    "indeterminate": "порог пересекает диапазон",
-    "unknown": "нет данных для сравнения",
-}
+VERDICTS = {"within": "в срок", "over": "опоздание", "indeterminate": "недостаточно данных"}
 DEADLINES = (30, 60)
 DELIVERY_STATES = {
     "pending": "в очереди",
@@ -31,6 +27,12 @@ DELIVERY_STATES = {
 }
 PUBLIC_EVENT_ID = re.compile(r"u[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 DELIVERY_QUERY_BATCH = 500
+
+
+class Receipt(NamedTuple):
+    received_at: datetime | None
+    message_at: datetime | None
+    message_id: int | None
 
 
 def open_read_only(path):
@@ -77,7 +79,7 @@ def delivery_records(db, event_keys):
     if not {"event_key", "status"} <= columns:
         raise ValueError("В базе Telegram нет истории доставок.")
     optional = ("observed_only", "last_error", "sent_at", "telegram_message_at", "message_details_at",
-                "message_event_status")
+                "message_event_status", "message_id")
     fields = ", ".join(field if field in columns else "NULL" for field in optional)
     records = defaultdict(list)
     keys = tuple(event_keys)
@@ -100,9 +102,9 @@ def format_time(moment, report_day):
 def format_receipt(receipt, report_day):
     if receipt is None:
         return "—"
-    received_at, message_at = receipt
-    source = "Telegram" if message_at is not None else "локальная квитанция"
-    return f"{format_time(message_at or received_at, report_day)} ({source})"
+    source = "Telegram" if receipt.message_at is not None else "локальная квитанция"
+    number = f" №{receipt.message_id}" if receipt.message_id is not None else ""
+    return f"{format_time(receipt.message_at or receipt.received_at, report_day)} ({source}{number})"
 
 
 def report_event_id(key):
@@ -149,7 +151,8 @@ def event_report(events, deliveries, day):
         normal = Counter()
         receipts = []
         catchup = edits = 0
-        for status, observed_only, error, sent_at, message_at, details_at, message_state in deliveries.get(key, ()):
+        for row in deliveries.get(key, ()):
+            status, observed_only, error, sent_at, message_at, details_at, message_state, message_id = row
             catchup += bool(observed_only and status == "sent")
             edits += bool(details_at or message_state == "REMOVED")
             if observed_only:
@@ -158,13 +161,15 @@ def event_report(events, deliveries, day):
             if status == "sent":
                 received, message = parse_time(sent_at), parse_time(message_at)
                 if received is not None or message is not None:
-                    receipts.append((received, message))
-        receipts.sort(key=lambda receipt: (receipt[1] or receipt[0], receipt[0] or receipt[1]))
-        api_receipts = sorted(received for received, _ in receipts if received is not None)
-        timings = [first_delivery_timing(event, received or message, message) for received, message in receipts]
+                    number = message_id if type(message_id) is int and message_id > 0 else None
+                    receipts.append(Receipt(received, message, number))
+        receipts.sort(key=lambda r: (r.message_at or r.received_at, r.received_at or r.message_at))
+        api_receipts = sorted(r.received_at for r in receipts if r.received_at is not None)
+        timings = [first_delivery_timing(event, r.received_at or r.message_at, r.message_at) for r in receipts]
         api_timings = [first_delivery_timing(event, received, None) for received in api_receipts]
         assigned_count = normal.total()
-        publication_verdicts.update(delivery_deadlines(timings, assigned_count, publication=True))
+        publication = list(delivery_deadlines(timings, assigned_count, publication=True))
+        publication_verdicts.update(publication)
         api_verdicts.update(delivery_deadlines(api_timings, assigned_count, publication=False))
         if normal["sent"]:
             totals["sent"] += 1
@@ -177,10 +182,9 @@ def event_report(events, deliveries, day):
             card = parse_time(timing["card_minute"])
             delay_label = "до ответа API" if timing["endpoint"] == "api_response_received" else "до публикации"
             delay = f"{delay_label} {format_delay(timing)}"
-            verdict = timing["card_delay_60s"]
         else:
             card = event_card_minute(event)
-            delay, verdict = "—", "unknown"
+            delay = "—"
         state = ", ".join(f"{label} {normal[name]}" for name, label in DELIVERY_STATES.items() if normal[name])
         legacy = normal["sent"] - len(receipts)
         extra = [value for value in (state, f"без времени {legacy}" if legacy else "",
@@ -191,15 +195,19 @@ def event_report(events, deliveries, day):
         end = format_receipt(receipts[-1] if receipts else None, day)
         label_suffix = " известная квитанция" if len(receipts) < assigned_count else ""
         api = ""
-        if api_timings and (receipts[0][1] is not None or receipts[0][0] != api_receipts[0]):
+        if api_timings and (receipts[0].message_at is not None or receipts[0].received_at != api_receipts[0]):
             api = f" · первый ответ API {format_time(api_receipts[0], day)} · {format_delay(api_timings[0])}"
         if not normal:
             extra.insert(0, "без обычного задания")
         note = " · " + ", ".join(extra) if extra else ""
+        thresholds = "нет данных для сравнения"
+        if timings and card is not None:
+            thresholds = " · ".join(f"{limit} с — {VERDICTS[outcome]}" for limit, which, outcome in publication
+                                    if which == "first")
         lines.append(f"{index}. ДТП {report_event_id(key)} · учёт {format_time(first, day)} · карточка {card_label} · "
                      f"обычных {normal['sent']}/{assigned_count} · первая{label_suffix} {begin} · "
                      f"последняя{label_suffix} {end} · "
-                     f"{delay} · {VERDICTS[verdict]}{api}{note}")
+                     f"{delay} · пороги для первой публикации · {thresholds}{api}{note}")
         views = event.get("first_by_view") or {}
         if views:
             for name, label in (("city", "город"), ("north", "север"), ("detail", "крупный план")):

@@ -1561,12 +1561,7 @@ class YandexMapsSource:
             return current
 
         now = time.monotonic()
-        can_reopen = True
-        if self.early_overview_refresh:
-            # Keep taking overview frames while an optional reload waits for its turn.
-            can_reopen = (controller.adapter.action_ready(now)
-                          and (self.overview_reloaded_at is None
-                               or now - self.overview_reloaded_at >= ROAD_EVENT_REFRESH_SECONDS))
+        can_reopen = self.overview_reload_ready(now)
         recheck_at = self.overview_recheck_at()
         if (can_reopen and recheck_at is not None and now >= recheck_at and reuse_view
                 and not self.unread_candidate_has_priority(now, recheck_at, allow_background=True)):
@@ -1657,6 +1652,66 @@ class YandexMapsSource:
             controller.adapter.check_halted()
             controller.reload_required = True
 
+    def refresh_from_parked_overview(self, now):
+        controller = self.controller
+        card = self.parked_overview_card
+        if (card is None or not self.early_overview_refresh or not self.overview_reload_ready(now)
+                or controller.reload_required or self.first_city_read_waiting()
+                or self.overview_card_box is None
+                or controller.page is not card["page"] or controller.page.is_closed()):
+            return False
+        clean_overview = card["clean_overview"]
+        batch = self.road_event_batch
+        if batch is not None and batch != clean_overview["batch"]:
+            # A complete batch can bring new pixels even when its version is unchanged.
+            return False
+        sightings = self.overview_candidate_sightings | clean_overview["unread_sightings"]
+        for position, (fingerprint, _, seen_batch) in sightings.items():
+            if (position != card["position"] and position not in self.overview_attempt_times
+                    and seen_batch is not None and seen_batch[0] == self.road_event_required
+                    and self.overview_card_covers(position, radius=max(fingerprint[:2]) / 2 + 5)):
+                return False
+        recheck_at = self.overview_recheck_at()
+        layer_due = (recheck_at is not None and now >= recheck_at
+                     and (self.incomplete_recheck_at is not None or self.stale_generation is not None
+                          or self.overview_still_stagnant()))
+        removal_due = (self.incomplete_recheck_at is None and self.removal_recheck_at is not None
+                       and now >= self.removal_recheck_at)
+        if not (layer_due or removal_due):
+            return False
+        overview_url = clean_overview["url"]
+        target = urlsplit(overview_url)
+        page = controller.page
+        try:
+            current_url = page.url
+            current = urlsplit(current_url)
+            if (not is_krasnodar_traffic_page(target) or trfev_from_url(overview_url)
+                    or not is_krasnodar_traffic_page(current) or not card["trfev"]
+                    or trfev_from_url(current_url) != card["trfev"] or current_url != self.snapshot.camera["url"]
+                    or (target.netloc, target.path) != (current.netloc, current.path)
+                    or camera_from_url(overview_url) != self.snapshot.view
+                    or not controller.camera_matches(self.snapshot) or page.url != current_url):
+                return False
+        except PlaywrightError:
+            controller.adapter.check_halted()
+            return False
+        if self.road_event_required:
+            coverage = controller.adapter.road_event_tiles.inspect(self.road_event_required)
+            if (coverage.state == "complete" and coverage.version is not None and coverage.revision is not None
+                    and (self.road_event_required, coverage.revision) != clean_overview["batch"]):
+                return False
+        self.parked_overview_card = None
+        if layer_due:
+            self.schedule_overview_recheck(now)
+        try:
+            self.reload_overview_page(now, cooperative=True, coalesced=layer_due, overview_url=overview_url)
+            LOG.info("overview_card_closed_by_refresh layer_due=%s removal_due=%s", layer_due, removal_due)
+        except PlaywrightError as error:
+            controller.adapter.check_halted()
+            controller.reload_required = True
+            LOG.warning("overview_card_refresh_failed reason=%s", type(error).__name__)
+        return True
+
     def overview_card_covers(self, position, radius=18):
         overlay = self.overview_card_box
         if overlay is None:
@@ -1696,6 +1751,12 @@ class YandexMapsSource:
     def overview_recheck_due(self, now):
         deadline = self.overview_recheck_at()
         return deadline is not None and now >= deadline
+
+    def overview_reload_ready(self, now):
+        if not self.early_overview_refresh:
+            return True
+        return (self.controller.adapter.action_ready(now) and (self.overview_reloaded_at is None
+                or now - self.overview_reloaded_at >= ROAD_EVENT_REFRESH_SECONDS))
 
     def note_sector_generation(self, generation):
         city = self.road_event_generation
@@ -1788,11 +1849,15 @@ class YandexMapsSource:
         return (generation is not None and coverage.state == "complete"
                 and coverage.version == generation.strftime("%Y.%m.%d.%H.%M.%S"))
 
-    def reload_overview_page(self, now, *, cooperative=False, coalesced=False):
+    def reload_overview_page(self, now, *, cooperative=False, coalesced=False, overview_url=None):
         controller = self.controller
+        page = controller.page
         self.pending_overview_refresh_at = None
         try:
-            controller.adapter.navigate(controller.page, controller.page.reload)
+            if overview_url is None:
+                controller.adapter.navigate(page, page.reload)
+            else:
+                controller.adapter.navigate(page, page.goto, overview_url)
             if self.removal_recheck_at is not None and now >= self.removal_recheck_at:
                 # The same navigation also gives the pending removal series a fresh-layer attempt.
                 self.removal_rechecks += 1
@@ -1806,8 +1871,7 @@ class YandexMapsSource:
         finally:
             self.overview_reloaded_at = time.monotonic()
 
-    def recheck_stale_overview(self, previous, now):
-        controller = self.controller
+    def schedule_overview_recheck(self, now):
         if self.incomplete_recheck_at is not None:
             delay = self.incomplete_retry_delay
             self.incomplete_recheck_at = now + delay
@@ -1822,13 +1886,17 @@ class YandexMapsSource:
             self.stale_recheck_at = now + ROAD_EVENT_REFRESH_SECONDS
             LOG.info("overview_reopen_stagnant version=%s next_retry_seconds=%d",
                      self.overview_refresh_generation.isoformat(), ROAD_EVENT_REFRESH_SECONDS)
+
+    def recheck_stale_overview(self, previous, now):
+        controller = self.controller
+        self.schedule_overview_recheck(now)
         try:
             self.reload_overview_page(now, cooperative=self.early_overview_refresh, coalesced=True)
         except PlaywrightError as error:
             controller.adapter.check_halted()
             reason = type(error).__name__
             LOG.warning("overview_reopen_stale_failed reason=%s", reason)
-            return replace(previous, available=False, source_state="error", error=reason)
+            return ViewSnapshot(False, error=reason, source_state="error", data_freshness="unverified")
         # A reload alone does not establish freshness. Inspect all tiles of the verified view again.
         return controller.capture(previous.view, self.timings, current_view=True)
 
@@ -2269,7 +2337,8 @@ class YandexMapsSource:
                             break
                 selected = switch_to
                 if ready and not selected:
-                    self.clear_parked_overview_card()
+                    if not (refresh_due and self.refresh_from_parked_overview(now)):
+                        self.clear_parked_overview_card()
             else:
                 sector_turn = self.sector_before_city is not None and self.sector_before_city(now)
                 candidate = selected[0] if selected else None
@@ -2428,9 +2497,16 @@ class YandexMapsSource:
                 ))
                 if reply.get("kept_open") or reply.get("cleanup_pending"):
                     switches = 0 if previous_reply is None else previous_reply["switches"] + 1
+                    clean_overview = (previous_reply["clean_overview"] if previous_reply is not None else {
+                        "url": overview.camera["url"], "batch": self.road_event_batch,
+                        "unread_sightings": {
+                            pos: sighting for pos, sighting in self.overview_candidate_sightings.items()
+                            if pos not in self.overview_attempt_times and sighting[2] == self.road_event_batch
+                        },
+                    })
                     self.parked_overview_card = {**reply, "overview": overview,
                                                  "position": position, "page": self.controller.page,
-                                                 "switches": switches}
+                                                 "switches": switches, "clean_overview": clean_overview}
                 else:
                     self.parked_overview_card = None
                 if previous_reply is not None:
