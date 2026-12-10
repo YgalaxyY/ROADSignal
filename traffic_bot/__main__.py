@@ -247,7 +247,9 @@ def main():
         with polling_lock(bot_id), ExitStack() as cleanup:
             if args.owner_only or managed_live:
                 db_path.parent.mkdir(parents=True, exist_ok=True)
-                log = RotatingFileHandler(db_path.with_suffix(".log"), maxBytes=1024 * 1024, backupCount=2, encoding="utf-8")
+                # Keep the morning's frames and Telegram receipts available for a same-day incident review.
+                log = RotatingFileHandler(db_path.with_suffix(".log"), maxBytes=4 * 1024 * 1024,
+                                          backupCount=11, encoding="utf-8")
                 log.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
                 logging.getLogger().addHandler(log)
                 cleanup.callback(log.close)

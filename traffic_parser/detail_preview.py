@@ -17,7 +17,7 @@ from experiments.traffic_canvas.core import SourceHalted
 from experiments.traffic_canvas.coverage import Bounds, project, unproject
 from experiments.traffic_canvas.probe import ACCIDENT_TITLES, BALLOON, FIELD, Coordinates, Location, decode_image, trfev_from_url
 
-from .geo import verified_overview_location
+from .geo import distance_m, verified_overview_location
 from .live_profile import REGIONAL_MAP_HOST, Camera, is_krasnodar_traffic_page
 from .road_event_tiles import tiles_covering
 from .yandex import (
@@ -30,6 +30,7 @@ LOG = logging.getLogger(__name__)
 MAX_STEP_MS = 850
 MAX_SETUP_SECONDS = 25
 MAX_JOB_SECONDS = 20
+PHOTO_JOB_SECONDS = 40
 ANCHOR_EDGE_CSS = 28
 ANCHOR_MATCH_CSS = 22
 LOCAL_TILE_RADIUS_M = 65
@@ -43,6 +44,7 @@ class DetailStep:
     state: str
     preview: bytes | None = None
     location: Location | None = None
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -99,7 +101,7 @@ def _required_tiles(geometry, camera):
     lat_margin = LOCAL_TILE_RADIUS_M / 110_000
     lon_margin = lat_margin / math.cos(math.radians(latitude))
     return tiles_covering(Bounds(longitude - lon_margin, latitude - lat_margin,
-                                  longitude + lon_margin, latitude + lat_margin), int(camera.zoom))
+                                  longitude + lon_margin, latitude + lat_margin), round(camera.zoom))
 
 
 def _same_card_details(target, current):
@@ -123,8 +125,10 @@ def _same_card_details(target, current):
 
 _CARD_VIEW = r"""({mapSelector, cardSelector, field, readySelector, layerSelector,
                   flatSelector, titles, regional, edge, expected}) => {
+    const visibility = document.visibilityState;
+    const issue = name => ({issue: name, visibility});
     const ids = new URL(location.href).searchParams.getAll('trfev');
-    if (ids.length !== 1 || ids[0] !== expected) return null;
+    if (ids.length !== 1 || ids[0] !== expected) return issue('public_id');
     const visible = el => {
         const r = el.getBoundingClientRect();
         const style = getComputedStyle(el);
@@ -133,17 +137,20 @@ _CARD_VIEW = r"""({mapSelector, cardSelector, field, readySelector, layerSelecto
     const visibleMatches = selector => [...document.querySelectorAll(selector)].filter(visible);
     const maps = visibleMatches(mapSelector);
     const cards = visibleMatches(cardSelector);
-    if (maps.length !== 1 || cards.length !== 1 || visibleMatches(readySelector).length !== 1) return null;
+    if (maps.length !== 1 || visibleMatches(readySelector).length !== 1) return issue('map_not_ready');
+    if (cards.length !== 1) return issue('card_not_visible');
     const checked = visibleMatches('[role="checkbox"][aria-checked="true"]').filter(el =>
         /^(Дорожные события|Road events|Traffic alerts|Yol uyarıları)$/i.test(el.textContent.trim()));
-    if (checked.length !== 1 && (!layerSelector || visibleMatches(layerSelector).length !== 1)) return null;
+    if (checked.length !== 1 && (!layerSelector || visibleMatches(layerSelector).length !== 1))
+        return issue('traffic_layer_control');
     if (visibleMatches(flatSelector).length !== 1 && (!regional ||
-        visibleMatches('.map-tilt-rotate-control__tilt').length)) return null;
+        visibleMatches('.map-tilt-rotate-control__tilt').length)) return issue('map_not_flat');
     const card = cards[0];
     const text = suffix => card.querySelector(field + suffix)?.innerText.trim().replace(/\s+/g, ' ') || null;
     const title = text('title');
     const description = text('description'), shownTime = text('time'), address = text('address');
-    if (!titles.includes(title?.toLowerCase()) || !(description || shownTime || address)) return null;
+    if (!titles.includes(title?.toLowerCase()) || !(description || shownTime || address))
+        return issue('accident_fields_missing');
     const map = maps[0];
     const b = map.getBoundingClientRect();
     const c = card.getBoundingClientRect();
@@ -152,12 +159,13 @@ _CARD_VIEW = r"""({mapSelector, cardSelector, field, readySelector, layerSelecto
     if (b.left < -0.5 || b.top < -0.5 || b.right > innerWidth + 0.5 || b.bottom > innerHeight + 0.5 ||
         c.left < b.left || c.right > b.right || c.top < b.top || c.bottom > b.bottom - edge ||
         anchorX <= b.left + edge || anchorX >= b.right - edge ||
-        !map.contains(document.elementFromPoint(anchorX, anchorY + 4))) return null;
+        !map.contains(document.elementFromPoint(anchorX, anchorY + 4))) return issue('card_outside_map');
     return {width: b.width, height: b.height, left: b.left, top: b.top,
             anchorX: anchorX - b.left, anchorY: anchorY - b.top,
             cardLeft: c.left - b.left, cardTop: c.top - b.top, cardWidth: c.width, cardHeight: c.height,
             card: {title, description, shown_time: shownTime, address},
-            href: location.href, viewportWidth: innerWidth, viewportHeight: innerHeight, dpr: devicePixelRatio};
+            href: location.href, viewportWidth: innerWidth, viewportHeight: innerHeight,
+            dpr: devicePixelRatio, visibility};
 }"""
 
 
@@ -170,32 +178,51 @@ def matches_dpr(actual, expected):
     return math.isclose(actual, expected, rel_tol=0, abs_tol=0.000001)
 
 
-def read_card_geometry(adapter, page, camera, identifier, deadline, *, poll=True):
+def read_card_geometry(adapter, page, camera, identifier, deadline, *, poll=True, probe=None):
     adapter.check_access(page)
     location = urlsplit(page.url)
-    if (not is_krasnodar_traffic_page(location) or trfev_from_url(page.url) != identifier
-            or not matches_camera(camera_from_url(page.url), camera)):
+    if not is_krasnodar_traffic_page(location):
+        if probe is not None:
+            probe["issue"] = "public_map_route"
+        return None
+    if not matches_camera(camera_from_url(page.url), camera):
+        if probe is not None:
+            probe["issue"] = "camera_changed"
         return None
     profile = adapter.profile
     selector = profile.layer_enabled_selector
     timeout = _remaining_ms(deadline)
+    args = {
+        "mapSelector": profile.map_selector, "cardSelector": BALLOON.removesuffix(":visible"),
+        "field": FIELD, "readySelector": profile.ready_selector,
+        "layerSelector": selector if selector and ":" not in selector else None,
+        "flatSelector": profile.flat_selector, "titles": sorted(ACCIDENT_TITLES),
+        "regional": (location.hostname == REGIONAL_MAP_HOST and not profile.calibrations
+                     and profile.verified_window is None), "edge": ANCHOR_EDGE_CSS, "expected": identifier,
+    }
     try:
-        result = page.wait_for_function(_CARD_VIEW, arg={
-            "mapSelector": profile.map_selector, "cardSelector": BALLOON.removesuffix(":visible"),
-            "field": FIELD, "readySelector": profile.ready_selector,
-            "layerSelector": selector if selector and ":" not in selector else None,
-            "flatSelector": profile.flat_selector, "titles": sorted(ACCIDENT_TITLES),
-            "regional": (location.hostname == REGIONAL_MAP_HOST and not profile.calibrations
-                         and profile.verified_window is None), "edge": ANCHOR_EDGE_CSS, "expected": identifier,
-        }, polling=50, timeout=timeout if poll else min(timeout, 50))
+        if poll:
+            result = page.wait_for_function(
+                f"arg => {{const view = ({_CARD_VIEW})(arg); return !view.issue && view;}}",
+                arg=args, polling=50, timeout=timeout,
+            )
+            try:
+                geometry = result.json_value()
+            finally:
+                with suppress(PlaywrightError):
+                    result.dispose()
+        else:
+            geometry = page.locator("body").evaluate(f"(_, arg) => ({_CARD_VIEW})(arg)", args,
+                                                     timeout=min(timeout, 50))
     except PlaywrightTimeout:
         adapter.check_halted()
+        if probe is not None:
+            probe["issue"] = "dom_timeout"
         return None
-    try:
-        geometry = result.json_value()
-    finally:
-        with suppress(PlaywrightError):
-            result.dispose()
+    if probe is not None:
+        probe.update({key: geometry.get(key) for key in ("issue", "visibility", "viewportWidth", "viewportHeight", "dpr")})
+    if geometry.get("issue"):
+        return None
     if (not is_krasnodar_traffic_page(urlsplit(geometry["href"]))
             or not matches_camera(camera_from_url(geometry["href"]), camera)):
         return None
@@ -213,10 +240,11 @@ def capture_card_png(page, region, deadline, *, clip=None):
 class BackgroundMapPage:
     """Own one registered public-map slot without selecting it in the browser."""
 
-    def __init__(self, controller, *, slot="detail"):
+    def __init__(self, controller, *, slot="detail", separate_window=False):
         self.controller = controller
         self.adapter = controller.adapter
         self.slot = slot
+        self.separate_window = separate_window
         self.page = None
         self.region = None
         self.session = None
@@ -256,8 +284,8 @@ class BackgroundMapPage:
         self.existing_pages = tuple(context.pages)
         self.session = context.browser.new_browser_cdp_session()
         options = {"url": "about:blank", "browserContextId": context_id, "background": True}
-        if self.slot == "sector":
-            # Keep two active map surfaces. The sector needs its own 900px viewport while the city stays at 720px.
+        if self.slot == "sector" or self.separate_window:
+            # Separate windows keep their own map surfaces active in the shared browser.
             options.update(newWindow=True, background=False)
         self.target_id = self.session.send("Target.createTarget", options)["targetId"]
         return True
@@ -281,7 +309,7 @@ class DetailPreviewStepper(BackgroundMapPage):
     """Advance one secondary-page step on the same thread that owns the primary parser."""
 
     def __init__(self, source, neighbor_reader=None, *, location_only=False):
-        super().__init__(source.controller)
+        super().__init__(source.controller, separate_window=not location_only)
         self.source = source
         self.neighbor_reader = neighbor_reader
         self.location_only = location_only
@@ -290,6 +318,25 @@ class DetailPreviewStepper(BackgroundMapPage):
         self.target = None
         self.started_at = None
         self.navigated_at = None
+        self._reset_capture()
+
+    def _reset_capture(self):
+        self.projection = None
+        self.confirmed_location = None
+        self.location_sampled = False
+        self.passive_steps = 0
+        self.last_wait = None
+        self.probe = {}
+        self.layer_probe = None
+        self.camera_shift = None
+        self.actual_zoom = None
+        self.attempt = None
+        self.viewport_prepared = False
+
+    @property
+    def navigation_prepared(self):
+        return (self.viewport_prepared and self.page is not None and not self.page.is_closed()
+                and self.page.url == "about:blank" and self.navigated_at is None and not self._expired())
 
     def close(self):
         if self.neighbor_reader is not None:
@@ -298,91 +345,174 @@ class DetailPreviewStepper(BackgroundMapPage):
         self.target = self.started_at = self.navigated_at = None
         self.generation_floor = None
         self.neighbor_pending = False
+        self._reset_capture()
 
-    def _fresh_tiles(self, geometry):
-        required = _required_tiles(geometry, self.target.camera)
+    def _fresh_tiles(self, geometry, camera):
+        required = _required_tiles(geometry, camera)
         coverage = self.adapter.detail_road_event_tiles.inspect(required)
+        self.layer_probe = (coverage.state, coverage.loaded, coverage.required, coverage.version)
         if (coverage.state != "complete" or coverage.version is None or coverage.revision is None
                 or coverage.finished_at is None):
+            self.last_wait = f"tiles_{coverage.state}"
             return None
         loaded_at = datetime.strptime(coverage.version, "%Y.%m.%d.%H.%M.%S").replace(tzinfo=timezone.utc)
-        if ((self.source.road_event_generation is not None and loaded_at < self.source.road_event_generation)
-                or (self.generation_floor is not None and loaded_at < self.generation_floor)
-                or not timedelta() <= datetime.now(timezone.utc) - loaded_at <= ROAD_EVENT_MAX_AGE
-                or time.monotonic() - coverage.finished_at < ROAD_EVENT_RENDER_SETTLE_SECONDS):
+        if not timedelta() <= datetime.now(timezone.utc) - loaded_at <= ROAD_EVENT_MAX_AGE:
+            self.last_wait = "tiles_stale"
+            return None
+        city_generation = self.source.road_event_generation if self.location_only else None
+        if ((self.generation_floor is not None and loaded_at < self.generation_floor)
+                or (city_generation is not None and loaded_at < city_generation)):
+            self.last_wait = "tiles_before_confirmed_view"
+            return None
+        if time.monotonic() - coverage.finished_at < ROAD_EVENT_RENDER_SETTLE_SECONDS:
+            self.last_wait = "tiles_settling"
             return None
         return coverage.revision
 
-    def _capture(self, deadline, stop_event):
-        target = self.target
-        geometry = read_card_geometry(self.adapter, self.page, target.camera, target.identifier, deadline, poll=False)
-        if geometry is None or time.monotonic() >= deadline or not _same_card_details(target, geometry["card"]):
-            return DetailStep("waiting")
-        revision = self._fresh_tiles(geometry)
-        if revision is None:
-            return DetailStep("waiting")
-        clip = None
+    def _wait(self, reason):
+        self.last_wait = reason or self.last_wait
+        return DetailStep("waiting", reason=self.last_wait)
+
+    def _actual_camera(self):
+        expected = self.target.camera
+        current = camera_from_url(self.page.url)
+        self.actual_zoom = current.zoom if current is not None else None
+        if current is None or abs(current.zoom - expected.zoom) > 0.02:
+            return None
+        shift = distance_m((expected.latitude, expected.longitude), (current.latitude, current.longitude))
+        self.camera_shift = round(shift, 2)
         if self.location_only:
-            primary = self.source.snapshot
-            expected = primary.camera if primary is not None else None
-            box = {"width": geometry["width"], "height": geometry["height"],
-                   "x": geometry["left"], "y": geometry["top"]}
-            if (not expected or not expected.get("overview_projection_verified")
-                    or not matches_dpr(geometry["dpr"], expected["device_pixel_ratio"])
-                    or not matches_css_box(box, expected["capture_box_css"])
-                    or {"width": geometry["viewportWidth"], "height": geometry["viewportHeight"]} != expected["viewport"]):
-                return DetailStep("waiting")
+            return current if matches_camera(current, expected) else None
+        target_radius = max(DETAIL_PROJECTION_MARGIN_M, self.target.location.accuracy_m or 0)
+        return current if shift <= target_radius else None
+
+    def _projection_matches(self, geometry):
+        expected = self.projection
+        if self.location_only and self.source.snapshot is not None:
+            expected = self.source.snapshot.camera
+        if not expected or not expected.get("overview_projection_verified"):
+            return False
+        box = {"width": geometry["width"], "height": geometry["height"],
+               "x": geometry["left"], "y": geometry["top"]}
+        return (matches_dpr(geometry["dpr"], expected["device_pixel_ratio"])
+                and matches_css_box(box, expected["capture_box_css"])
+                and {"width": geometry["viewportWidth"], "height": geometry["viewportHeight"]} == expected["viewport"])
+
+    def _matched_hit(self, png, geometry, clip):
+        detector = self.source.detail_detector
+        if detector is None:
+            return None
+        image = decode_image(png)
+        expected = clip or geometry
+        if abs(image.shape[0] - expected["height"]) > 1 or abs(image.shape[1] - expected["width"]) > 1:
+            return None
+        anchor_x, anchor_y = geometry["anchorX"], geometry["anchorY"]
+        radius = 2 * ANCHOR_MATCH_CSS
+        left, top = max(0, int(anchor_x) - radius), max(0, int(anchor_y) - radius)
+        region = image if clip is not None else image[top:int(anchor_y) + radius + 1, left:int(anchor_x) + radius + 1]
+        hits = [hit for hit in detector(region)
+                if math.hypot(hit.x + left - anchor_x, hit.y + top - anchor_y) <= ANCHOR_MATCH_CSS]
+        return replace(hits[0], x=hits[0].x + left, y=hits[0].y + top) if len(hits) == 1 else None
+
+    def _pin_location(self, geometry, camera, hit):
+        offset = math.hypot(hit.x - geometry["width"] / 2, hit.y - geometry["height"] / 2)
+        if offset <= CENTER_TOLERANCE_CSS:
+            tip_offset = math.hypot(geometry["anchorX"] - geometry["width"] / 2,
+                                    geometry["anchorY"] - geometry["height"] / 2)
+            location = self.source.centered_location(camera, max(offset, tip_offset), None)
+        else:
+            x, y = project(camera.longitude, camera.latitude)
+            scale = 2 ** (camera.zoom - 15)
+            coords = unproject(x + (hit.x - geometry["width"] / 2) / scale,
+                               y + (hit.y - geometry["height"] / 2) / scale)
+            pin = Camera(coords["latitude"], coords["longitude"], camera.zoom)
+            place = self.source.centered_location(pin, 0, None)
+            location = replace(place, method="map_detail_projection", accuracy_m=DETAIL_PROJECTION_MARGIN_M)
+        previous = self.target.location.coordinates
+        refined = location.coordinates
+        radius = max(DETAIL_PROJECTION_MARGIN_M, self.target.location.accuracy_m or 0)
+        if distance_m((previous.latitude, previous.longitude), (refined.latitude, refined.longitude)) > radius:
+            return None
+        return replace(location, address=geometry["card"]["address"] or location.address)
+
+    def _publish_location(self, location, on_location):
+        if location is not None and location != self.confirmed_location and on_location is not None:
+            if on_location(location):
+                self.confirmed_location = location
+
+    def _capture(self, deadline, stop_event, on_location):
+        target = self.target
+        self.passive_steps += 1
+        self.last_wait = None
+        camera = self._actual_camera()
+        if camera is None:
+            return self._wait("camera_outside_target")
+        geometry = read_card_geometry(self.adapter, self.page, camera, target.identifier, deadline,
+                                      poll=False, probe=self.probe)
+        if geometry is None:
+            return self._wait(self.probe.get("issue") or "card_window")
+        if time.monotonic() >= deadline:
+            return self._wait("budget_before_capture")
+        if not _same_card_details(target, geometry["card"]):
+            return self._wait("card_fields_changed")
+        revision = self._fresh_tiles(geometry, camera)
+        if revision is None:
+            return self._wait(None)
+        projection = self._projection_matches(geometry)
+        if self.location_only and not projection:
+            return self._wait("projection_geometry")
+        location_probe = (self.location_only or (projection and target.coarse and not self.location_sampled
+                                                  and self.source.detail_detector is not None))
+        clip = None
+        if location_probe:
             radius = 2 * ANCHOR_MATCH_CSS
             left, top = max(0, int(geometry["anchorX"]) - radius), max(0, int(geometry["anchorY"]) - radius)
-            clip = {"x": box["x"] + left, "y": box["y"] + top,
-                    "width": min(box["width"], int(geometry["anchorX"]) + radius + 1) - left,
-                    "height": min(box["height"], int(geometry["anchorY"]) + radius + 1) - top}
-        png = capture_card_png(self.page, self.region, deadline, clip=clip)
-        if time.monotonic() >= deadline or read_card_geometry(
-            self.adapter, self.page, target.camera, target.identifier, deadline, poll=False,
-        ) != geometry or self._fresh_tiles(geometry) != revision:
-            return DetailStep("waiting")
+            clip = {"x": geometry["left"] + left, "y": geometry["top"] + top,
+                    "width": min(geometry["width"], int(geometry["anchorX"]) + radius + 1) - left,
+                    "height": min(geometry["height"], int(geometry["anchorY"]) + radius + 1) - top}
+        address = geometry["card"]["address"]
+        if address and not target.location.address and not self.location_only:
+            if (read_card_geometry(self.adapter, self.page, camera, target.identifier, deadline, poll=False) == geometry
+                    and self._fresh_tiles(geometry, camera) == revision
+                    and (stop_event is None or not stop_event.is_set())):
+                self.adapter.check_halted()
+                self._publish_location(replace(target.location, address=address), on_location)
+        try:
+            png = capture_card_png(self.page, self.region, deadline, clip=clip)
+        except PlaywrightTimeout:
+            self.adapter.check_halted()
+            if location_probe and not self.location_only:
+                self.location_sampled = True
+            return self._wait("screenshot_timeout")
+        if time.monotonic() >= deadline:
+            return self._wait("budget_after_capture")
+        if read_card_geometry(self.adapter, self.page, camera, target.identifier, deadline, poll=False) != geometry:
+            return self._wait("card_changed_during_capture")
+        if self._fresh_tiles(geometry, camera) != revision:
+            return self._wait(self.last_wait or "tiles_changed_during_capture")
         if stop_event is not None and stop_event.is_set():
-            return DetailStep("failed")
-        hit = None
-        if (target.coarse or self.location_only) and self.source.detail_detector is not None:
-            image = decode_image(png)
-            anchor_x, anchor_y = geometry["anchorX"], geometry["anchorY"]
-            buffer = ANCHOR_MATCH_CSS * 2
-            left, top = max(0, int(anchor_x) - buffer), max(0, int(anchor_y) - buffer)
-            region = image if clip is not None else image[top:int(anchor_y) + buffer + 1, left:int(anchor_x) + buffer + 1]
-            hits = self.source.detail_detector(region)
-            near = [hit for hit in hits if math.hypot(hit.x + left - anchor_x, hit.y + top - anchor_y)
-                    <= ANCHOR_MATCH_CSS]
-            if len(near) == 1:
-                hit = replace(near[0], x=near[0].x + left, y=near[0].y + top)
+            return DetailStep("failed", reason="stopped")
+        hit = self._matched_hit(png, geometry, clip) if target.coarse or self.location_only else None
+        location = self._pin_location(geometry, camera, hit) if hit is not None and projection else None
         if self.location_only:
-            if hit is None:
-                return DetailStep("waiting")
-            offset = math.hypot(hit.x - geometry["width"] / 2, hit.y - geometry["height"] / 2)
-            camera = target.camera
-            if offset <= CENTER_TOLERANCE_CSS:
-                tip_offset = math.hypot(geometry["anchorX"] - geometry["width"] / 2,
-                                        geometry["anchorY"] - geometry["height"] / 2)
-                location = self.source.centered_location(camera, max(offset, tip_offset), None)
-            else:
-                x, y = project(camera.longitude, camera.latitude)
-                scale = 2 ** (camera.zoom - 15)
-                coords = unproject(x + (hit.x - geometry["width"] / 2) / scale,
-                                   y + (hit.y - geometry["height"] / 2) / scale)
-                location = Location(None, Coordinates(**coords), "map_detail_projection", "approximate",
-                                    DETAIL_PROJECTION_MARGIN_M)
+            if location is None:
+                return self._wait("selected_marker_unverified")
             self.adapter.check_access(self.page)
-            if self._fresh_tiles(geometry) != revision or (stop_event is not None and stop_event.is_set()):
-                return DetailStep("waiting")
+            if self._fresh_tiles(geometry, camera) != revision or (stop_event is not None and stop_event.is_set()):
+                return self._wait("location_changed_during_capture")
             return DetailStep("done", location=location)
+        self.adapter.check_halted()
+        self._publish_location(location, on_location)
+        if location_probe:
+            self.location_sampled = True
+            return self._wait("photo_after_location_check")
         preview = encode_map_preview(png, hit)
         if preview is None:
-            return DetailStep("failed")
+            return DetailStep("failed", reason="jpeg_encoding")
         if self.neighbor_reader is not None and time.monotonic() < deadline:
             try:
                 self.neighbor_pending = self.neighbor_reader.offer(
-                    page=self.page, region=self.region, camera=target.camera, parent_id=target.identifier,
+                    page=self.page, region=self.region, camera=camera, parent_id=target.identifier,
                     parent_card=geometry["card"], geometry=geometry, png=png,
                 )
             except (PlaywrightError, KeyError, TypeError, ValueError, cv.error) as error:
@@ -393,7 +523,7 @@ class DetailPreviewStepper(BackgroundMapPage):
             return DetailStep("failed")
         LOG.info("background_marker_preview_ready trfev=%s zoom=%g proof=%s", target.identifier,
                  target.camera.zoom, "public_card_and_marker" if hit is not None else "public_card")
-        return DetailStep("done", preview, target.location)
+        return DetailStep("done", preview, self.confirmed_location or target.location)
 
     def step_neighbor(self, *, allow_action, budget_ms=MAX_STEP_MS, stop_event=None):
         if not self.neighbor_pending:
@@ -419,13 +549,18 @@ class DetailPreviewStepper(BackgroundMapPage):
             self.close()
         return DetailStep(state)
 
-    def step(self, event, *, allow_action, begin_attempt, budget_ms=MAX_STEP_MS, stop_event=None):
+    def step(self, event, *, allow_action, begin_attempt, allow_setup=None, allow_capture=None, on_location=None,
+             budget_ms=MAX_STEP_MS, stop_event=None):
         """Return waiting without consuming an action, or finish and release the detail page."""
         if self.neighbor_pending:
             self.close()
         if budget_ms <= 0:
             return DetailStep("waiting")
         deadline = time.monotonic() + min(MAX_STEP_MS, budget_ms) / 1_000
+        if allow_capture is None:
+            allow_capture = allow_action
+        if allow_setup is None:
+            allow_setup = allow_action
         try:
             self.adapter.check_halted()
             if self.location_only:
@@ -434,37 +569,67 @@ class DetailPreviewStepper(BackgroundMapPage):
                     raise ValueError("Нет часового пояса поколения слоя секторной отметки.")
             stopped = stop_event is not None and stop_event.is_set()
             if stopped or (event.get("event_status") or event.get("status")) == "REMOVED":
-                result = DetailStep("failed")
+                result = DetailStep("failed", reason="stopped_or_removed")
             elif self.target is None:
-                if not allow_action:
-                    return DetailStep("waiting")
+                if not allow_setup:
+                    return self._wait("action_deferred")
                 self.target = _target(event)
                 self.started_at = time.monotonic()
-                result = (DetailStep("waiting") if self.target is not None and self.open()
-                          else DetailStep("failed"))
-            elif event["trfev"] != self.target.identifier or self._expired():
-                result = DetailStep("failed")
+                if self.source.snapshot is not None:
+                    self.projection = self.source.snapshot.camera
+                result = (self._wait("page_attach") if self.target is not None and self.open()
+                          else DetailStep("failed", reason="target_or_page"))
+            elif event["trfev"] != self.target.identifier:
+                result = DetailStep("failed", reason="target_changed")
+            elif self._expired():
+                result = DetailStep("failed", reason=f"timeout:{self.last_wait or 'unknown'}")
             elif self.page is None:
                 self.attach()
-                result = DetailStep("waiting")
+                result = self._wait("page_attach")
             elif self.page.is_closed():
-                result = DetailStep("failed")
+                result = DetailStep("failed", reason="page_closed")
             elif self.navigated_at is None:
-                result = DetailStep("waiting")
+                result = self._wait("navigation_slot")
+                if not self.location_only and allow_setup:
+                    snapshot = self.source.snapshot
+                    if snapshot is not None and snapshot.camera and snapshot.camera.get("overview_projection_verified"):
+                        self.projection = snapshot.camera
+                    viewport = self.projection.get("viewport") if self.projection else None
+                    if viewport and self.page.viewport_size != viewport and self.page.url == "about:blank":
+                        self.page.set_viewport_size(viewport)
+                        if time.monotonic() >= deadline:
+                            return self._wait("viewport_setup_budget")
+                    self.viewport_prepared = True
                 if allow_action and self.adapter.action_ready(time.monotonic()):
-                    if not begin_attempt():
-                        result = DetailStep("failed")
+                    if not self.location_only:
+                        self.generation_floor = self.source.road_event_generation
+                        observed = event.get("road_event_generation")
+                        if isinstance(observed, str):
+                            with suppress(ValueError):
+                                observed = datetime.fromisoformat(observed)
+                                if observed.utcoffset() is not None:
+                                    self.generation_floor = (max(observed, self.generation_floor)
+                                                             if self.generation_floor else observed)
+                    token = begin_attempt()
+                    if not token:
+                        result = DetailStep("failed", reason="attempt_ineligible")
                     else:
+                        self.attempt = token if type(token) is int else None
                         self.navigated_at = time.monotonic()
+                        self.last_wait = "navigation_commit"
+                        LOG.info("background_marker_navigation trfev=%s attempt=%s zoom=%g separate_window=%s",
+                                 self.target.identifier, self.attempt, self.target.camera.zoom, self.separate_window)
                         response = self.adapter.perform_action(self.page, self.page.goto, self.target.url,
                                                                wait_until="commit", timeout=_remaining_ms(deadline))
                         self.adapter.check_halted()
                         if response is not None and response.status >= 400:
-                            result = DetailStep("failed")
-            elif allow_action and self.page.url != "about:blank":
-                result = self._capture(deadline, stop_event)
+                            result = DetailStep("failed", reason=f"http_{response.status}")
+            elif self.page.url == "about:blank":
+                result = self._wait("navigation_commit")
+            elif allow_capture:
+                result = self._capture(deadline, stop_event, on_location)
             else:
-                result = DetailStep("waiting")
+                result = self._wait("capture_deferred")
         except SourceHalted:
             self.close()
             raise
@@ -472,13 +637,19 @@ class DetailPreviewStepper(BackgroundMapPage):
             if self.adapter.blocked:
                 self.close()
             self.adapter.check_halted()
-            result = DetailStep("waiting")
+            result = self._wait("navigation_commit")
         except (PlaywrightError, KeyError, TypeError, ValueError, cv.error) as error:
             if self.adapter.blocked:
                 self.close()
             self.adapter.check_halted()
-            LOG.info("background_marker_preview_unavailable error=%s", type(error).__name__)
-            result = DetailStep("failed")
+            result = DetailStep("failed", reason=f"error:{type(error).__name__}")
+        if result.state != "waiting" and self.started_at is not None:
+            LOG.info("background_marker_attempt_end trfev=%s attempt=%s status=%s reason=%s elapsed_s=%.2f "
+                     "passive_steps=%d visibility=%s window=%sx%s dpr=%s layer=%s zoom=%s camera_shift_m=%s expected_version=%s",
+                     event["trfev"], self.attempt, result.state, result.reason or self.last_wait,
+                     time.monotonic() - (self.navigated_at or self.started_at), self.passive_steps,
+                     self.probe.get("visibility"), self.probe.get("viewportWidth"), self.probe.get("viewportHeight"),
+                     self.probe.get("dpr"), self.layer_probe, self.actual_zoom, self.camera_shift, self.generation_floor)
         if result.state != "waiting" and (result.state != "done" or not (self.neighbor_pending or self.location_only)):
             self.close()
         return result
@@ -494,5 +665,5 @@ class DetailPreviewStepper(BackgroundMapPage):
     def _expired(self):
         now = time.monotonic()
         if self.navigated_at is None:
-            return now - self.started_at >= MAX_SETUP_SECONDS
-        return now - self.navigated_at >= MAX_JOB_SECONDS
+            return now - self.started_at >= (MAX_SETUP_SECONDS if self.location_only else PHOTO_JOB_SECONDS)
+        return now - self.navigated_at >= (MAX_JOB_SECONDS if self.location_only else PHOTO_JOB_SECONDS)

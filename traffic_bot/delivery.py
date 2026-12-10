@@ -27,7 +27,8 @@ from traffic_parser.live_profile import is_krasnodar_traffic_page
 from traffic_parser.sources import RecordedSource
 
 from .storage import TelegramStore, is_live_alert, is_publication_alert
-from .ui import EVENT_TITLES, KRASNODAR_TIME, display_observed_duration, display_time, field, parse_time, short_text
+from .ui import (EVENT_TITLES, KRASNODAR_TIME, display_observed_duration, display_time, event_coordinates,
+                 event_place, field, message_place_key, parse_time, short_text)
 
 
 LOG = logging.getLogger(__name__)
@@ -50,17 +51,6 @@ def run_engineering_replay(store: TelegramStore) -> dict:
              result["cycles"], result["new"], result["duplicates"], result["unavailable"],
              result["read_errors"], result["stop_reason"])
     return result
-
-
-def event_coordinates(event: dict) -> dict | None:
-    location = event.get("location") or {}
-    card = event.get("card") or {}
-    point = location.get("coordinates") or card.get("coordinates") or {}
-    latitude, longitude = point.get("latitude"), point.get("longitude")
-    if (type(latitude) in (int, float) and type(longitude) in (int, float)
-            and -90 <= latitude <= 90 and -180 <= longitude <= 180):
-        return point
-    return None
 
 
 def alert_overview_location(event: dict) -> dict | None:
@@ -105,20 +95,6 @@ def notification_map_url(event: dict) -> str | None:
         query.extend([("ll", lon_lat), ("z", str(zoom))])
         return url._replace(query=urlencode(query)).geturl()
     return "https://yandex.ru/maps/?" + urlencode({"ll": lon_lat, "pt": lon_lat, "z": 17})
-
-
-def event_place(event: dict) -> str:
-    card = event.get("card") or {}
-    location = event.get("location") or {}
-    address = short_text(location.get("address"), 300) or short_text(card.get("address"), 300)
-    place = address
-    if not address and (point := event_coordinates(event)):
-        place = f"{point['latitude']:.6f}, {point['longitude']:.6f}"
-        if location.get("accuracy") == "unknown":
-            place += " (точность неизвестна)"
-    if place and location.get("accuracy") == "approximate":
-        place += " (приблизительно)"
-    return place
 
 
 def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, InlineKeyboardMarkup | None]:
@@ -494,6 +470,7 @@ class Delivery:
                         first_sent_at = self.store.finish_attempt(event_key, chat_id, None, message_id=message_id,
                                                                   message_kind=kind, event_status="ACTIVE",
                                                                   details_pending=initial_text,
+                                                                  place_key=message_place_key(event),
                                                                   telegram_message_at=message_time.isoformat() if message_time else None)
                         if first_sent_at is not None:
                             timing = first_delivery_timing(event, datetime.fromisoformat(first_sent_at), message_time)
@@ -529,17 +506,19 @@ class Delivery:
             for edit in self.store.pending_message_edits(recipient_id=self.recipient_id):
                 if should_pause is not None and should_pause():
                     break
-                if not self.store.can_edit_message(edit):
-                    continue
                 changed_status = edit.event_status != edit.previous_status
                 event = {**edit.event, "event_status": edit.event_status,
-                         "current_delivery": changed_status or not edit.details_pending}
+                         "current_delivery": changed_status or edit.event.get("current_delivery", False)}
                 photo = None
                 if edit.details_pending:
                     preview = self.store.map_preview(event["trfev"])
                     if self.photo_rejection_reason(edit.event_key, event, preview) is None:
                         photo = preview
-                if photo is None and not changed_status:
+                place_changed = (edit.place_key is not None and edit.place_key != edit.previous_place_key
+                                 and self.early_rejection_reason(edit.event_key, event) is None)
+                if photo is None and not changed_status and not place_changed:
+                    continue
+                if not self.store.can_edit_message(edit):
                     continue
                 common = {"chat_id": edit.chat_id, "message_id": edit.message_id}
                 protected = None
@@ -560,13 +539,15 @@ class Delivery:
                             LOG.warning("telegram_live_edit_unavailable reason=caption_too_long")
                             continue
                         caption, keyboard = content
-                        await bot.edit_message_caption(**common, caption=caption, reply_markup=keyboard,
-                                                       parse_mode=ParseMode.HTML)
+                        message = await bot.edit_message_caption(**common, caption=caption, reply_markup=keyboard,
+                                                                 parse_mode=ParseMode.HTML)
                     else:
                         text, keyboard = notification(event)
-                        await bot.edit_message_text(**common, text=text, reply_markup=keyboard,
-                                                    parse_mode=ParseMode.HTML,
-                                                    link_preview_options=LinkPreviewOptions(is_disabled=True))
+                        message = await bot.edit_message_text(**common, text=text, reply_markup=keyboard,
+                                                              parse_mode=ParseMode.HTML,
+                                                              link_preview_options=LinkPreviewOptions(is_disabled=True))
+                    if place_changed and getattr(message, "message_id", None) != edit.message_id:
+                        raise TelegramError("Telegram did not confirm the original message with the updated place")
                 except RetryAfter as error:
                     seconds = flood_wait_seconds(error)
                     self.defer("RetryAfter", retry_after=seconds)
@@ -597,6 +578,8 @@ class Delivery:
                 if photo is not None:
                     LOG.info("telegram_live_details_added event_key=%s message_id=%d protected=%s",
                              edit.event_key, edit.message_id, protected)
+                elif place_changed:
+                    LOG.info("telegram_live_place_updated event_key=%s message_id=%d", edit.event_key, edit.message_id)
                 if changed_status:
                     LOG.info("telegram_live_status_updated event_key=%s state=%s message_id=%d",
                              edit.event_key, edit.event_status, edit.message_id)

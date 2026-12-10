@@ -154,10 +154,12 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
         detail_jobs = None
         if paced_overview and waiting_detail_ids is not None and photo_location is not None:
             detail_jobs = CityDetailJobs(source, state, waiting_detail_ids, photo_location, stop_event,
-                                         sector_profile=sector_profile,
+                                         sector_profile=sector_profile, enable_refinement=sector_needs_location is not None,
                                          reference_path=state_path if save_sector_reference else None)
             cleanup.callback(detail_jobs.close)
-            if sector_profile is not None:
+            source.photo_before_city = detail_jobs.photo_before_city
+            cleanup.callback(setattr, source, "photo_before_city", None)
+            if sector_profile is not None or sector_needs_location is not None:
                 source.sector_has_priority = detail_jobs.sector_has_priority
                 source.sector_before_city = detail_jobs.sector_before_city
                 cleanup.callback(setattr, source, "sector_has_priority", None)
@@ -174,9 +176,24 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             if initialized:
                 timings.measure("terminal", output, {"kind": "new_event", "source": source.name, **event})
 
+        def request_city_location(event, *, recovering=False):
+            if (detail_jobs is None or sector_needs_location is None or not coverage_ready()
+                    or (stop_event is not None and stop_event.is_set())
+                    or event.get("observation_valid") is not True
+                    or (event.get("map_observation") or {}).get("detail_only") or not sector_needs_location(event)):
+                return
+            identifier = event["trfev"]
+            if recovering and (retry_pending_details is None or not retry_pending_details(identifier)):
+                return
+            active = state.active_event(identifier)
+            if active is not None and sector_needs_location(active):
+                detail_jobs.request_location(active)
+
         def publish_confirmed(event):
             if coverage_ready():
                 on_confirmed(event)
+                if event.get("new") is True:
+                    request_city_location(event)
 
         def retry_details(identifier):
             return (state.can_retry_details(identifier, overview_sufficient=fast_overview_preview is not None)
@@ -203,7 +220,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                               enrichment_limit=1 if on_confirmed is not None else None,
                               fast_overview_preview=fast_overview_preview,
                               defer_enrichment=lambda: (source.deferred_candidates > 0 or source.overview_recheck_due(time.monotonic())
-                                                        or source.parked_overview_card is not None)
+                                                        or source.parked_overview_card is not None
+                                                        or (detail_jobs and detail_jobs.refinement and detail_jobs.refinement.due))
                               if paced_overview else False)
         if paced_overview and on_confirmed is not None:
             def record_detail_card(reply, observation, location, preview):
@@ -215,6 +233,20 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 if ((stop_event is not None and stop_event.is_set()) or not coverage_ready()):
                     return False
                 return processor.publish_refined_location(event, location)
+
+            if detail_jobs is not None and (sector_profile is not None or sector_needs_location is not None):
+                def accept_boundary_location(event, location):
+                    active = state.active_event(event["trfev"])
+                    if active is None:
+                        return False
+                    if fast_overview_preview(active):
+                        publish_confirmed(active)
+                    elif not publish_refined_location(active, location):
+                        return False
+                    state.queue_detail_preview(active["trfev"])
+                    return True
+
+                detail_jobs.on_sector_location = accept_boundary_location
 
             if sector_profile is not None and detail_jobs is not None:
                 def record_sector_card(reply, observation, location):
@@ -236,19 +268,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                     return processor.record_detail_card(reply, source.name, observation, location, None,
                                                         after_record=after_sector_card)
 
-                def accept_sector_location(event, location):
-                    active = state.active_event(event["trfev"])
-                    if active is None:
-                        return False
-                    if fast_overview_preview(active):
-                        publish_confirmed(active)
-                    elif not publish_refined_location(active, location):
-                        return False
-                    state.queue_detail_preview(active["trfev"])
-                    return True
-
                 source.on_sector_card = record_sector_card
-                detail_jobs.on_sector_location = accept_sector_location
                 cleanup.callback(setattr, source, "on_sector_card", None)
 
             source.on_detail_card = record_detail_card
@@ -355,6 +375,10 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                     source.update_removal_recheck(len(state.absent), generation is not None)
             detail_preview_ready = False
             if detail_jobs is not None:
+                # Resume an existing first delivery only after the same city card was read again.
+                for event in result["events"]:
+                    if event["new"] is False:
+                        request_city_location(event, recovering=True)
                 complete = (full_frame and status in ("empty", "events") and not result["invalidated_reads"]
                             and not result["unknown"] and snapshot.camera.get("overview_projection_verified"))
                 detail_preview_ready = timings.measure(

@@ -1,5 +1,6 @@
 """Shared Telegram presentation for ROADSignal."""
 
+import json
 from datetime import datetime, timedelta, timezone
 from html import escape
 
@@ -27,6 +28,41 @@ def short_text(value, limit):
         return ""
     value = value.strip()
     return value if len(value) <= limit else value[:limit - 1].rstrip() + "…"
+
+
+def event_coordinates(event: dict) -> dict | None:
+    location = event.get("location") or {}
+    card = event.get("card") or {}
+    point = location.get("coordinates") or card.get("coordinates") or {}
+    latitude, longitude = point.get("latitude"), point.get("longitude")
+    if (type(latitude) in (int, float) and type(longitude) in (int, float)
+            and -90 <= latitude <= 90 and -180 <= longitude <= 180):
+        return point
+    return None
+
+
+def event_place(event: dict) -> str:
+    card = event.get("card") or {}
+    location = event.get("location") or {}
+    address = short_text(location.get("address"), 300) or short_text(card.get("address"), 300)
+    place = address
+    if not address and (point := event_coordinates(event)):
+        place = f"{point['latitude']:.6f}, {point['longitude']:.6f}"
+        if location.get("accuracy") == "unknown":
+            place += " (точность неизвестна)"
+    if place and location.get("accuracy") == "approximate":
+        place += " (приблизительно)"
+    return place
+
+
+def message_place_key(event: dict) -> str | None:
+    """Track the place label and the map button's coordinates actually shown to this chat."""
+    place = event_place(event)
+    if not place:
+        return None
+    point = event_coordinates(event)
+    coordinates = [round(point["latitude"], 6), round(point["longitude"], 6)] if point else None
+    return json.dumps([place, coordinates], ensure_ascii=False, separators=(",", ":"))
 
 
 def field(value, limit):

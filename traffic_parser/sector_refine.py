@@ -1,4 +1,4 @@
-"""Recenter a real ambiguous sector accident before its first city notification."""
+"""Recenter a confirmed accident near the city boundary before its first notification."""
 
 import logging
 from dataclasses import asdict, dataclass
@@ -11,8 +11,8 @@ from experiments.traffic_canvas.probe import Location, trfev_from_url
 from .detail_preview import DetailPreviewStepper
 from .geo import verified_overview_location
 from .history import MAX_DETAIL_ATTEMPTS
-from .live_profile import is_krasnodar_traffic_page
-from .yandex import ROAD_EVENT_MAX_AGE, ROAD_EVENT_REFRESH_SECONDS
+from .live_profile import Camera, is_krasnodar_traffic_page
+from .yandex import ROAD_EVENT_MAX_AGE, ROAD_EVENT_REFRESH_SECONDS, matches_camera
 
 
 LOG = logging.getLogger(__name__)
@@ -69,13 +69,26 @@ class SectorRefinement:
             if now >= job.expires:
                 self.discard(identifier)
 
+    def _supported_view(self, event):
+        observation = event.get("map_observation") or {}
+        if observation.get("sector") is not None or observation.get("detail_only"):
+            return observation.get("sector") == "north" and observation.get("zoom") == 15
+        area = event.get("area_id")
+        if self.source.profile.overview is None or not area or area != getattr(self.source, "area_id", None):
+            return False
+        center = observation.get("center") or {}
+        try:
+            view = Camera(center["latitude"], center["longitude"], observation["zoom"])
+            return matches_camera(view, self.source.profile.camera)
+        except (KeyError, TypeError, ValueError):
+            return False
+
     def offer(self, event):
         now = monotonic()
         self._expire(now)
-        observation = event.get("map_observation") or {}
         identifier, url = event.get("trfev"), event.get("event_url")
         if (not identifier or event.get("origin") != "live" or event.get("confirmed") is not True
-                or observation.get("sector") != "north" or observation.get("zoom") != 15
+                or event.get("data_freshness") != "confirmed" or not self._supported_view(event)
                 or (event.get("event_status") or event.get("status")) == "REMOVED"
                 or not verified_overview_location(event) or not isinstance(url, str)):
             return False
@@ -97,7 +110,12 @@ class SectorRefinement:
             job = self.jobs[identifier]
             if job.finished:
                 return False
-            job.expires = max(expires, job.expires)
+            # The sector can see a newer layer before the city. Keep that lower bound for the close-up.
+            previous_version = datetime.fromisoformat(job.event["road_event_generation"])
+            if version < previous_version or (
+                    version == previous_version and observed <= datetime.fromisoformat(job.event["observed_at"])):
+                return False
+            job.expires = expires
             job.event = event
             return True
         if len(self.jobs) >= MAX_QUEUED:
@@ -107,6 +125,7 @@ class SectorRefinement:
                 return False
             self.discard(finished)
         self.jobs[identifier] = _Job(event, expires)
+        LOG.info("live_boundary_refinement_queued trfev=%s zoom=%s", identifier, event["map_observation"]["zoom"])
         return True
 
     def step(self, *, allow_action, stop_event=None, on_location):
@@ -132,8 +151,8 @@ class SectorRefinement:
             job.attempts += 1
             return True
 
-        result = self.stepper.step(job.target(), allow_action=allow_action, begin_attempt=begin_attempt,
-                                   stop_event=stop_event)
+        result = self.stepper.step(job.target(), allow_action=allow_action, allow_capture=True,
+                                   begin_attempt=begin_attempt, stop_event=stop_event)
         if result.state == "waiting":
             return False
         location = result.location

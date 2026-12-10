@@ -53,6 +53,7 @@ GRID_PROBE_X_CSS = 96
 GRID_PROBE_Y_CSS = 64
 OVERVIEW_MARKER_RECHECK_SECONDS = 120
 OVERVIEW_MARKER_SEPARATION_CSS = 24
+OVERVIEW_ATTEMPT_MEMORY_SIZE = 64
 OVERVIEW_FOCUS_TOLERANCE_CSS = 6
 DIRECT_CARD_SWITCH_TIMEOUT_MS = 3500
 OPEN_CARD_CAPTURE_TIMEOUT_MS = 1500
@@ -979,6 +980,8 @@ class YandexMapsSource:
         self.on_detail_card = None
         self.sector_has_priority = None
         self.sector_before_city = None
+        self.photo_before_city = None
+        self.photo_city_slot = False
         self.last_city_attempt = 0.0
         self.on_sector_card = None
         self.on_detail_location = None
@@ -993,6 +996,7 @@ class YandexMapsSource:
         self.overview_fingerprints = {}
         self.confirmed_overview_markers: dict[tuple[int, int], ConfirmedOverviewMarker] = {}
         self.overview_attempt_times: dict[tuple[int, int], float] = {}
+        self.overview_recent_attempts = deque(maxlen=OVERVIEW_ATTEMPT_MEMORY_SIZE)
         self.overview_candidate_sightings: dict[tuple[int, int], tuple] = {}
         self.unread_overview_positions = set()
         self.parked_overview_card = None
@@ -1016,6 +1020,7 @@ class YandexMapsSource:
         self.last_sector_hint = None
         self.overview_generation_started_at = None
         self.overview_reloaded_at = None
+        self.pending_overview_refresh_at = None
         self.incomplete_recheck_at = None
         self.incomplete_retry_delay = ROAD_EVENT_REFRESH_SECONDS
         self.removal_recheck_at = None
@@ -1562,7 +1567,7 @@ class YandexMapsSource:
                                or now - self.overview_reloaded_at >= ROAD_EVENT_REFRESH_SECONDS))
         recheck_at = self.overview_recheck_at()
         if (can_reopen and recheck_at is not None and now >= recheck_at and reuse_view
-                and not self.unread_candidate_has_priority(now, recheck_at)):
+                and not self.unread_candidate_has_priority(now, recheck_at, allow_photo=True)):
             with suppress(PlaywrightError):
                 if controller.camera_matches(previous) and self.overview_is_current():
                     if (self.early_overview_refresh and self.road_event_required
@@ -1707,12 +1712,27 @@ class YandexMapsSource:
             LOG.info("overview_newer_sector_layer city=%s north=%s recheck_in_s=%.2f",
                      city.isoformat(), generation.isoformat(), due - now)
 
-    def unread_candidate_has_priority(self, now, deadline):
+    def first_city_read_waiting(self):
+        return any(pos not in self.overview_attempt_times for pos in self.unread_overview_positions)
+
+    def photo_can_take_city_slot(self, now):
+        return (self.photo_before_city is not None and self.road_event_batch is not None
+                and self.parked_overview_card is None and not self.controller.reload_required
+                and self.incomplete_recheck_at is None and self.stale_generation is None
+                and (self.removal_recheck_at is None or now < self.removal_recheck_at)
+                and not self.first_city_read_waiting() and self.photo_before_city(now))
+
+    def unread_candidate_has_priority(self, now, deadline, *, allow_photo=False):
         # Give a newly seen marker the next click. A continuously changing cluster must
         # still allow the source to recover if earlier reads cannot confirm it.
-        return (self.early_overview_refresh and now - deadline < ROAD_EVENT_REFRESH_SECONDS
-                and (any(pos not in self.overview_attempt_times for pos in self.unread_overview_positions)
-                     or (self.sector_has_priority is not None and self.sector_has_priority(now))))
+        if not self.early_overview_refresh or now - deadline >= ROAD_EVENT_REFRESH_SECONDS:
+            return False
+        if self.first_city_read_waiting() or (self.sector_has_priority is not None and self.sector_has_priority(now)):
+            return True
+        if allow_photo and self.photo_can_take_city_slot(now):
+            self.photo_city_slot = True
+            return True
+        return False
 
     def overview_still_stagnant(self):
         if not self.early_overview_refresh or not self.road_event_required:
@@ -1722,10 +1742,15 @@ class YandexMapsSource:
         return (generation is not None and coverage.state == "complete"
                 and coverage.version == generation.strftime("%Y.%m.%d.%H.%M.%S"))
 
-    def reload_overview_page(self):
+    def reload_overview_page(self, *, cooperative=False):
         controller = self.controller
+        self.pending_overview_refresh_at = None
         try:
             controller.adapter.navigate(controller.page, controller.page.reload)
+            if cooperative:
+                # The verified camera is unchanged. Check the tile batch on the frame and wake on its completion.
+                self.pending_overview_refresh_at = controller.adapter.road_event_view_changed_at
+                controller.adapter.road_event_view_waited_at = self.pending_overview_refresh_at
         finally:
             self.overview_reloaded_at = time.monotonic()
 
@@ -1746,7 +1771,7 @@ class YandexMapsSource:
             LOG.info("overview_reopen_stagnant version=%s next_retry_seconds=%d",
                      self.overview_refresh_generation.isoformat(), ROAD_EVENT_REFRESH_SECONDS)
         try:
-            self.reload_overview_page()
+            self.reload_overview_page(cooperative=self.early_overview_refresh)
         except PlaywrightError as error:
             controller.adapter.check_halted()
             reason = type(error).__name__
@@ -1757,13 +1782,24 @@ class YandexMapsSource:
 
     def watch_overview_generation(self, generation, age, captured_monotonic):
         previous = self.overview_refresh_generation
+        reloaded_at = self.pending_overview_refresh_at
+        self.pending_overview_refresh_at = None
         if previous is None or generation > previous:
-            if previous is not None and self.stale_recheck_at is not None:
+            rechecking = self.stale_recheck_at is not None
+            if previous is not None and rechecking:
                 LOG.info("overview_stagnation_ended previous=%s current=%s", previous.isoformat(), generation.isoformat())
             self.overview_refresh_generation = generation
             self.overview_generation_started_at = captured_monotonic
             self.stale_recheck_at = None
             self.stale_recheck_delay = ROAD_EVENT_RECHECK_SECONDS
+            if previous is None or (reloaded_at is not None
+                                    and 0 <= captured_monotonic - reloaded_at < ROAD_EVENT_REFRESH_SECONDS):
+                navigation = max(reloaded_at or 0, self.controller.adapter.road_event_view_changed_at)
+                navigation = navigation or captured_monotonic
+                minimum_age_wait = max(0.0, (ROAD_EVENT_STAGNATION_MIN_AGE - age).total_seconds())
+                # A warm reload already spent part of this interval on navigation and rendering.
+                self.stale_recheck_at = max(navigation + ROAD_EVENT_REFRESH_SECONDS,
+                                           captured_monotonic + minimum_age_wait)
         elif (generation == previous and self.stale_recheck_at is None and age >= ROAD_EVENT_STAGNATION_MIN_AGE
               and captured_monotonic - self.overview_generation_started_at >= ROAD_EVENT_REFRESH_SECONDS):
             self.stale_recheck_at = captured_monotonic
@@ -2050,6 +2086,30 @@ class YandexMapsSource:
                     confirmed.add(marker.identifier)
         return confirmed
 
+    @staticmethod
+    def overview_attempt_position(snapshot, x, y):
+        view = snapshot.view
+        box = snapshot.camera["capture_box_css"]
+        center_x, center_y = project(view.longitude, view.latitude)
+        scale = 2 ** (view.zoom - 15)
+        return center_x * scale + x - box["width"] / 2, center_y * scale + y - box["height"] / 2
+
+    def remembered_overview_attempt(self, position, fingerprint, now):
+        if not self.overview_recent_attempts or fingerprint is None:
+            return None
+        x, y = self.overview_attempt_position(self.snapshot, *position)
+        oldest = now - ROAD_EVENT_MAX_AGE.total_seconds()
+        for then, zoom, old_x, old_y, old_fingerprint, confirmed in reversed(self.overview_recent_attempts):
+            if then < oldest:
+                break
+            if zoom != self.snapshot.view.zoom:
+                continue
+            offset = math.hypot(x - old_x, y - old_y)
+            if ((confirmed and offset <= GRID_PAN_TOLERANCE_CSS)
+                    or (offset <= 1 and self.overview_marker_matches(old_fingerprint, fingerprint))):
+                return then
+        return None
+
     def select_candidates(self, hits, image, retry_details, *, force_reobserve=False, limit_detail_rechecks=False,
                           paced=False, reuse_batch=False):
         if self.profile.overview is None:
@@ -2062,7 +2122,10 @@ class YandexMapsSource:
         due_for_recheck = []
         due_for_details = []
         sightings = {}
+        priority_hints = {}
         now = time.monotonic()
+        frame_at = datetime.fromisoformat(self.snapshot.observed_at) if paced and self.snapshot.observed_at else None
+        interval = self.profile.min_interval_ms / 1000
         partial = self.overview_card_box is not None
         for hit in hits:
             if (self.overview_filter is not None
@@ -2071,9 +2134,9 @@ class YandexMapsSource:
                 continue
             position = hit.x, hit.y
             fingerprint = self.overview_fingerprint(hit, hits, image, allow_close=paced)
+            marker = self.confirmed_overview_markers.get(position)
             if fingerprint is not None:
                 self.overview_fingerprints[position] = fingerprint
-                marker = self.confirmed_overview_markers.get(position)
                 if marker is not None and self.overview_marker_matches(marker.fingerprint, fingerprint):
                     observed[position] = marker
                     if force_reobserve and not (reuse_batch and marker.batch == self.road_event_batch):
@@ -2089,29 +2152,48 @@ class YandexMapsSource:
                         due_for_recheck.append((marker.checked_at, position, hit))
                     continue
             selected.append(hit)
-            if paced and fingerprint is not None and self.snapshot.observed_at:
+            if paced and marker is not None:
+                # This known position needs its first read with the newly visible fingerprint.
+                self.overview_attempt_times.pop(position, None)
+            if paced and fingerprint is not None and frame_at is not None:
                 previous = self.overview_candidate_sightings.get(position)
-                if previous and self.overview_marker_matches(previous[0], fingerprint):
-                    since = previous[1]
-                else:
-                    # The pixel may now represent a different accident.
+                same_sighting = previous and self.overview_marker_matches(previous[0], fingerprint)
+                if previous and not same_sighting:
                     self.overview_attempt_times.pop(position, None)
-                    since = self.snapshot.observed_at
+                since = previous[1] if same_sighting else self.snapshot.observed_at
                 sightings[position] = fingerprint, since, self.road_event_batch
+                if position not in self.overview_attempt_times:
+                    age = (frame_at - datetime.fromisoformat(since)).total_seconds() if same_sighting else 0
+                    if age >= interval:
+                        # A continuously visible untried marker takes precedence over newer arrivals.
+                        priority_hints[position] = -age
+                    elif marker is None and (attempted := self.remembered_overview_attempt(
+                            position, fingerprint, now)) is not None:
+                        # A prior click orders reads only and does not change observation or retry state.
+                        priority_hints[position] = attempted
         if paced:
             self.unread_overview_positions = {(hit.x, hit.y) for hit in selected}
             positions = {(hit.x, hit.y) for hit in hits}
             self.overview_attempt_times = {pos: checked for pos, checked in self.overview_attempt_times.items()
                                            if pos in positions or self.overview_card_covers(pos)}
-            selected.sort(key=lambda hit: self.overview_attempt_times.get((hit.x, hit.y), 0))
             required_rechecks.sort(key=lambda item: item[0])
         selected.extend(hit for _, hit in required_rechecks)
-        due = due_for_details + (due_for_recheck if not selected else [])
+        first_read_waiting = paced and any((hit.x, hit.y) not in self.overview_attempt_times
+                                          and priority_hints.get((hit.x, hit.y), 0) <= 0
+                                          for hit in selected if (hit.x, hit.y) not in observed)
+        due = due_for_details + (due_for_recheck if not selected or (paced and not first_read_waiting) else [])
         if due:
             _, position, hit = min(due, key=lambda entry: entry[0])
             selected.append(hit)
         wanted = len(selected)
         if paced:
+            def last_attempt(hit):
+                position = hit.x, hit.y
+                marker = observed.get(position)
+                fallback = marker.checked_at if marker else priority_hints.get(position, 0)
+                return self.overview_attempt_times.get(position, fallback)
+
+            selected.sort(key=last_attempt)
             ready = self.controller.adapter.action_ready(now)
             self.park_overview_read = self.direct_overview_reads and self.road_event_batch is not None
             if partial:
@@ -2135,9 +2217,15 @@ class YandexMapsSource:
                     self.clear_parked_overview_card()
             else:
                 sector_turn = self.sector_before_city is not None and self.sector_before_city(now)
-                selected = selected[:1] if ready and not sector_turn else []
+                # Recheck the reservation on the new frame. A first read wins even if
+                # a remembered point was only a sorting hint after the last reload.
+                self.photo_city_slot = (ready and not sector_turn and not first_read_waiting
+                                        and (wanted > 0 or self.photo_city_slot) and self.photo_can_take_city_slot(now))
+                selected = selected[:1] if ready and not (sector_turn or self.photo_city_slot) else []
                 if selected and any(hit is selected[0] for _, _, hit in due_for_details):
                     self.park_overview_read = False
+            if selected and last_attempt(selected[0]) <= 0 and wanted > 1:
+                LOG.info("overview_new_marker_first candidates_waiting=%d", wanted - 1)
         for hit in selected:
             position = hit.x, hit.y
             previous = observed.pop(position, None)
@@ -2192,6 +2280,7 @@ class YandexMapsSource:
         self.selected_candidates = None
         self.paced_selection = False
         self.park_overview_read = False
+        self.photo_city_slot = False
         self.outside_candidates = 0
         self.area_id, camera = next(self.areas) if self.areas is not None else ("pilot", self.profile.camera)
         overview, image = self.decode_overview(self.capture_overview(camera, self.snapshot))
@@ -2253,9 +2342,14 @@ class YandexMapsSource:
             position = x, y
             previous_reply = self.parked_overview_card if self.overview_card_box is not None else None
             keep_open = (lambda: self.controller.camera_matches(overview)) if self.park_overview_read else None
+            fingerprint = self.overview_fingerprints.get(position)
+            anchor = None
+            confirmed = False
             try:
                 if self.paced_selection:
                     self.last_city_attempt = self.overview_attempt_times[position] = time.monotonic()
+                    if fingerprint is not None and overview.camera.get("overview_projection_verified"):
+                        anchor = self.overview_attempt_position(overview, x, y)
                 reply = self.timings.measure("card", lambda: self.read_overview(
                     overview, x, y, before_close, keep_open=keep_open, previous_reply=previous_reply,
                     defer_failed_close=self.park_overview_read,
@@ -2274,9 +2368,9 @@ class YandexMapsSource:
                         self.deferred_candidates += 1
                         LOG.info("overview_card_direct_switch_deferred")
                 self.rejected += reply["status"] == "not_accident"
-                fingerprint = self.overview_fingerprints.get(position)
                 if (fingerprint is not None and reply["status"] == "ok" and reply["trfev"]
                         and not reply.get("view_invalidated") and not reply.get("halt_after_record")):
+                    confirmed = True
                     batch = self.road_event_batch if self.road_event_batch_unchanged() else None
                     self.confirmed_overview_markers[position] = ConfirmedOverviewMarker(
                         fingerprint, reply["trfev"], time.monotonic(), batch,
@@ -2288,6 +2382,10 @@ class YandexMapsSource:
                 if previous_reply is not None:
                     LOG.info("overview_card_direct_switch_deferred")
                 return CARD_ERROR
+            finally:
+                if anchor is not None:
+                    self.overview_recent_attempts.append((self.last_city_attempt, overview.view.zoom, *anchor,
+                                                          fingerprint, confirmed))
 
         def locate(x, y):
             return self.timings.measure("location", self.locate, overview, x, y)

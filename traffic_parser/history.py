@@ -129,9 +129,24 @@ class ParserState(SQLiteState):
                 CREATE TABLE IF NOT EXISTS parser_detail_jobs (
                     trfev TEXT PRIMARY KEY NOT NULL,
                     attempts INTEGER NOT NULL DEFAULT 0,
-                    next_attempt_at REAL NOT NULL
+                    next_attempt_at REAL NOT NULL,
+                    attempt_limit INTEGER NOT NULL DEFAULT 3,
+                    last_result TEXT,
+                    finished_at TEXT
                 )
             """)
+            columns = {row[1] for row in database.execute("PRAGMA table_info(parser_detail_jobs)")}
+            if "attempt_limit" not in columns:
+                database.execute("ALTER TABLE parser_detail_jobs ADD COLUMN attempt_limit INTEGER NOT NULL DEFAULT 3")
+                database.execute("""
+                    UPDATE parser_detail_jobs AS j SET attempt_limit = ?
+                    WHERE attempts = ?
+                        AND EXISTS (SELECT 1 FROM parser_events e WHERE e.trfev = j.trfev AND e.status = 'ACTIVE')
+                        AND NOT EXISTS (SELECT 1 FROM parser_map_previews p WHERE p.trfev = j.trfev AND p.kind = 'detail')
+                """, (MAX_DETAIL_ATTEMPTS + 1, MAX_DETAIL_ATTEMPTS))
+            for name in ("last_result", "finished_at"):
+                if name not in columns:
+                    database.execute(f"ALTER TABLE parser_detail_jobs ADD COLUMN {name} TEXT")
 
     def register(self, event):
         return self.timings.measure("sqlite", super().register, event)
@@ -220,10 +235,11 @@ class ParserState(SQLiteState):
             return None
         rows = self.database.execute("""
             SELECT e.trfev, e.payload FROM parser_detail_jobs j JOIN parser_events e USING (trfev)
-            WHERE e.status = 'ACTIVE' AND j.attempts < ? AND j.next_attempt_at <= ?
+            WHERE e.status = 'ACTIVE' AND j.attempts < j.attempt_limit AND j.next_attempt_at <= ?
+                AND (j.attempts < ? OR julianday(e.last_seen_at) >= julianday('now', '-10 minutes'))
                 AND NOT EXISTS (SELECT 1 FROM parser_map_previews p WHERE p.trfev = e.trfev AND p.kind = 'detail')
             ORDER BY j.next_attempt_at, j.rowid
-        """, (MAX_DETAIL_ATTEMPTS, time()))
+        """, (time(), MAX_DETAIL_ATTEMPTS))
         for identifier, payload in rows:
             if identifier in eligible_ids:
                 event = self._detail_preview_event(identifier, payload)
@@ -238,11 +254,12 @@ class ParserState(SQLiteState):
         started = time()
         with self.database:
             changed = self.timings.measure("sqlite", self.database.execute, """
-                UPDATE parser_detail_jobs SET attempts = attempts + 1, next_attempt_at = ?
-                WHERE trfev = ? AND attempts < ? AND next_attempt_at <= ?
+                UPDATE parser_detail_jobs SET attempts = attempts + 1, next_attempt_at = ?,
+                    last_result = 'started', finished_at = NULL
+                WHERE trfev = ? AND attempts < attempt_limit AND next_attempt_at <= ?
                     AND EXISTS (SELECT 1 FROM parser_events e WHERE e.trfev = ? AND e.status = 'ACTIVE')
                     AND NOT EXISTS (SELECT 1 FROM parser_map_previews p WHERE p.trfev = ? AND p.kind = 'detail')
-            """, (started + DETAIL_PREVIEW_RETRY_SECONDS, identifier, MAX_DETAIL_ATTEMPTS, started,
+            """, (started + DETAIL_PREVIEW_RETRY_SECONDS, identifier, started,
                   identifier, identifier)).rowcount
             if changed:
                 return self.database.execute("SELECT attempts FROM parser_detail_jobs WHERE trfev = ?",
@@ -255,8 +272,29 @@ class ParserState(SQLiteState):
         with self.database:
             return bool(self.database.execute("""
                 UPDATE parser_detail_jobs SET next_attempt_at = ?
-                WHERE trfev = ? AND attempts < ? AND next_attempt_at < ?
-            """, (retry_at, identifier, MAX_DETAIL_ATTEMPTS, retry_at)).rowcount)
+                WHERE trfev = ? AND attempts < attempt_limit AND next_attempt_at < ?
+            """, (retry_at, identifier, retry_at)).rowcount)
+
+    def refine_active_photo_location(self, identifier, location):
+        """Store a verified improvement even when the optional photo is still pending."""
+        with self.database:
+            self.database.execute("BEGIN IMMEDIATE")
+            event = self.active_event(identifier)
+            if event is None:
+                return False
+            previous = event.get("location")
+            if previous == location or (previous and not prefer_refined_location(previous, location)):
+                return False
+            stored = self.record_observation_location(identifier, location)
+            self._fill_location("pending_notifications", identifier, stored, prefer_location=prefer_refined_location)
+            return stored == location
+
+    def finish_detail_preview_attempt(self, identifier, attempt, result):
+        with self.database:
+            self.database.execute("""
+                UPDATE parser_detail_jobs SET last_result = ?, finished_at = ?
+                WHERE trfev = ? AND attempts = ? AND last_result = 'started'
+            """, (result, utc_now(), identifier, attempt))
 
     def complete_detail_preview(self, identifier, image, *, location=None):
         """Commit a verified close-up and its optional location together while the event is active."""
@@ -271,7 +309,9 @@ class ParserState(SQLiteState):
                 return False
             if location is not None:
                 location = self.record_observation_location(identifier, location)
-                self._fill_location("pending_notifications", identifier, location)
+                self._fill_location("pending_notifications", identifier, location, prefer_location=prefer_refined_location)
+            self.database.execute("UPDATE parser_detail_jobs SET last_result = 'stored', finished_at = ? WHERE trfev = ?",
+                                  (utc_now(), identifier))
             return True
 
     def pending(self):
