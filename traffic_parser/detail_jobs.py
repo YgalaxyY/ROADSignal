@@ -112,7 +112,8 @@ class CityDetailJobs:
             # The normal slot only displaces repeat reads. Cooldown is checked by the sector.
             return waiting_since
         interval = self.source.profile.min_interval_ms / 1000
-        if waiting_since is not None and now - max(waiting_since, self.last_sector_refresh_slot_at) >= 2 * interval:
+        intervals = 6 if recovery and not self.sector.behind_city else 2
+        if waiting_since is not None and now - max(waiting_since, self.last_sector_refresh_slot_at) >= intervals * interval:
             return waiting_since
         return None
 
@@ -254,7 +255,8 @@ class CityDetailJobs:
                 refresh_since = None
                 if (full and source.maintenance_city_slot and not source.parked_overview_card
                         and not source.controller.reload_required
-                        and (source.removal_recheck_at is None or now < source.removal_recheck_at)):
+                        and (source.sector_recovery_city_slot or source.removal_recheck_at is None
+                             or now < source.removal_recheck_at)):
                     refresh_since = self.overdue_sector_refresh(now, recovery=source.sector_recovery_city_slot)
                 if photo_reserved and not source.sector_recovery_city_slot and (
                         refresh_since is None or self.photo_selected_at < refresh_since):

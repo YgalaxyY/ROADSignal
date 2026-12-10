@@ -1849,16 +1849,19 @@ class YandexMapsSource:
         if (self.background_before_city is None or self.road_event_batch is None
                 or self.parked_overview_card is not None or self.controller.reload_required
                 or self.incomplete_recheck_at is not None or self.stale_generation is not None
-                or (self.removal_recheck_at is not None and now >= self.removal_recheck_at)):
+                or (not overdue_sector_only and self.removal_recheck_at is not None and now >= self.removal_recheck_at)):
             return False
+        if overdue_sector_only:
+            # Full city capture has already had its turn to refresh or close the popup.
+            # If it retained this healthy frame for unread pixels, the old city deadline
+            # must not veto an aged sector request on every subsequent full frame.
+            return self.background_before_city(now, overdue_sector_only=True)
         if not (overdue_background_only or overdue_sector_only):
             return not self.first_city_read_waiting() and self.background_before_city(now)
         next_turn = now + (self.profile.min_interval_ms + self.profile.frame_interval_ms) / 1000
         deadline = self.overview_recheck_at()
         if deadline is not None and next_turn >= deadline + ROAD_EVENT_REFRESH_SECONDS:
             return False
-        if overdue_sector_only:
-            return self.background_before_city(now, overdue_sector_only=True)
         return self.background_before_city(now, overdue_background_only=True)
 
     def first_delivery_navigation_priority(self, now):
@@ -2473,8 +2476,16 @@ class YandexMapsSource:
                 overdue = bool(waiting_since and now - max(waiting_since, self.last_maintenance_city_slot) >= 3 * interval)
                 can_yield = ready and not (self.first_delivery_city_slot or sector_turn)
                 sector_since = self.background_can_take_city_slot(now, overdue_sector_only=True) if can_yield else None
+                # When a city refresh is already due its regular grace period is over.
+                # If we can nevertheless yield this action, finish a prepared first
+                # Telegram delivery before spending it on sector maintenance.
+                if sector_since and self.first_delivery_before_city and self.first_delivery_before_city(now) == "due":
+                    self.first_delivery_city_slot = True
+                    can_yield = False
+                    sector_since = None
+                repeat_candidate = candidate is None or self.recently_read_for_refresh((candidate.x, candidate.y), now)
                 self.sector_recovery_city_slot = bool(
-                    sector_since and now - sector_since >= 6 * interval
+                    sector_since and (repeat_candidate or now - sector_since >= 6 * interval)
                     and now - self.last_maintenance_city_slot >= interval
                     and any(identifier and at > self.last_maintenance_city_slot and now - at <= 6 * interval
                             for at, _, _, _, _, identifier in self.overview_recent_attempts)
