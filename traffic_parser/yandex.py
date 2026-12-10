@@ -985,6 +985,7 @@ class YandexMapsSource:
         self.first_delivery_city_slot = False
         self.background_before_city = None
         self.background_city_slot = False
+        self.sector_refresh_city_slot = False
         self.last_city_attempt = 0.0
         self.on_sector_card = None
         self.on_detail_location = None
@@ -1835,12 +1836,20 @@ class YandexMapsSource:
         LOG.info("overview_refresh_slot_reserved reload_in_s=%.2f hold_s=%.2f", max(0, reload_at - now), hold)
         return True
 
-    def background_can_take_city_slot(self, now):
-        return (self.background_before_city is not None and self.road_event_batch is not None
-                and self.parked_overview_card is None and not self.controller.reload_required
-                and self.incomplete_recheck_at is None and self.stale_generation is None
-                and (self.removal_recheck_at is None or now < self.removal_recheck_at)
-                and not self.first_city_read_waiting() and self.background_before_city(now))
+    def background_can_take_city_slot(self, now, *, overdue_sector_only=False):
+        if (self.background_before_city is None or self.road_event_batch is None
+                or self.parked_overview_card is not None or self.controller.reload_required
+                or self.incomplete_recheck_at is not None or self.stale_generation is not None
+                or (self.removal_recheck_at is not None and now >= self.removal_recheck_at)):
+            return False
+        if not overdue_sector_only:
+            return not self.first_city_read_waiting() and self.background_before_city(now)
+        next_turn = now + (self.profile.min_interval_ms + self.profile.frame_interval_ms) / 1000
+        deadline = self.overview_recheck_at()
+        if ((deadline is not None and next_turn >= deadline + ROAD_EVENT_REFRESH_SECONDS)
+                or (self.removal_recheck_at is not None and next_turn >= self.removal_recheck_at)):
+            return False
+        return self.background_before_city(now, overdue_sector_only=True)
 
     def first_delivery_navigation_priority(self, now):
         if (self.first_delivery_before_city is None or self.road_event_batch is None
@@ -2307,6 +2316,7 @@ class YandexMapsSource:
         due_for_recheck = []
         due_for_details = []
         sightings = {}
+        changed_positions = set()
         priority_hints = {}
         now = time.monotonic()
         frame_at = datetime.fromisoformat(self.snapshot.observed_at) if paced and self.snapshot.observed_at else None
@@ -2340,11 +2350,13 @@ class YandexMapsSource:
             if paced and marker is not None:
                 # This known position needs its first read with the newly visible fingerprint.
                 self.overview_attempt_times.pop(position, None)
+                changed_positions.add(position)
             if paced and fingerprint is not None and frame_at is not None:
                 previous = self.overview_candidate_sightings.get(position)
                 same_sighting = previous and self.overview_marker_matches(previous[0], fingerprint)
                 if previous and not same_sighting:
                     self.overview_attempt_times.pop(position, None)
+                    changed_positions.add(position)
                 since = previous[1] if same_sighting else self.snapshot.observed_at
                 sightings[position] = fingerprint, since, self.road_event_batch
                 if position not in self.overview_attempt_times:
@@ -2425,8 +2437,17 @@ class YandexMapsSource:
                 candidate = selected[0] if selected else None
                 required_read = any(hit is candidate for _, hit in required_rechecks)
                 presence_read = force_reobserve and reuse_batch and required_read
+                # After the city reloads, a recent exact read can still order the queue.
+                # It does not confirm the ID in the new frame or defer a changed position.
+                self.sector_refresh_city_slot = (
+                    ready and not (self.first_delivery_city_slot or sector_turn or required_rechecks)
+                    and self.background_can_take_city_slot(now, overdue_sector_only=True)
+                    and all(position not in changed_positions and self.recently_read_for_refresh(position, now)
+                            for position in ((hit.x, hit.y) for hit in selected))
+                )
                 refresh_turn = False
-                if (ready and not sector_turn and not first_read_waiting and self.park_overview_read
+                if (ready and not sector_turn and not self.sector_refresh_city_slot
+                        and not first_read_waiting and self.park_overview_read
                         and len(selected) == 1
                         and not (self.sector_has_priority is not None and self.sector_has_priority(now))):
                     position = candidate.x, candidate.y
@@ -2439,11 +2460,13 @@ class YandexMapsSource:
                 # Recheck the reservation on the new frame. A first read wins even if
                 # a remembered point was only a sorting hint after the last reload.
                 self.background_city_slot = (ready and not (self.first_delivery_city_slot or sector_turn
-                                                            or refresh_turn or presence_read)
+                                                            or self.sector_refresh_city_slot or refresh_turn
+                                                            or presence_read)
                                              and not first_read_waiting
                                              and (wanted > 0 or self.background_city_slot)
                                              and self.background_can_take_city_slot(now))
                 selected = selected[:1] if ready and not (self.first_delivery_city_slot or sector_turn or refresh_turn
+                                                         or self.sector_refresh_city_slot
                                                          or self.background_city_slot) else []
                 if selected and any(hit is selected[0] for _, _, hit in due_for_details):
                     self.park_overview_read = False
@@ -2506,6 +2529,7 @@ class YandexMapsSource:
         self.park_overview_read = False
         self.first_delivery_city_slot = False
         self.background_city_slot = False
+        self.sector_refresh_city_slot = False
         self.outside_candidates = 0
         self.area_id, camera = next(self.areas) if self.areas is not None else ("pilot", self.profile.camera)
         overview, image = self.decode_overview(self.capture_overview(camera, self.snapshot))

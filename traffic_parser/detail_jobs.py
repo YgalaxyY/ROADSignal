@@ -36,6 +36,7 @@ class CityDetailJobs:
         self.on_sector_location = None
         self.sector_priority_until = 0.0
         self.last_sector_attempt = 0.0
+        self.last_sector_refresh_slot_at = 0.0
         self.last_refinement_attempt = 0.0
         self.reference_path = reference_path
         self.event = None
@@ -101,7 +102,19 @@ class CityDetailJobs:
         since = self.sector.navigation_wait_since(now)
         return since is not None and (not self.photo_before_city(now) or since <= self.photo_selected_at)
 
-    def background_before_city(self, now):
+    def overdue_sector_refresh(self, now):
+        if (self.sector is None or self.reader.busy or self.sector.refresh_requested_at is None
+                or (self.refinement is not None and self.refinement.due)):
+            return None
+        waiting_since = self.sector.navigation_wait_since(now)
+        interval = self.source.profile.min_interval_ms / 1000
+        if waiting_since is not None and now - max(waiting_since, self.last_sector_refresh_slot_at) >= 2 * interval:
+            return waiting_since
+        return None
+
+    def background_before_city(self, now, *, overdue_sector_only=False):
+        if overdue_sector_only:
+            return self.overdue_sector_refresh(now) is not None
         if self.refinement is not None and self.refinement.awaiting_navigation:
             return (self.source.reserved_overview_position(now) is None and not self.source.first_city_read_waiting()
                     and (self.source.last_city_attempt > self.last_sector_attempt
@@ -224,8 +237,22 @@ class CityDetailJobs:
                 sector_navigation = (allow_action or background_slot) and not refinement_due
                 if self.event is not None:
                     sector_navigation = sector_navigation and self.sector_navigation_before_photo(now)
+                refresh_since = None
+                if (full and source.sector_refresh_city_slot and not source.parked_overview_card
+                        and not source.controller.reload_required
+                        and (source.removal_recheck_at is None or now < source.removal_recheck_at)):
+                    refresh_since = self.overdue_sector_refresh(now)
+                if refresh_since is not None:
+                    self.last_sector_refresh_slot_at = now
+                    before = source.controller.adapter.last_action
+                    sector_navigation = True
                 frame = self.sector.tick(allow_action=sector_navigation,
                                          allow_frame=True, stop_event=self.stop_event)
+                if refresh_since is not None:
+                    used = source.controller.adapter.last_action != before
+                    LOG.info("sector_north_refresh_slot waited_s=%.2f used=%s", now - refresh_since, used)
+                    if used:
+                        allow_action = False
                 if frame is not None:
                     if self.reader.offer(frame, self.sector.frame_is_current):
                         self.sector_priority_until = monotonic() + 2 * source.profile.min_interval_ms / 1000
