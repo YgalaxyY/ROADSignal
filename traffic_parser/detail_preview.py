@@ -338,6 +338,17 @@ class DetailPreviewStepper(BackgroundMapPage):
         return (self.viewport_prepared and self.page is not None and not self.page.is_closed()
                 and self.page.url == "about:blank" and self.navigated_at is None and not self._expired())
 
+    def retarget_prepared(self, event):
+        if self.location_only or not self.navigation_prepared:
+            return False
+        target = _target(event)
+        if target is None:
+            return False
+        self.target = target
+        self.started_at = time.monotonic()
+        self.last_wait = "navigation_slot"
+        return True
+
     def close(self):
         if self.neighbor_reader is not None:
             self.neighbor_reader.reset()
@@ -664,6 +675,8 @@ class DetailPreviewStepper(BackgroundMapPage):
 
     def _expired(self):
         now = time.monotonic()
-        if self.navigated_at is None:
-            return now - self.started_at >= (MAX_SETUP_SECONDS if self.location_only else PHOTO_JOB_SECONDS)
-        return now - self.navigated_at >= (MAX_JOB_SECONDS if self.location_only else PHOTO_JOB_SECONDS)
+        if self.navigated_at is not None:
+            return now - self.navigated_at >= (MAX_JOB_SECONDS if self.location_only else PHOTO_JOB_SECONDS)
+        if self.location_only or not self.viewport_prepared:
+            return now - self.started_at >= MAX_SETUP_SECONDS
+        return False

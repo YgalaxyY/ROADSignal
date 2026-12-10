@@ -90,6 +90,7 @@ class SectorWatch:
         self.started_at = self.navigated_at = self.last_frame_at = None
         self.version = self.generation_at = self.unavailable_since = None
         self.refresh_version = None
+        self.refresh_requested_at = None
         self.retry_seconds = RETRY_SECONDS
         self.frames = 0
         self.last_log_at = self.last_log_batch = None
@@ -102,6 +103,17 @@ class SectorWatch:
         self.background.close()
         self.started_at = self.navigated_at = self.unavailable_since = None
         self.refresh_version = None
+        self.refresh_requested_at = None
+
+    def navigation_wait_since(self, now):
+        page = self.background.page
+        if page is None or page.is_closed():
+            return None
+        if self.navigated_at is None:
+            return self.started_at
+        if now - self.navigated_at >= ROAD_EVENT_RECHECK_SECONDS and not trfev_from_url(page.url):
+            return self.refresh_requested_at
+        return None
 
     def _retry(self, reason):
         LOG.info("sector_north_unavailable reason=%s retry_s=%d", reason, self.retry_seconds)
@@ -129,17 +141,17 @@ class SectorWatch:
 
     def _tick(self, allow_action, allow_frame, stop_event):
         now = monotonic()
-        if now < self.next_at:
+        if now < self.next_at and not (allow_action and self.navigation_wait_since(now) is not None):
             return None
         page = self.background.page
         if self.started_at is None:
-            if allow_action and self.adapter.action_ready(now) and self.background.open():
+            if self.background.open():
                 self.started_at = now
             return None
         if page is None:
             if now - self.started_at >= READY_SECONDS:
                 self._retry("page_attach_timeout")
-            elif allow_action:
+            else:
                 self.background.attach()
             return None
         if page.is_closed():
@@ -164,6 +176,7 @@ class SectorWatch:
                 LOG.info("sector_north_wait reason=%s version=%s age_s=%s", reason, self.version, age)
                 self.last_wait_log = now
             if reason == "stale_version":
+                self.refresh_requested_at = self.refresh_requested_at or now
                 if can_refresh:
                     self._refresh(page, generation, reason, stop_event)
             elif now - self.unavailable_since >= READY_SECONDS:
@@ -174,6 +187,8 @@ class SectorWatch:
             self.version, self.generation_at = batch[0], now
         city_generation = self.source.road_event_generation
         behind_city = city_generation is not None and city_generation > generation
+        if not behind_city or self.refresh_version != batch[0]:
+            self.refresh_requested_at = None
         if can_refresh and behind_city and self.refresh_version == batch[0]:
             self._refresh(page, generation, "behind_city", stop_event)
             return None
@@ -182,6 +197,7 @@ class SectorWatch:
                 and now - self.generation_at >= ROAD_EVENT_REFRESH_SECONDS
                 and datetime.now(timezone.utc) - generation >= ROAD_EVENT_STAGNATION_MIN_AGE):
             self.refresh_version = batch[0]
+            self.refresh_requested_at = self.refresh_requested_at or now
         return frame
 
     def _refresh(self, page, generation, reason, stop_event):
@@ -190,6 +206,7 @@ class SectorWatch:
         LOG.info("sector_north_refresh reason=%s version=%s city_version=%s retry_not_before_s=%d",
                  reason, generation, self.source.road_event_generation, ROAD_EVENT_RECHECK_SECONDS)
         self.refresh_version = self.unavailable_since = None
+        self.refresh_requested_at = None
         self._navigate(page, stop_event, reload=True)
 
     def _navigate(self, page, stop_event, *, reload=False):
@@ -202,6 +219,7 @@ class SectorWatch:
             return
         self.navigated_at = monotonic()
         self.generation_at = self.navigated_at
+        LOG.info("sector_north_navigate zoom=%s reload=%s", camera.zoom, reload)
         try:
             operation, args = (page.reload, ()) if reload else (page.goto, (f"{self.profile.url}?{query}",))
             response = self.adapter.perform_action(page, operation, *args,

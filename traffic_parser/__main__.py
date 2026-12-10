@@ -157,8 +157,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                                          sector_profile=sector_profile, enable_refinement=sector_needs_location is not None,
                                          reference_path=state_path if save_sector_reference else None)
             cleanup.callback(detail_jobs.close)
-            source.photo_before_city = detail_jobs.photo_before_city
-            cleanup.callback(setattr, source, "photo_before_city", None)
+            source.background_before_city = detail_jobs.background_before_city
+            cleanup.callback(setattr, source, "background_before_city", None)
             if sector_profile is not None or sector_needs_location is not None:
                 source.sector_has_priority = detail_jobs.sector_has_priority
                 source.sector_before_city = detail_jobs.sector_before_city

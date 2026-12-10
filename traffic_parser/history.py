@@ -228,24 +228,30 @@ class ParserState(SQLiteState):
                 ON CONFLICT (trfev) DO NOTHING
             """, (identifier, time())).rowcount)
 
-    def next_detail_preview(self, area_id, eligible_ids):
-        """Return one due city job whose ordinary message still awaits a close-up."""
+    def next_detail_preview(self, area_id, eligible_ids, confirmed_ids=()):
+        """Prefer a due job visible on the latest complete frame over a recently seen job."""
         eligible_ids = set(eligible_ids)
         if not eligible_ids:
             return None
+        confirmed_ids = set(confirmed_ids)
         rows = self.database.execute("""
-            SELECT e.trfev, e.payload FROM parser_detail_jobs j JOIN parser_events e USING (trfev)
+            SELECT e.trfev, e.payload, julianday(e.last_seen_at) >= julianday('now', '-10 minutes')
+            FROM parser_detail_jobs j JOIN parser_events e USING (trfev)
             WHERE e.status = 'ACTIVE' AND j.attempts < j.attempt_limit AND j.next_attempt_at <= ?
                 AND (j.attempts < ? OR julianday(e.last_seen_at) >= julianday('now', '-10 minutes'))
                 AND NOT EXISTS (SELECT 1 FROM parser_map_previews p WHERE p.trfev = e.trfev AND p.kind = 'detail')
             ORDER BY j.next_attempt_at, j.rowid
         """, (time(), MAX_DETAIL_ATTEMPTS))
-        for identifier, payload in rows:
-            if identifier in eligible_ids:
-                event = self._detail_preview_event(identifier, payload)
-                if event is not None and same_covered_area(event["area_id"], area_id):
+        recent = None
+        for identifier, payload, recently_seen in rows:
+            if identifier not in eligible_ids or (identifier not in confirmed_ids and (recent or not recently_seen)):
+                continue
+            event = self._detail_preview_event(identifier, payload)
+            if event is not None and same_covered_area(event["area_id"], area_id):
+                if identifier in confirmed_ids:
                     return event
-        return None
+                recent = event
+        return recent
 
     def record_detail_preview_attempt(self, identifier, eligible_ids):
         """Charge a single attempt immediately before a guarded exact-link navigation."""

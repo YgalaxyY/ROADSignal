@@ -17,6 +17,7 @@ from .sector_watch import SectorWatch
 
 LOG = logging.getLogger(__name__)
 PHOTO_PRIORITY_WAIT_SECONDS = 8
+PHOTO_UNCONFIRMED_WAIT_SECONDS = 90
 
 
 class CityDetailJobs:
@@ -38,6 +39,7 @@ class CityDetailJobs:
         self.event = None
         self.attempt = None
         self.photo_selected_at = None
+        self.photo_confirmed_at = None
         self.last_photo_navigation_at = None
         self.assigned = set()
         self.next_queue_check = 0.0
@@ -58,6 +60,7 @@ class CityDetailJobs:
         self.event = None
         self.attempt = None
         self.photo_selected_at = None
+        self.photo_confirmed_at = None
         self.stepper.close()
 
     def sector_has_priority(self, now):
@@ -81,6 +84,15 @@ class CityDetailJobs:
                 and not (self.refinement is not None and self.refinement.due)
                 and not self.sector_has_priority(now))
 
+    def sector_navigation_before_photo(self, now):
+        if self.sector is None or self.reader.busy or (self.refinement is not None and self.refinement.due):
+            return False
+        since = self.sector.navigation_wait_since(now)
+        return since is not None and (not self.photo_before_city(now) or since <= self.photo_selected_at)
+
+    def background_before_city(self, now):
+        return self.photo_before_city(now) or self.sector_navigation_before_photo(now)
+
     def save_reference(self, frame):
         city = self.source.snapshot
         generation = self.source.road_event_generation
@@ -98,6 +110,40 @@ class CityDetailJobs:
                      frame.snapshot.observed_at, frame.batch[0])
         except OSError as error:
             LOG.warning("sector_reference_save_failed error=%s", type(error).__name__)
+
+    def select_photo_job(self, waiting, confirmed, full, now):
+        eligible = waiting - (self.state.absent.keys() - confirmed)
+        current = self.event["trfev"] if self.event is not None else None
+        if self.attempt is not None:
+            return
+        if current in confirmed:
+            self.photo_confirmed_at = now
+        must_replace = current is None or current not in eligible
+        if current is not None and not must_replace:
+            last_evidence = self.photo_confirmed_at or self.photo_selected_at
+            interval = self.source.profile.min_interval_ms / 1000
+            if now - last_evidence >= max(PHOTO_UNCONFIRMED_WAIT_SECONDS, 6 * interval):
+                self.state.defer_detail_preview(current)
+                eligible.discard(current)
+                LOG.info("background_marker_job_yielded trfev=%s reason=no_recent_confirmation", current)
+                must_replace = True
+        if not must_replace and (self.photo_confirmed_at is not None or not confirmed):
+            return
+        pool = eligible if must_replace else eligible & confirmed
+        candidate = self.state.next_detail_preview(self.source.area_id, pool, confirmed)
+        if candidate is None:
+            if must_replace and current is not None:
+                self.close_photo()
+            return
+        identifier = candidate["trfev"]
+        reused = current is not None and self.stepper.retarget_prepared(candidate)
+        if not reused:
+            self.close_photo()
+            self.photo_selected_at = now
+        self.event = candidate
+        self.photo_confirmed_at = now if identifier in confirmed else None
+        LOG.info("background_marker_job_ready trfev=%s city_full=%s current_confirmation=%s reused_window=%s",
+                 identifier, full, identifier in confirmed, reused)
 
     def tick(self, *, full, observed_ids, removed_ids):
         if self.stop_event is not None and self.stop_event.is_set():
@@ -151,15 +197,18 @@ class CityDetailJobs:
             if self.refinement.due and self.stepper.navigated_at is None:
                 self.close_photo()
         refinement_due = self.refinement is not None and self.refinement.due
-        if self.event is None and not refinement_due:
-            self.event = self.state.next_detail_preview(source.area_id, waiting)
-            if self.event is not None:
-                self.photo_selected_at = now
-                LOG.info("background_marker_job_ready trfev=%s city_full=%s", self.event["trfev"], full)
+        if not refinement_due:
+            self.select_photo_job(waiting, confirmed, full, now)
+        background_slot = (full and source.background_city_slot and not source.parked_overview_card
+                           and not source.controller.reload_required and source.incomplete_recheck_at is None
+                           and source.stale_generation is None and not source.first_city_read_waiting())
         if self.sector is not None:
             if not self.reader.busy:
                 # The warm sector can capture pixels even while the city or a photo owns the next action.
-                frame = self.sector.tick(allow_action=allow_action and self.event is None and not refinement_due,
+                sector_navigation = (allow_action or background_slot) and not refinement_due
+                if self.event is not None:
+                    sector_navigation = sector_navigation and self.sector_navigation_before_photo(now)
+                frame = self.sector.tick(allow_action=sector_navigation,
                                          allow_frame=True, stop_event=self.stop_event)
                 if frame is not None:
                     if self.reader.offer(frame, self.sector.frame_is_current):
@@ -197,17 +246,13 @@ class CityDetailJobs:
             return False
         identifier = self.event["trfev"]
         location_ready = False
-        new_city_candidate = any(pos not in source.overview_attempt_times for pos in source.unread_overview_positions)
-        photo_turn = (full and getattr(source, "photo_city_slot", False)
-                      and not source.parked_overview_card and not source.controller.reload_required
-                      and source.incomplete_recheck_at is None and source.stale_generation is None
-                      and not new_city_candidate and not refinement_due and self.photo_before_city(monotonic()))
+        photo_turn = background_slot and not refinement_due and self.photo_before_city(monotonic())
 
         def begin_attempt():
             if self.stop_event is not None and self.stop_event.is_set():
                 return False
             current = self.waiting_ids()
-            if not current:
+            if not current or (identifier in self.state.absent and identifier not in confirmed):
                 return False
             self.attempt = self.state.record_detail_preview_attempt(identifier, current)
             if self.attempt:
@@ -245,7 +290,7 @@ class CityDetailJobs:
         saved = self.state.complete_detail_preview(identifier, result.preview, location=location)
         if saved:
             LOG.info("detail_preview_stored trfev=%s", identifier)
-            self.event = self.attempt = self.photo_selected_at = None
+            self.event = self.attempt = self.photo_selected_at = self.photo_confirmed_at = None
         else:
             self.close_photo("storage_rejected")
         return saved or location_ready

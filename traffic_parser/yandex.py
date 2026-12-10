@@ -980,8 +980,8 @@ class YandexMapsSource:
         self.on_detail_card = None
         self.sector_has_priority = None
         self.sector_before_city = None
-        self.photo_before_city = None
-        self.photo_city_slot = False
+        self.background_before_city = None
+        self.background_city_slot = False
         self.last_city_attempt = 0.0
         self.on_sector_card = None
         self.on_detail_location = None
@@ -1567,7 +1567,7 @@ class YandexMapsSource:
                                or now - self.overview_reloaded_at >= ROAD_EVENT_REFRESH_SECONDS))
         recheck_at = self.overview_recheck_at()
         if (can_reopen and recheck_at is not None and now >= recheck_at and reuse_view
-                and not self.unread_candidate_has_priority(now, recheck_at, allow_photo=True)):
+                and not self.unread_candidate_has_priority(now, recheck_at, allow_background=True)):
             with suppress(PlaywrightError):
                 if controller.camera_matches(previous) and self.overview_is_current():
                     if (self.early_overview_refresh and self.road_event_required
@@ -1581,10 +1581,7 @@ class YandexMapsSource:
                 and now >= self.removal_recheck_at and reuse_view
                 and not self.unread_candidate_has_priority(now, self.removal_recheck_at)
                 and controller.camera_matches(previous) and self.overview_is_current()):
-            self.removal_rechecks += 1
-            self.removal_recheck_at = None
-            LOG.info("overview_reopen_for_removal_confirmation attempt=%d", self.removal_rechecks)
-            self.reload_overview_page()
+            self.reload_overview_page(now)
             return controller.capture(previous.view, self.timings, current_view=True)
         if reuse_view and not prefer_fresh and (current := self.capture_current_overview(previous)) is not None:
             return current
@@ -1715,22 +1712,22 @@ class YandexMapsSource:
     def first_city_read_waiting(self):
         return any(pos not in self.overview_attempt_times for pos in self.unread_overview_positions)
 
-    def photo_can_take_city_slot(self, now):
-        return (self.photo_before_city is not None and self.road_event_batch is not None
+    def background_can_take_city_slot(self, now):
+        return (self.background_before_city is not None and self.road_event_batch is not None
                 and self.parked_overview_card is None and not self.controller.reload_required
                 and self.incomplete_recheck_at is None and self.stale_generation is None
                 and (self.removal_recheck_at is None or now < self.removal_recheck_at)
-                and not self.first_city_read_waiting() and self.photo_before_city(now))
+                and not self.first_city_read_waiting() and self.background_before_city(now))
 
-    def unread_candidate_has_priority(self, now, deadline, *, allow_photo=False):
+    def unread_candidate_has_priority(self, now, deadline, *, allow_background=False):
         # Give a newly seen marker the next click. A continuously changing cluster must
         # still allow the source to recover if earlier reads cannot confirm it.
         if not self.early_overview_refresh or now - deadline >= ROAD_EVENT_REFRESH_SECONDS:
             return False
         if self.first_city_read_waiting() or (self.sector_has_priority is not None and self.sector_has_priority(now)):
             return True
-        if allow_photo and self.photo_can_take_city_slot(now):
-            self.photo_city_slot = True
+        if allow_background and self.background_can_take_city_slot(now):
+            self.background_city_slot = True
             return True
         return False
 
@@ -1742,11 +1739,17 @@ class YandexMapsSource:
         return (generation is not None and coverage.state == "complete"
                 and coverage.version == generation.strftime("%Y.%m.%d.%H.%M.%S"))
 
-    def reload_overview_page(self, *, cooperative=False):
+    def reload_overview_page(self, now, *, cooperative=False, coalesced=False):
         controller = self.controller
         self.pending_overview_refresh_at = None
         try:
             controller.adapter.navigate(controller.page, controller.page.reload)
+            if self.removal_recheck_at is not None and now >= self.removal_recheck_at:
+                # The same navigation also gives the pending removal series a fresh-layer attempt.
+                self.removal_rechecks += 1
+                self.removal_recheck_at = None
+                LOG.info("overview_reopen_for_removal_confirmation attempt=%d coalesced=%s",
+                         self.removal_rechecks, coalesced)
             if cooperative:
                 # The verified camera is unchanged. Check the tile batch on the frame and wake on its completion.
                 self.pending_overview_refresh_at = controller.adapter.road_event_view_changed_at
@@ -1771,7 +1774,7 @@ class YandexMapsSource:
             LOG.info("overview_reopen_stagnant version=%s next_retry_seconds=%d",
                      self.overview_refresh_generation.isoformat(), ROAD_EVENT_REFRESH_SECONDS)
         try:
-            self.reload_overview_page(cooperative=self.early_overview_refresh)
+            self.reload_overview_page(now, cooperative=self.early_overview_refresh, coalesced=True)
         except PlaywrightError as error:
             controller.adapter.check_halted()
             reason = type(error).__name__
@@ -2219,9 +2222,10 @@ class YandexMapsSource:
                 sector_turn = self.sector_before_city is not None and self.sector_before_city(now)
                 # Recheck the reservation on the new frame. A first read wins even if
                 # a remembered point was only a sorting hint after the last reload.
-                self.photo_city_slot = (ready and not sector_turn and not first_read_waiting
-                                        and (wanted > 0 or self.photo_city_slot) and self.photo_can_take_city_slot(now))
-                selected = selected[:1] if ready and not (sector_turn or self.photo_city_slot) else []
+                self.background_city_slot = (ready and not sector_turn and not first_read_waiting
+                                             and (wanted > 0 or self.background_city_slot)
+                                             and self.background_can_take_city_slot(now))
+                selected = selected[:1] if ready and not (sector_turn or self.background_city_slot) else []
                 if selected and any(hit is selected[0] for _, _, hit in due_for_details):
                     self.park_overview_read = False
             if selected and last_attempt(selected[0]) <= 0 and wanted > 1:
@@ -2280,7 +2284,7 @@ class YandexMapsSource:
         self.selected_candidates = None
         self.paced_selection = False
         self.park_overview_read = False
-        self.photo_city_slot = False
+        self.background_city_slot = False
         self.outside_candidates = 0
         self.area_id, camera = next(self.areas) if self.areas is not None else ("pilot", self.profile.camera)
         overview, image = self.decode_overview(self.capture_overview(camera, self.snapshot))
