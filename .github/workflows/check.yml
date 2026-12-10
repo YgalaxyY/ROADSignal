@@ -27,6 +27,17 @@ jobs:
         run: |
           python -m compileall -q traffic_bot traffic_parser experiments/traffic_canvas deploy
           ruff check --select E9,F63,F7,F82 traffic_bot traffic_parser experiments/traffic_canvas deploy
+      - name: Check LIVE startup imports
+        shell: python
+        run: |
+          import sys
+          sys.path.insert(0, ".")
+          import traffic_bot.__main__
+          import traffic_parser.__main__
+          optional = {"experiments.traffic_canvas.replay", "experiments.traffic_canvas.stand",
+                      "experiments.traffic_canvas.monitor", "traffic_parser.canvas"}
+          if loaded := optional.intersection(sys.modules):
+              sys.exit(f"Engineering modules loaded during LIVE startup: {sorted(loaded)}")
       - name: Validate the shipped map profiles and Telegram configuration
         env:
           TELEGRAM_ADMIN_ID: "1"

@@ -13,7 +13,7 @@ from telegram.ext import ApplicationHandlerStop, CallbackQueryHandler, CommandHa
 from experiments.traffic_canvas.coverage import Bounds
 from traffic_parser.city_boundary import CityBoundary
 
-from .delivery import Delivery, run_engineering_replay, send_notification
+from .delivery import Delivery, engineering_replay_available, run_engineering_replay, send_notification
 from .panel import (
     RECIPIENT_GROUPS, SYSTEM_VIEWS, history_view, recipient_view, recipients_view, source_can_read, source_is_ready,
     system_view,
@@ -297,6 +297,9 @@ class TelegramHandlers:
             await respond(*recipient_view(self.store.recipient(chat_id), note=note))
 
     async def replay_report(self, respond):
+        if not engineering_replay_available():
+            await respond(*self.view("diagnostics", note="Инженерный Replay недоступен. Архив записи отсутствует."))
+            return
         try:
             replay = await asyncio.to_thread(run_engineering_replay, self.store)
         except (OSError, ValueError, sqlite3.Error) as error:

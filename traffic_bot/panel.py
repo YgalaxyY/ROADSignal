@@ -3,7 +3,7 @@
 import logging
 import sqlite3
 
-from .delivery import event_place
+from .delivery import engineering_replay_available, event_place
 from .ui import (
     EVENT_TITLES, OSM_DATA_CREDIT, PAGE_SIZE, SUBSCRIPTION, admin_menu, back, button,
     display_time, field, keyboard, paging, short_text, today_utc,
@@ -68,11 +68,22 @@ def system_view(view, store, mode, phase, cycle, *, note=None):
     sending = store.sending_enabled()
     sending_text = "Включена" if sending else "Приостановлена"
     source = source_status(phase, cycle)
+    restriction = store.live_restriction() if view in ("home", "status", "sources", "diagnostics") else None
+    if restriction:
+        reason = field(restriction.get("reason"), 100) or "Ограничение источника"
+        since = display_time(restriction.get("observed_at"), date=True)
+        source = f"⏸ Пауза · {reason}" + (f" · {since}" if since else "")
+    if view in ("status", "stats", "diagnostics"):
+        counts = store.counts(separate_unconfirmed=True)
+        errors = f"Подтверждённых ошибок доставки · {counts.get('failed', 0)}"
+        no_receipt = f"Без квитанции Telegram · {counts.get('unconfirmed', 0)}"
     success = last_success(store, cycle) or "Нет данных"
     rows = [[back()]]
     if view in ("home", "status"):
         sent_today, _ = store.sent_dates(*today_utc())
-        if phase == "failed":
+        if restriction:
+            app = "🟡 Бот работает, чтение карты на паузе"
+        elif phase == "failed":
             app = "🔴 Ошибка мониторинга"
         elif mode == "OFFLINE":
             app = "⚪ Наблюдение не запущено"
@@ -90,10 +101,9 @@ def system_view(view, store, mode, phase, cycle, *, note=None):
             if note:
                 lines.extend(("", note))
             return "\n".join(lines), admin_menu(sending)
-        counts = store.counts()
         lines.extend(("", f"Свежесть дорожных данных · {freshness(phase, cycle)}",
                       f"В очереди · {counts.get('pending', 0)}", f"Доставлено всего · {counts.get('sent', 0)}",
-                      f"Доставок с ошибкой · {counts.get('failed', 0)}"))
+                      errors, no_receipt))
         if "confirmed" in cycle:
             lines.append(f"ДТП в последнем наблюдении · {cycle['confirmed']}")
     elif view == "sources":
@@ -108,11 +118,10 @@ def system_view(view, store, mode, phase, cycle, *, note=None):
         toggle = button("⏸ Приостановить рассылку", "pause") if sending else button("▶️ Возобновить рассылку", "resume")
         rows.insert(0, [toggle])
     elif view == "stats":
-        counts = store.counts()
         sent_today, undated = store.sent_dates(*today_utc())
         lines = ["<b>Статистика доставки</b>", "", f"Доставлено сегодня · {sent_today}",
                  f"Доставлено всего · {counts.get('sent', 0)}", f"В очереди · {counts.get('pending', 0)}",
-                 f"Доставок с ошибкой · {counts.get('failed', 0)}", f"Отменено · {counts.get('cancelled', 0)}"]
+                 errors, no_receipt, f"Отменено · {counts.get('cancelled', 0)}"]
         if undated:
             lines.append(f"Прежних отправок без даты · {undated}")
     elif view == "diagnostics":
@@ -121,15 +130,23 @@ def system_view(view, store, mode, phase, cycle, *, note=None):
         lines = ["<b>Диагностика</b>", "", f"Яндекс Карты · {source}", f"Готовность страницы · {app_ready}",
                  f"Свежесть дорожных данных · {freshness(phase, cycle)}",
                  f"Последний успешный цикл · {success}"]
-        if cycle:
+        if "read_errors" in cycle:
             lines.append(f"Карточек с ошибкой в последнем цикле · {cycle['read_errors']}")
-            if duration := cycle.get("ms", {}).get("total"):
-                lines.append(f"Длительность последнего цикла · {duration} мс")
+        if duration := cycle.get("ms", {}).get("total"):
+            lines.append(f"Длительность последнего цикла · {duration} мс")
+        lines.extend(("", errors, no_receipt))
+        if counts.get("unconfirmed"):
+            lines.append("Сверьте сообщения в указанных чатах. Telegram мог уже принять отправку, повтор заблокирован.")
+            for key, chat_id, shown_time in store.unconfirmed_deliveries():
+                lines.append(f"<code>{chat_id}</code> · {field(shown_time, 64) or 'Время не указано'} · "
+                             f"<code>{field(key, 85)}</code>")
         if replay := store.last_replay():
             lines.extend(("", f"Последний Replay · кадров {replay['cycles']}, недоступно {replay['unavailable']}",
                           f"Карточек с ошибкой · {replay['read_errors']}"))
-        rows.insert(0, [button("Повторить неудавшиеся доставки", "retry")])
-        rows.insert(0, [button("Инженерный Replay", "diagnostic_replay")])
+        if sending and not restriction and counts.get("failed"):
+            rows.insert(0, [button("Повторить неудавшиеся доставки", "retry")])
+        if engineering_replay_available():
+            rows.insert(0, [button("Инженерный Replay", "diagnostic_replay")])
         rows.insert(0, [button("🧪 Проверить доставку в моём чате", "diagnostic_test")])
     if note:
         lines.extend(("", note))

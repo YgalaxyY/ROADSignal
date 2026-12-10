@@ -22,24 +22,21 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from experiments.traffic_canvas.core import CycleConfig, DetectorConfig, Processor, SourceHalted, monitor
 from experiments.traffic_canvas.coverage import Bounds
-from experiments.traffic_canvas.monitor import DEFAULT_MANIFEST
-from experiments.traffic_canvas.probe import ROOT, decode_image
-from experiments.traffic_canvas.replay import ReplaySource
-from experiments.traffic_canvas.stand import seeded_scenario
+from experiments.traffic_canvas.probe import decode_image
 from experiments.traffic_canvas.state import event_store
 
 from .browser import Measurements, NavigationHTTPError, network_error_code, open_controller
-from .canvas import BrowserSource
 from .card_text import russian_card_text
 from .detail_jobs import CityDetailJobs
 from .history import ParserState, utc_now
 from .live_profile import VIEW_MIN_INTERVAL_MS, LiveProfile
+from .overview_archive import CityOverviewArchive
 from .sector_refine import MAX_QUEUED
-from .sources import CITY_SCENARIO, PILOT, RecordedSource, pilot_steps, plan_report
+from .sources import CITY_SCENARIO, DEFAULT_REPLAY_MANIFEST, PILOT, REPLAY_RECORDING_DIR, pilot_steps, plan_report
 from .yandex import ROAD_EVENT_MAX_AGE, YandexMapAdapter, YandexMapsSource
 
 
-DEFAULT_TEMPLATE = ROOT / "artifacts" / "stand" / "recording" / "template-light.png"
+DEFAULT_TEMPLATE = REPLAY_RECORDING_DIR / "template-light.png"
 LOG = logging.getLogger(__name__)
 
 
@@ -115,6 +112,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
     last_removal_attempt = None
     pending_presence_check = True
     paced_overview = fast_overview_preview is not None and isinstance(source, YandexMapsSource)
+    city_archive = None
 
     def detect(image):
         nonlocal pending_presence_check
@@ -142,11 +140,15 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             ready_for_recheck = not paced_overview or source.controller.adapter.action_ready(time.monotonic())
             explicit_recheck = on_reobserved is not None or (ready_for_recheck and force_reobserve is not None
                                                             and force_reobserve())
-            return source.select_candidates(
+            selected = source.select_candidates(
                 source.candidates, image, retry_details if retry_pending_details is not None else None,
                 force_reobserve=explicit_recheck or pending_presence_check, limit_detail_rechecks=on_confirmed is not None,
                 paced=paced_overview, reuse_batch=paced_overview and pending_presence_check and not explicit_recheck,
             )
+            if city_archive is not None and not partial and source.coverage_ids == {source.area_id}:
+                city_archive.observe(source.snapshot, source.area_id, generation, source.road_event_layer,
+                                     source.candidates, selected)
+            return selected
         return source.candidates
 
     with event_store(state_path) as db, ExitStack() as cleanup:
@@ -157,6 +159,14 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
         recovery_candidates = deque()
         detail_jobs = None
         if paced_overview and waiting_detail_ids is not None and photo_location is not None:
+            if source.profile.overview is not None and source.profile.camera.zoom in (11, 12):
+                try:
+                    city_archive = CityOverviewArchive(state_path)
+                except (RuntimeError, OSError) as error:
+                    LOG.warning("city_frame_archive_start_failed error=%s · "
+                                "городской монитор продолжает работу без архива кадров", type(error).__name__)
+                else:
+                    cleanup.callback(city_archive.close)
             detail_jobs = CityDetailJobs(source, state, waiting_detail_ids, photo_location, stop_event,
                                          sector_profile=sector_profile, enable_refinement=sector_needs_location is not None,
                                          reference_path=state_path if save_sector_reference else None,
@@ -732,7 +742,9 @@ def main():
         elif args.source == "replay":
             if args.continuous or args.pilot or args.two_level:
                 raise ValueError("Replay выполняет конечный проход по сохранённой записи.")
-            replay_source = ReplaySource(args.manifest or DEFAULT_MANIFEST, args.replay_speed)
+            from experiments.traffic_canvas.replay import ReplaySource
+
+            replay_source = ReplaySource(args.manifest or DEFAULT_REPLAY_MANIFEST, args.replay_speed)
             available_cycles = len(replay_source.manifest["frames"])
             if args.cycles and args.cycles > available_cycles:
                 raise ValueError("Запрошено больше циклов, чем кадров в записи.")
@@ -740,7 +752,12 @@ def main():
         else:
             if args.manifest is not None:
                 raise ValueError("Манифест используется только с --source replay.")
-            steps = pilot_steps(bounds or PILOT, args.zoom if args.zoom is not None else 15, args.overlap) if args.pilot else seeded_scenario(args.seed)
+            if args.pilot:
+                steps = pilot_steps(bounds or PILOT, args.zoom if args.zoom is not None else 15, args.overlap)
+            else:
+                from experiments.traffic_canvas.stand import seeded_scenario
+
+                steps = seeded_scenario(args.seed)
             available_cycles = len(steps)
             templates = [decode_image(DEFAULT_TEMPLATE.with_name(f"template-{args.theme}.png").read_bytes())]
         if args.template:
@@ -794,6 +811,8 @@ def main():
         options = {"bounds": (bounds or PILOT) if args.pilot else bounds,
                    "max_errors": 1 if pilot else args.max_source_errors, "diagnostic_limit": args.diagnostic_limit}
         if replay_source is not None:
+            from .sources import RecordedSource
+
             source = RecordedSource(replay_source, bool(args.diagnostics))
             summary = run(source, detector, cycle_config, state_path, args.diagnostics, output, **options)
         elif live:
@@ -826,6 +845,8 @@ def main():
                 summary = run(source, overview_detector, cycle_config, state_path, args.diagnostics, output,
                               startup_ms=round((time.perf_counter() - started) * 1000, 2), **options)
         else:
+            from .canvas import BrowserSource
+
             if args.pilot and not args.continuous:
                 if args.cycles is not None and args.cycles > len(steps):
                     raise ValueError("В конечном пилоте число циклов ограничено числом окон.")

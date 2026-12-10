@@ -14,17 +14,13 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Inpu
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, ChatMigrated, Conflict, Forbidden, InvalidToken, RetryAfter, TelegramError
 
-from experiments.traffic_canvas.core import CycleConfig, DetectorConfig
 from experiments.traffic_canvas.coverage import Bounds
-from experiments.traffic_canvas.monitor import DEFAULT_MANIFEST
 from experiments.traffic_canvas.probe import trfev_from_url
-from experiments.traffic_canvas.replay import ReplaySource
-from traffic_parser.__main__ import run
 from traffic_parser.card_text import MONTHS_RU, card_lane_note, russian_card_text, russian_time_label
 from traffic_parser.city_boundary import CityBoundary
 from traffic_parser.geo import verified_overview_location
 from traffic_parser.live_profile import is_krasnodar_traffic_page
-from traffic_parser.sources import RecordedSource
+from traffic_parser.sources import DEFAULT_REPLAY_MANIFEST
 
 from .storage import TelegramStore, is_live_alert, is_publication_alert
 from .ui import (EVENT_TITLES, KRASNODAR_TIME, display_observed_duration, display_time, event_coordinates,
@@ -39,8 +35,17 @@ Z11_OVERVIEW_MARGIN_M = 600
 OSM_ADDRESS_SUFFIX = " (© OpenStreetMap contributors)"
 
 
+def engineering_replay_available() -> bool:
+    return DEFAULT_REPLAY_MANIFEST.is_file()
+
+
 def run_engineering_replay(store: TelegramStore) -> dict:
-    replay = ReplaySource(DEFAULT_MANIFEST, speed=0)
+    from experiments.traffic_canvas.core import CycleConfig, DetectorConfig
+    from experiments.traffic_canvas.replay import ReplaySource
+    from traffic_parser.__main__ import run
+    from traffic_parser.sources import RecordedSource
+
+    replay = ReplaySource(DEFAULT_REPLAY_MANIFEST, speed=0)
     state_path = store.path.with_name(f"{store.path.stem}-parser.db")
     summary = run(RecordedSource(replay), DetectorConfig().detector(replay.templates()),
                   CycleConfig(len(replay.manifest["frames"])), state_path, output=lambda _: None)
@@ -460,11 +465,18 @@ class Delivery:
                             self.store.defer_delivery(kind, event_key=event_key, chat_id=chat_id, manual_only=True)
                         else:
                             self.store.finish_attempt(event_key, chat_id, kind)
-                    LOG.warning("telegram_delivery_failed error=%s", kind)
+                        LOG.warning("telegram_delivery_failed event_key=%s error=%s", event_key, kind)
+                    else:
+                        LOG.warning("telegram_delivery_unconfirmed event_key=%s error=%s", event_key, kind)
                     failed += 1
                 else:
                     message_id = getattr(message, "message_id", None)
-                    if live_alert and type(message_id) is int:
+                    if type(message_id) is not int or message_id <= 0:
+                        # A zero ID can mean Telegram has scheduled the message. Keep the in-flight reservation.
+                        LOG.warning("telegram_delivery_unconfirmed event_key=%s reason=no_usable_message_id", event_key)
+                        failed += 1
+                        continue
+                    if live_alert:
                         kind = "photo" if getattr(message, "photo", None) else "text"
                         message_time = telegram_message_time(getattr(message, "date", None))
                         first_sent_at = self.store.finish_attempt(event_key, chat_id, None, message_id=message_id,

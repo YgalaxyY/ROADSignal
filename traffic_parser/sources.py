@@ -2,9 +2,8 @@
 
 from dataclasses import asdict, replace
 
-from experiments.traffic_canvas.capture import local_asset
 from experiments.traffic_canvas.coverage import Bounds, coverage_plan, project
-from experiments.traffic_canvas.stand import accident
+from experiments.traffic_canvas.probe import ROOT
 
 from .browser import Measurements, ViewSnapshot
 
@@ -12,6 +11,8 @@ from .browser import Measurements, ViewSnapshot
 PILOT = Bounds(39.012, 45.023, 39.048, 45.041)
 CITY_SCENARIO = Bounds(38.82, 44.98, 39.18, 45.17)
 CANVAS_SIZE = (640, 360)
+REPLAY_RECORDING_DIR = ROOT / "artifacts" / "stand" / "recording"
+DEFAULT_REPLAY_MANIFEST = REPLAY_RECORDING_DIR / "manifest.json"
 
 
 def plan_report(bounds, zooms, overlap, size):
@@ -24,6 +25,8 @@ def plan_report(bounds, zooms, overlap, size):
 
 
 def pilot_steps(bounds, zoom, overlap):
+    from experiments.traffic_canvas.stand import accident
+
     plan = coverage_plan(bounds, zoom, overlap, CANVAS_SIZE)
     center = ((bounds.west + bounds.east) / 2, (bounds.south + bounds.north) / 2)
     marker = accident("pilot-marker", *project(*center))
@@ -50,6 +53,8 @@ class RecordedSource:
         available = frame.image is not None
         png = None
         if self.diagnostics and available:
+            from experiments.traffic_canvas.capture import local_asset
+
             path = local_asset(self.replay.root, item["frame"])
             png = self.timings.measure("diagnostic_input", path.read_bytes)
         self.snapshot = ViewSnapshot(available, item.get("view"), png=png,

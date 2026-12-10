@@ -272,9 +272,23 @@ class TelegramStore:
         with self.connection() as db:
             return db.execute("SELECT count(*) FROM telegram_recipients WHERE active = 1").fetchone()[0]
 
-    def counts(self) -> dict[str, int]:
+    def counts(self, *, separate_unconfirmed=False) -> dict[str, int]:
         with self.connection() as db:
-            return dict(db.execute("SELECT status, count(*) FROM telegram_deliveries GROUP BY status"))
+            return dict(db.execute("""
+                SELECT CASE WHEN ? AND status = 'failed' AND last_error = 'delivery_unconfirmed'
+                            THEN 'unconfirmed' ELSE status END AS outcome, count(*)
+                FROM telegram_deliveries GROUP BY outcome
+            """, (separate_unconfirmed,)))
+
+    def unconfirmed_deliveries(self, limit=3):
+        with self.connection() as db:
+            return db.execute("""
+                SELECT d.event_key, d.chat_id,
+                       CASE WHEN json_valid(e.payload) THEN json_extract(e.payload, '$.card.shown_time') END
+                FROM telegram_deliveries d JOIN telegram_events e USING (event_key)
+                WHERE d.status = 'failed' AND d.last_error = 'delivery_unconfirmed'
+                ORDER BY d.rowid DESC LIMIT ?
+            """, (limit,)).fetchall()
 
     def sent_dates(self, day_start: str, day_end: str) -> tuple[int, int]:
         with self.connection() as db:
@@ -630,9 +644,12 @@ class TelegramStore:
                        event_status: str | None = None, details_pending: bool = False,
                        telegram_message_at: str | None = None, place_key: str | None = None) -> str | None:
         """Record the result and return the receipt time for the first new LIVE alert across chats."""
+        has_receipt = (type(message_id) is int and message_id > 0 and message_kind in ("photo", "text")
+                       and event_status in ("ACTIVE", "REMOVED"))
+        if not cancelled and error is None and event_key.startswith("live:") and not has_receipt:
+            error = "delivery_unconfirmed"
         status = "cancelled" if cancelled else "failed" if error else "sent"
-        if (status != "sent" or type(message_id) is not int or message_id <= 0
-                or message_kind not in ("photo", "text") or event_status not in ("ACTIVE", "REMOVED")):
+        if status != "sent" or not has_receipt:
             message_id = message_kind = event_status = place_key = None
         if event_status != "ACTIVE" or not event_key.startswith("live:"):
             telegram_message_at = None

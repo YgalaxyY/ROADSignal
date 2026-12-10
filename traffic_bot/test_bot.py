@@ -512,9 +512,10 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Улица &lt;0&gt;", self.api.edits[-1]["text"])
 
         self.store.add(RECIPIENT)
-        for identifier in ("old", "today"):
+        for message_id, identifier in enumerate(("old", "today"), start=1):
             self.assertTrue(self.enqueue_live(identifier))
-            self.store.finish_attempt(f"live:{identifier}", RECIPIENT, None)
+            self.store.finish_attempt(f"live:{identifier}", RECIPIENT, None, message_id=message_id,
+                                      message_kind="text", event_status="ACTIVE")
         with self.store.connection() as db:
             db.execute("UPDATE telegram_deliveries SET sent_at = NULL WHERE event_key = 'live:old'")
         await self.callback(ADMIN, "stats")
