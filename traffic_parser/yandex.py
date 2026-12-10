@@ -981,6 +981,8 @@ class YandexMapsSource:
         self.on_detail_card = None
         self.sector_has_priority = None
         self.sector_before_city = None
+        self.first_delivery_before_city = None
+        self.first_delivery_city_slot = False
         self.background_before_city = None
         self.background_city_slot = False
         self.last_city_attempt = 0.0
@@ -1825,11 +1827,20 @@ class YandexMapsSource:
                 and (self.removal_recheck_at is None or now < self.removal_recheck_at)
                 and not self.first_city_read_waiting() and self.background_before_city(now))
 
+    def first_delivery_ready_to_navigate(self, now):
+        return (self.first_delivery_before_city is not None and self.road_event_batch is not None
+                and not self.controller.reload_required and self.incomplete_recheck_at is None
+                and self.stale_generation is None and self.first_delivery_before_city(now))
+
     def unread_candidate_has_priority(self, now, deadline, *, allow_background=False):
         # Give a newly seen marker the next click. A continuously changing cluster must
         # still allow the source to recover if earlier reads cannot confirm it.
         if not self.early_overview_refresh or now - deadline >= ROAD_EVENT_REFRESH_SECONDS:
             return False
+        # A prepared boundary check may borrow a turn only inside the same
+        # grace period as a new city marker. A due source refresh must still run.
+        if self.first_delivery_ready_to_navigate(now):
+            return True
         reserved = None
         if (allow_background and self.stale_generation is None and self.incomplete_recheck_at is None
                 and (self.removal_recheck_at is None or now < self.removal_recheck_at)):
@@ -2347,13 +2358,16 @@ class YandexMapsSource:
                 fallback = marker.checked_at if marker else priority_hints.get(position, 0)
                 return self.overview_attempt_times.get(position, fallback)
 
-            def read_order(hit):
+            def needs_first_read(hit):
                 position = hit.x, hit.y
-                previously_seen = position in repainted or position in observed or position in self.overview_attempt_times
-                return bool(repainted and previously_seen), last_attempt(hit)
+                return position not in repainted and position not in observed and position not in self.overview_attempt_times
+
+            def read_order(hit):
+                return bool(repainted and not needs_first_read(hit)), last_attempt(hit)
 
             selected.sort(key=read_order)
             ready = self.controller.adapter.action_ready(now)
+            first_delivery_waiting = ready and self.first_delivery_ready_to_navigate(now)
             self.park_overview_read = self.direct_overview_reads and self.road_event_batch is not None
             if partial:
                 # Return to a full frame after a direct switch so occluded markers and maintenance get a turn.
@@ -2364,6 +2378,8 @@ class YandexMapsSource:
                 switch_to = []
                 if ready and self.park_overview_read and can_switch:
                     for hit in selected:
+                        if first_delivery_waiting and not needs_first_read(hit):
+                            continue
                         marker = observed.get((hit.x, hit.y))
                         if marker is not None and (marker.identifier == self.parked_overview_card["trfev"]
                                                    or not self.needs_identity_check(marker)):
@@ -2376,6 +2392,7 @@ class YandexMapsSource:
                     if not (refresh_due and self.refresh_from_parked_overview(now)):
                         self.clear_parked_overview_card()
             else:
+                self.first_delivery_city_slot = first_delivery_waiting and not any(map(needs_first_read, selected))
                 sector_turn = self.sector_before_city is not None and self.sector_before_city(now)
                 candidate = selected[0] if selected else None
                 required_read = any(hit is candidate for _, hit in required_rechecks)
@@ -2393,11 +2410,13 @@ class YandexMapsSource:
                         refresh_turn = self.reserve_nearby_overview_refresh(position, marker, now, interval)
                 # Recheck the reservation on the new frame. A first read wins even if
                 # a remembered point was only a sorting hint after the last reload.
-                self.background_city_slot = (ready and not (sector_turn or refresh_turn or presence_read)
+                self.background_city_slot = (ready and not (self.first_delivery_city_slot or sector_turn
+                                                            or refresh_turn or presence_read)
                                              and not first_read_waiting
                                              and (wanted > 0 or self.background_city_slot)
                                              and self.background_can_take_city_slot(now))
-                selected = selected[:1] if ready and not (sector_turn or refresh_turn or self.background_city_slot) else []
+                selected = selected[:1] if ready and not (self.first_delivery_city_slot or sector_turn or refresh_turn
+                                                         or self.background_city_slot) else []
                 if selected and any(hit is selected[0] for _, _, hit in due_for_details):
                     self.park_overview_read = False
             if (selected and last_attempt(selected[0]) <= 0 and wanted > 1
@@ -2457,6 +2476,7 @@ class YandexMapsSource:
         self.selected_candidates = None
         self.paced_selection = False
         self.park_overview_read = False
+        self.first_delivery_city_slot = False
         self.background_city_slot = False
         self.outside_candidates = 0
         self.area_id, camera = next(self.areas) if self.areas is not None else ("pilot", self.profile.camera)

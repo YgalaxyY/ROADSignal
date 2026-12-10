@@ -36,6 +36,7 @@ class CityDetailJobs:
         self.on_sector_location = None
         self.sector_priority_until = 0.0
         self.last_sector_attempt = 0.0
+        self.last_refinement_attempt = 0.0
         self.reference_path = reference_path
         self.event = None
         self.attempt = None
@@ -64,14 +65,23 @@ class CityDetailJobs:
         self.photo_confirmed_at = None
         self.stepper.close()
 
-    def sector_has_priority(self, now):
+    def north_has_priority(self, now):
         return bool(self.reader is not None and self.reader.awaiting_click and now < self.sector_priority_until)
+
+    def sector_has_priority(self, now):
+        return self.source.first_delivery_city_slot or self.north_has_priority(now)
 
     def request_location(self, event, *, restoring=False):
         return self.refinement is not None and self.refinement.offer(event, restoring=restoring)
 
     def sector_before_city(self, now):
-        return self.sector_has_priority(now) and self.source.last_city_attempt > self.last_sector_attempt
+        return self.north_has_priority(now) and self.source.last_city_attempt > self.last_sector_attempt
+
+    def first_delivery_before_city(self, now):
+        interval = self.source.profile.min_interval_ms / 1000
+        return (self.refinement is not None and self.refinement.awaiting_navigation and self.event is None
+                and (self.source.last_city_attempt > self.last_refinement_attempt
+                     or now - self.last_refinement_attempt >= 2 * interval))
 
     def photo_before_city(self, now):
         """Reserve at most one aged photo slot after first reads and sector priority."""
@@ -204,6 +214,7 @@ class CityDetailJobs:
         background_slot = (full and source.background_city_slot and not source.parked_overview_card
                            and not source.controller.reload_required and source.incomplete_recheck_at is None
                            and source.stale_generation is None and not source.first_city_read_waiting())
+        first_delivery_slot = full and source.first_delivery_city_slot
         if self.sector is not None:
             if not self.reader.busy:
                 # The warm sector can capture pixels even while the city or a photo owns the next action.
@@ -224,12 +235,14 @@ class CityDetailJobs:
             if self.stepper.neighbor_pending:
                 self.close_photo()
             before = source.controller.adapter.last_action
-            refine_action = (allow_action or background_slot) and not source.first_city_read_waiting()
-            refine_action = refine_action and source.reserved_overview_position(monotonic()) is None
+            ordinary_refine_slot = ((allow_action or background_slot) and not source.first_city_read_waiting()
+                                    and source.reserved_overview_position(monotonic()) is None)
+            refine_action = first_delivery_slot or ordinary_refine_slot
             self.refinement.step(allow_action=refine_action, stop_event=self.stop_event,
                                  on_location=self.on_sector_location)
             if source.controller.adapter.last_action != before:
                 self.last_sector_attempt = source.controller.adapter.last_action
+                self.last_refinement_attempt = self.last_sector_attempt
                 initial_action = allow_action = False
         if self.reader is not None:
             if self.reader.busy:

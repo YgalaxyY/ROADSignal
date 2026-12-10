@@ -178,8 +178,10 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             if sector_profile is not None or sector_needs_location is not None:
                 source.sector_has_priority = detail_jobs.sector_has_priority
                 source.sector_before_city = detail_jobs.sector_before_city
+                source.first_delivery_before_city = detail_jobs.first_delivery_before_city
                 cleanup.callback(setattr, source, "sector_has_priority", None)
                 cleanup.callback(setattr, source, "sector_before_city", None)
+                cleanup.callback(setattr, source, "first_delivery_before_city", None)
 
         def coverage_ready():
             return covered is None or bool(source.coverage_ids and source.coverage_ids <= covered)

@@ -23,6 +23,7 @@ MAX_QUEUED = 32
 class _Job:
     event: dict
     expires: float
+    queued_at: float
     attempts: int = 0
     ready_at: float = 0.0
     hint: Location | None = None
@@ -39,6 +40,7 @@ class SectorRefinement:
         self.stepper = DetailPreviewStepper(source, location_only=True)
         self.jobs = {}
         self.active_id = None
+        self.delivery_waiting = False
 
     @property
     def pending(self):
@@ -55,7 +57,8 @@ class SectorRefinement:
     @property
     def awaiting_navigation(self):
         job = self.jobs.get(self.active_id)
-        return job is not None and monotonic() < job.expires and self.stepper.navigation_prepared
+        return (job is not None and self.delivery_waiting and monotonic() < job.expires
+                and self.stepper.navigation_prepared)
 
     def has_room(self):
         now = monotonic()
@@ -69,6 +72,7 @@ class SectorRefinement:
     def _release(self):
         self.stepper.close()
         self.active_id = None
+        self.delivery_waiting = False
 
     def close(self):
         self._release()
@@ -147,7 +151,7 @@ class SectorRefinement:
                 LOG.warning("sector_refinement_queue_full trfev=%s", identifier)
                 return False
             self.discard(finished)
-        self.jobs[identifier] = _Job(event, expires)
+        self.jobs[identifier] = _Job(event, expires, now)
         LOG.info("live_boundary_refinement_queued trfev=%s zoom=%s", identifier, event["map_observation"]["zoom"])
         return True
 
@@ -157,19 +161,23 @@ class SectorRefinement:
             return False
         now = monotonic()
         self._expire(now)
+        candidate = min((key for key, job in self.jobs.items() if not job.finished and job.ready_at <= now),
+                        key=lambda key: self.jobs[key].attempts, default=None)
+        if (self.active_id is not None and candidate is not None and self.stepper.navigated_at is None
+                and self.jobs[self.active_id].attempts > 0 and self.jobs[candidate].attempts == 0):
+            self._release()
         if self.active_id is None:
-            self.active_id = next((i for i, job in self.jobs.items()
-                                   if not job.finished and job.ready_at <= now), None)
+            self.active_id = candidate
         if self.active_id is None:
             return False
         identifier = self.active_id
         job = self.jobs[identifier]
-        if self.first_delivery_pending is not None:
-            waiting = self.first_delivery_pending(identifier)
-            if waiting is not True:
-                if waiting is False:
-                    self.discard(identifier)
-                return False
+        waiting = self.first_delivery_pending(identifier) if self.first_delivery_pending is not None else True
+        self.delivery_waiting = waiting is True
+        if not self.delivery_waiting:
+            if waiting is False:
+                self.discard(identifier)
+            return False
 
         def begin_attempt():
             if (job.attempts >= MAX_DETAIL_ATTEMPTS or monotonic() >= job.expires
@@ -177,6 +185,8 @@ class SectorRefinement:
                     or (self.first_delivery_pending is not None and self.first_delivery_pending(identifier) is not True)):
                 return False
             job.attempts += 1
+            LOG.info("sector_refinement_action_slot trfev=%s attempt=%d queued_s=%.2f",
+                     identifier, job.attempts, monotonic() - job.queued_at)
             return True
 
         result = self.stepper.step(job.target(), allow_action=allow_action, allow_setup=True, allow_capture=True,
