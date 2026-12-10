@@ -532,8 +532,16 @@ class LiveMonitor:
             return (store.has_unattempted_delivery(event_key, recipient_id)
                     or store.has_waiting_details(event_key, recipient_id))
 
+        def map_delivery_available():
+            return resuming is None and queue_ready and not adapter.blocked and not self.stop_event.is_set()
+
+        def first_delivery_pending(identifier):
+            if not map_delivery_available() or not store.sending_enabled():
+                return None
+            return store.has_unattempted_delivery(f"live:{identifier}", recipient_id, ordinary_only=True)
+
         def waiting_detail_ids():
-            if resuming is not None or not queue_ready or adapter.blocked or self.stop_event.is_set():
+            if not map_delivery_available():
                 return None
             return store.waiting_detail_identifiers(recipient_id)
 
@@ -597,6 +605,8 @@ class LiveMonitor:
                                   retry_pending_details=details_needed if self.complete_alerts else None,
                                   fast_overview_preview=fast_overview_preview if fast_overview_enabled else None,
                                   waiting_detail_ids=waiting_detail_ids if fast_overview_enabled else None,
+                                  first_delivery_ready=map_delivery_available if fast_overview_enabled else None,
+                                  first_delivery_pending=first_delivery_pending if fast_overview_enabled else None,
                                   photo_location=photo_location if fast_overview_enabled else None,
                                   sector_profile=self.sector_profile, sector_needs_location=sector_needs_location,
                                   save_sector_reference=self.handlers.owner_only and self.sector_profile is not None)

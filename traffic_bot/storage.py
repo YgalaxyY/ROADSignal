@@ -536,13 +536,14 @@ class TelegramStore:
     def current_live_event(self, event_key: str) -> dict | None:
         return self._live_events((event_key,)).get(event_key)
 
-    def has_unattempted_delivery(self, event_key: str, recipient_id: int | None) -> bool:
+    def has_unattempted_delivery(self, event_key: str, recipient_id: int | None, *, ordinary_only=False) -> bool:
         with self.connection() as db:
             return db.execute("""
                 SELECT 1 FROM telegram_deliveries AS d JOIN telegram_recipients AS r USING (chat_id)
                 WHERE d.event_key = ? AND d.status = 'pending' AND (d.attempts = 0 OR d.retry_not_before IS NOT NULL)
+                AND (NOT ? OR (d.observed_only = 0 AND d.message_id IS NULL AND d.last_error IS NOT 'delivery_unconfirmed'))
                 AND r.active = 1 AND (? IS NULL OR d.chat_id = ?) LIMIT 1
-            """, (event_key, recipient_id, recipient_id)).fetchone() is not None
+            """, (event_key, ordinary_only, recipient_id, recipient_id)).fetchone() is not None
 
     def has_waiting_details(self, event_key: str, recipient_id: int | None) -> bool:
         with self.connection() as db:

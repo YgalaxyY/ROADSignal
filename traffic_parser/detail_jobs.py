@@ -22,7 +22,7 @@ PHOTO_UNCONFIRMED_WAIT_SECONDS = 90
 
 class CityDetailJobs:
     def __init__(self, source, state, waiting_ids, photo_location, stop_event, *, sector_profile=None,
-                 reference_path=None, enable_refinement=False):
+                 reference_path=None, enable_refinement=False, first_delivery_pending=None):
         self.source = source
         self.state = state
         self.waiting_ids = waiting_ids
@@ -31,7 +31,8 @@ class CityDetailJobs:
         self.stepper = DetailPreviewStepper(source, neighbor_reader=DetailNeighborRead(source))
         self.sector = SectorWatch(source, sector_profile) if sector_profile is not None else None
         self.reader = SectorCardReader(source) if self.sector is not None else None
-        self.refinement = SectorRefinement(source) if enable_refinement or self.sector is not None else None
+        self.refinement = (SectorRefinement(source, first_delivery_pending)
+                           if enable_refinement or self.sector is not None else None)
         self.on_sector_location = None
         self.sector_priority_until = 0.0
         self.last_sector_attempt = 0.0
@@ -64,13 +65,10 @@ class CityDetailJobs:
         self.stepper.close()
 
     def sector_has_priority(self, now):
-        return bool(((self.reader is not None and self.reader.awaiting_click)
-                     or (self.refinement is not None and self.refinement.due))
-                    and now < self.sector_priority_until)
+        return bool(self.reader is not None and self.reader.awaiting_click and now < self.sector_priority_until)
 
-    def request_location(self, event):
-        if self.refinement is not None and self.refinement.offer(event):
-            self.sector_priority_until = monotonic() + 2 * self.source.profile.min_interval_ms / 1000
+    def request_location(self, event, *, restoring=False):
+        return self.refinement is not None and self.refinement.offer(event, restoring=restoring)
 
     def sector_before_city(self, now):
         return self.sector_has_priority(now) and self.source.last_city_attempt > self.last_sector_attempt
@@ -91,6 +89,10 @@ class CityDetailJobs:
         return since is not None and (not self.photo_before_city(now) or since <= self.photo_selected_at)
 
     def background_before_city(self, now):
+        if self.refinement is not None and self.refinement.awaiting_navigation:
+            return (self.source.reserved_overview_position(now) is None and not self.source.first_city_read_waiting()
+                    and (self.source.last_city_attempt > self.last_sector_attempt
+                         or now - self.last_sector_attempt >= 2 * self.source.profile.min_interval_ms / 1000))
         return self.photo_before_city(now) or self.sector_navigation_before_photo(now)
 
     def save_reference(self, frame):
@@ -222,7 +224,9 @@ class CityDetailJobs:
             if self.stepper.neighbor_pending:
                 self.close_photo()
             before = source.controller.adapter.last_action
-            self.refinement.step(allow_action=initial_action, stop_event=self.stop_event,
+            refine_action = (allow_action or background_slot) and not source.first_city_read_waiting()
+            refine_action = refine_action and source.reserved_overview_position(monotonic()) is None
+            self.refinement.step(allow_action=refine_action, stop_event=self.stop_event,
                                  on_location=self.on_sector_location)
             if source.controller.adapter.last_action != before:
                 self.last_sector_attempt = source.controller.adapter.last_action

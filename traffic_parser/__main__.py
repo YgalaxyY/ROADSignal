@@ -34,8 +34,9 @@ from .card_text import russian_card_text
 from .detail_jobs import CityDetailJobs
 from .history import ParserState, utc_now
 from .live_profile import VIEW_MIN_INTERVAL_MS, LiveProfile
+from .sector_refine import MAX_QUEUED
 from .sources import CITY_SCENARIO, PILOT, RecordedSource, pilot_steps, plan_report
-from .yandex import YandexMapAdapter, YandexMapsSource
+from .yandex import ROAD_EVENT_MAX_AGE, YandexMapAdapter, YandexMapsSource
 
 
 DEFAULT_TEMPLATE = ROOT / "artifacts" / "stand" / "recording" / "template-light.png"
@@ -101,7 +102,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
         max_errors=5, diagnostic_limit=40, startup_ms=None, stop_event=None, quiet_first_pass=False,
         on_reobserved=None, retry_pending_details=None, force_reobserve=None, on_confirmed=None,
         fast_overview_preview=None, waiting_detail_ids=None, photo_location=None, sector_profile=None,
-        sector_needs_location=None, save_sector_reference=False):
+        sector_needs_location=None, save_sector_reference=False, first_delivery_pending=None, first_delivery_ready=None):
     if output_directory is not None:
         output_directory.mkdir(parents=True, exist_ok=True)
     timings = source.timings
@@ -151,11 +152,15 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
     with event_store(state_path) as db, ExitStack() as cleanup:
         state = ParserState(db, timings, source.name)
         covered = state.successful_areas() if quiet_first_pass else None
+        recovery_area = None
+        recovery_batches = None
+        recovery_candidates = deque()
         detail_jobs = None
         if paced_overview and waiting_detail_ids is not None and photo_location is not None:
             detail_jobs = CityDetailJobs(source, state, waiting_detail_ids, photo_location, stop_event,
                                          sector_profile=sector_profile, enable_refinement=sector_needs_location is not None,
-                                         reference_path=state_path if save_sector_reference else None)
+                                         reference_path=state_path if save_sector_reference else None,
+                                         first_delivery_pending=first_delivery_pending)
             cleanup.callback(detail_jobs.close)
             source.background_before_city = detail_jobs.background_before_city
             cleanup.callback(setattr, source, "background_before_city", None)
@@ -183,11 +188,46 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                     or (event.get("map_observation") or {}).get("detail_only") or not sector_needs_location(event)):
                 return
             identifier = event["trfev"]
-            if recovering and (retry_pending_details is None or not retry_pending_details(identifier)):
-                return
+            if recovering:
+                pending = first_delivery_pending or retry_pending_details
+                if pending is None or pending(identifier) is not True:
+                    return
             active = state.active_event(identifier)
             if active is not None and sector_needs_location(active):
                 detail_jobs.request_location(active)
+
+        def recover_boundary_locations(frame_at, full):
+            nonlocal recovery_area, recovery_batches
+            if first_delivery_pending is None or sector_needs_location is None:
+                return
+            if first_delivery_ready is not None and not first_delivery_ready():
+                recovery_area = recovery_batches = None
+                recovery_candidates.clear()
+                return
+            if not full or not coverage_ready() or (stop_event is not None and stop_event.is_set()):
+                return
+            if source.area_id != recovery_area:
+                recovery_area = source.area_id
+                recovery_candidates.clear()
+                recovery_batches = state.recent_overview_batches(recovery_area, frame_at, ROAD_EVENT_MAX_AGE, MAX_QUEUED)
+            if not detail_jobs.refinement.has_room():
+                return
+            if not recovery_candidates and recovery_batches is not None:
+                recent = next(recovery_batches, None)
+                if recent is None:
+                    recovery_batches = None
+                else:
+                    recovery_candidates.extend(event["trfev"] for event in recent if sector_needs_location(event))
+            while recovery_candidates and detail_jobs.refinement.has_room():
+                identifier = recovery_candidates[0]
+                pending = first_delivery_pending(identifier)
+                if pending is None:
+                    return
+                recovery_candidates.popleft()
+                if pending:
+                    active = state.active_event(identifier)
+                    if active is not None and sector_needs_location(active):
+                        detail_jobs.request_location(active, restoring=True)
 
         def publish_confirmed(event):
             if coverage_ready():
@@ -236,6 +276,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
 
             if detail_jobs is not None and (sector_profile is not None or sector_needs_location is not None):
                 def accept_boundary_location(event, location):
+                    if first_delivery_pending is not None and first_delivery_pending(event["trfev"]) is not True:
+                        return False
                     active = state.active_event(event["trfev"])
                     if active is None:
                         return False
@@ -381,6 +423,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                         request_city_location(event, recovering=True)
                 complete = (full_frame and status in ("empty", "events") and not result["invalidated_reads"]
                             and not result["unknown"] and snapshot.camera.get("overview_projection_verified"))
+                recover_boundary_locations(snapshot.observed_at, complete)
                 detail_preview_ready = timings.measure(
                     "background_detail", detail_jobs.tick, full=complete,
                     observed_ids=observed_ids, removed_ids=removed_ids,

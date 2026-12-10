@@ -87,6 +87,10 @@ class ParserState(SQLiteState):
                 if column not in columns:
                     database.execute(f"ALTER TABLE parser_events ADD COLUMN {column} {definition}")
             database.execute("""
+                CREATE INDEX IF NOT EXISTS parser_active_last_seen ON parser_events(last_seen_at DESC, trfev DESC)
+                WHERE status = 'ACTIVE'
+            """)
+            database.execute("""
                 CREATE TABLE IF NOT EXISTS parser_source (
                     slot INTEGER PRIMARY KEY CHECK (slot = 1), name TEXT NOT NULL
                 )
@@ -158,6 +162,40 @@ class ParserState(SQLiteState):
         row = self.database.execute("SELECT payload FROM parser_events WHERE trfev = ? AND status = 'ACTIVE'",
                                     (identifier,)).fetchone()
         return json.loads(row[0]) if row else None
+
+    def recent_overview_batches(self, area_id, frame_at, max_age, limit):
+        """One indexed batch per resume. Registration may finish just after the source frame."""
+        try:
+            frame = datetime.fromisoformat(frame_at)
+        except (TypeError, ValueError):
+            return
+        if frame.utcoffset() is None:
+            return
+        cutoff = frame - max_age
+        cursor = ()
+        while True:
+            page = "AND (last_seen_at, trfev) < (?, ?)" if cursor else ""
+            rows = self.database.execute(f"""
+                SELECT trfev, payload, last_seen_at FROM parser_events WHERE status = 'ACTIVE' AND last_seen_at >= ?
+                {page} ORDER BY last_seen_at DESC, trfev DESC LIMIT ?
+            """, (cutoff.astimezone(timezone.utc).isoformat(), *cursor, limit)).fetchall()
+            if not rows:
+                return
+            events = []
+            for identifier, payload, _ in rows:
+                try:
+                    event = self._detail_preview_event(identifier, payload)
+                    if event is None or not same_covered_area(event["area_id"], area_id):
+                        continue
+                    observed = datetime.fromisoformat(event.get("observed_at") or "")
+                    if observed.utcoffset() is not None and cutoff <= observed <= frame:
+                        events.append(event)
+                except (TypeError, ValueError):
+                    continue
+            yield events
+            if len(rows) < limit:
+                return
+            cursor = rows[-1][2], rows[-1][0]
 
     def sector_after_removal(self, identifier, generation):
         row = self.database.execute("SELECT payload, removed_at FROM parser_events WHERE trfev = ? AND status = 'REMOVED'",

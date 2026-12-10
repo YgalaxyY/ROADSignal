@@ -309,7 +309,7 @@ class DetailPreviewStepper(BackgroundMapPage):
     """Advance one secondary-page step on the same thread that owns the primary parser."""
 
     def __init__(self, source, neighbor_reader=None, *, location_only=False):
-        super().__init__(source.controller, separate_window=not location_only)
+        super().__init__(source.controller, separate_window=True)
         self.source = source
         self.neighbor_reader = neighbor_reader
         self.location_only = location_only
@@ -335,6 +335,13 @@ class DetailPreviewStepper(BackgroundMapPage):
 
     @property
     def navigation_prepared(self):
+        if self.location_only:
+            if self.target is None or self.page is None or self.page.is_closed() or self.navigated_at is not None:
+                return False
+            url = self.page.url
+            # A recenter keeps the same verified public card in the same registered tab.
+            return (self.viewport_prepared if url == "about:blank" else
+                    is_krasnodar_traffic_page(urlsplit(url)) and trfev_from_url(url) == self.target.identifier)
         return (self.viewport_prepared and self.page is not None and not self.page.is_closed()
                 and self.page.url == "about:blank" and self.navigated_at is None and not self._expired())
 
@@ -575,9 +582,11 @@ class DetailPreviewStepper(BackgroundMapPage):
         try:
             self.adapter.check_halted()
             if self.location_only:
-                self.generation_floor = datetime.fromisoformat(event["road_event_generation"])
-                if self.generation_floor.utcoffset() is None:
+                observed = datetime.fromisoformat(event["road_event_generation"])
+                if observed.utcoffset() is None:
                     raise ValueError("Нет часового пояса поколения слоя секторной отметки.")
+                self.generation_floor = max(observed, self.generation_floor or observed,
+                                            self.source.road_event_generation or observed)
             stopped = stop_event is not None and stop_event.is_set()
             if stopped or (event.get("event_status") or event.get("status")) == "REMOVED":
                 result = DetailStep("failed", reason="stopped_or_removed")
@@ -601,16 +610,18 @@ class DetailPreviewStepper(BackgroundMapPage):
                 result = DetailStep("failed", reason="page_closed")
             elif self.navigated_at is None:
                 result = self._wait("navigation_slot")
-                if not self.location_only and allow_setup:
+                if allow_setup and self.page.url == "about:blank":
                     snapshot = self.source.snapshot
                     if snapshot is not None and snapshot.camera and snapshot.camera.get("overview_projection_verified"):
                         self.projection = snapshot.camera
                     viewport = self.projection.get("viewport") if self.projection else None
-                    if viewport and self.page.viewport_size != viewport and self.page.url == "about:blank":
+                    if viewport and self.page.viewport_size != viewport:
                         self.page.set_viewport_size(viewport)
                         if time.monotonic() >= deadline:
                             return self._wait("viewport_setup_budget")
-                    self.viewport_prepared = True
+                    self.viewport_prepared = bool(viewport) or not self.location_only
+                if self.location_only and not self.navigation_prepared:
+                    return self._wait("location_window_setup")
                 if allow_action and self.adapter.action_ready(time.monotonic()):
                     if not self.location_only:
                         self.generation_floor = self.source.road_event_generation
@@ -677,6 +688,11 @@ class DetailPreviewStepper(BackgroundMapPage):
         now = time.monotonic()
         if self.navigated_at is not None:
             return now - self.navigated_at >= (MAX_JOB_SECONDS if self.location_only else PHOTO_JOB_SECONDS)
-        if self.location_only or not self.viewport_prepared:
+        if self.location_only:
+            # The owning boundary job supplies the observation TTL while waiting for the shared action slot.
+            if self.page is not None and not self.page.is_closed() and self.page.url == "about:blank":
+                return False
+            return not self.navigation_prepared and now - self.started_at >= MAX_SETUP_SECONDS
+        if not self.viewport_prepared:
             return now - self.started_at >= MAX_SETUP_SECONDS
         return False

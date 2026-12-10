@@ -10,9 +10,9 @@ from experiments.traffic_canvas.probe import Location, trfev_from_url
 
 from .detail_preview import DetailPreviewStepper
 from .geo import verified_overview_location
-from .history import MAX_DETAIL_ATTEMPTS
+from .history import MAX_DETAIL_ATTEMPTS, same_covered_area
 from .live_profile import Camera, is_krasnodar_traffic_page
-from .yandex import ROAD_EVENT_MAX_AGE, ROAD_EVENT_REFRESH_SECONDS, matches_camera
+from .yandex import ROAD_EVENT_MAX_AGE, ROAD_EVENT_REFRESH_SECONDS, camera_from_url, matches_camera
 
 
 LOG = logging.getLogger(__name__)
@@ -33,8 +33,9 @@ class _Job:
 
 
 class SectorRefinement:
-    def __init__(self, source):
+    def __init__(self, source, first_delivery_pending=None):
         self.source = source
+        self.first_delivery_pending = first_delivery_pending
         self.stepper = DetailPreviewStepper(source, location_only=True)
         self.jobs = {}
         self.active_id = None
@@ -50,6 +51,15 @@ class SectorRefinement:
         return self.active_id is not None or any(
             not job.finished and job.ready_at <= now < job.expires for job in self.jobs.values()
         )
+
+    @property
+    def awaiting_navigation(self):
+        job = self.jobs.get(self.active_id)
+        return job is not None and monotonic() < job.expires and self.stepper.navigation_prepared
+
+    def has_room(self):
+        now = monotonic()
+        return sum(not job.finished and now < job.expires for job in self.jobs.values()) < MAX_QUEUED
 
     def discard(self, identifier):
         if self.active_id == identifier:
@@ -69,26 +79,39 @@ class SectorRefinement:
             if now >= job.expires:
                 self.discard(identifier)
 
-    def _supported_view(self, event):
+    def _supported_view(self, event, *, restoring=False):
         observation = event.get("map_observation") or {}
         if observation.get("sector") is not None or observation.get("detail_only"):
             return observation.get("sector") == "north" and observation.get("zoom") == 15
         area = event.get("area_id")
-        if self.source.profile.overview is None or not area or area != getattr(self.source, "area_id", None):
+        area_now = getattr(self.source, "area_id", None)
+        if self.source.profile.overview is None or not area or not same_covered_area(area, area_now):
             return False
         center = observation.get("center") or {}
         try:
             view = Camera(center["latitude"], center["longitude"], observation["zoom"])
-            return matches_camera(view, self.source.profile.camera)
-        except (KeyError, TypeError, ValueError):
+            configured = self.source.profile.camera
+            if area == area_now:
+                return matches_camera(view, configured)
+            if not restoring or not matches_camera(view, Camera(configured.latitude, configured.longitude, view.zoom)):
+                return False
+            # Validate the saved observation against its own public view and capture dimensions.
+            box, marker = observation["capture_box_css"], observation["marker_css"]
+            width, height = round(box["width"]), round(box["height"])
+            old_area = (f"overview:{configured.latitude:.8f}:{configured.longitude:.8f}:z{view.zoom:g}:"
+                        f"{width}x{height}:{area_now.rsplit(':', 1)[-1]}")
+            return (area == old_area and self.source.profile.overview.contains(event["overview_point"])
+                    and 0 <= marker["x"] < width and 0 <= marker["y"] < height
+                    and matches_camera(camera_from_url(event["event_url"]), view))
+        except (KeyError, TypeError, ValueError, OverflowError):
             return False
 
-    def offer(self, event):
+    def offer(self, event, *, restoring=False):
         now = monotonic()
         self._expire(now)
         identifier, url = event.get("trfev"), event.get("event_url")
         if (not identifier or event.get("origin") != "live" or event.get("confirmed") is not True
-                or event.get("data_freshness") != "confirmed" or not self._supported_view(event)
+                or event.get("data_freshness") != "confirmed" or not self._supported_view(event, restoring=restoring)
                 or (event.get("event_status") or event.get("status")) == "REMOVED"
                 or not verified_overview_location(event) or not isinstance(url, str)):
             return False
@@ -135,23 +158,28 @@ class SectorRefinement:
         now = monotonic()
         self._expire(now)
         if self.active_id is None:
-            if not allow_action:
-                return False
             self.active_id = next((i for i, job in self.jobs.items()
                                    if not job.finished and job.ready_at <= now), None)
         if self.active_id is None:
             return False
         identifier = self.active_id
         job = self.jobs[identifier]
+        if self.first_delivery_pending is not None:
+            waiting = self.first_delivery_pending(identifier)
+            if waiting is not True:
+                if waiting is False:
+                    self.discard(identifier)
+                return False
 
         def begin_attempt():
             if (job.attempts >= MAX_DETAIL_ATTEMPTS or monotonic() >= job.expires
-                    or (stop_event is not None and stop_event.is_set())):
+                    or (stop_event is not None and stop_event.is_set())
+                    or (self.first_delivery_pending is not None and self.first_delivery_pending(identifier) is not True)):
                 return False
             job.attempts += 1
             return True
 
-        result = self.stepper.step(job.target(), allow_action=allow_action, allow_capture=True,
+        result = self.stepper.step(job.target(), allow_action=allow_action, allow_setup=True, allow_capture=True,
                                    begin_attempt=begin_attempt, stop_event=stop_event)
         if result.state == "waiting":
             return False
