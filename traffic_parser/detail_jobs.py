@@ -37,6 +37,7 @@ class CityDetailJobs:
         self.sector_priority_until = 0.0
         self.last_sector_attempt = 0.0
         self.last_sector_refresh_slot_at = 0.0
+        self.last_sector_photo_turn = None
         self.last_refinement_attempt = 0.0
         self.reference_path = reference_path
         self.event = None
@@ -107,6 +108,9 @@ class CityDetailJobs:
                 or (not recovery and self.refinement is not None and self.refinement.due)):
             return None
         waiting_since = self.sector.navigation_wait_since(now)
+        if not recovery and self.sector.behind_city:
+            # The normal slot only displaces repeat reads. Cooldown is checked by the sector.
+            return waiting_since
         interval = self.source.profile.min_interval_ms / 1000
         if waiting_since is not None and now - max(waiting_since, self.last_sector_refresh_slot_at) >= 2 * interval:
             return waiting_since
@@ -256,6 +260,15 @@ class CityDetailJobs:
                         refresh_since is None or self.photo_selected_at < refresh_since):
                     sector_navigation = False
                     refresh_since = None
+                # This turn already belongs to secondary work. A newer city layer can
+                # take one photo turn; the next contested photo goes before another reload.
+                photo_turn = photo_reserved or (background_slot and self.photo_before_city(now))
+                shared_since = (self.sector.navigation_wait_since(now)
+                                if photo_turn and not source.sector_recovery_city_slot and self.sector.behind_city else None)
+                if shared_since is not None:
+                    sector_navigation = (self.last_sector_photo_turn is None
+                                         or (self.last_photo_navigation_at or 0) > self.last_sector_photo_turn)
+                    refresh_since = shared_since if sector_navigation else None
                 if refresh_since is not None:
                     before = source.controller.adapter.last_action
                     sector_navigation = True
@@ -263,10 +276,13 @@ class CityDetailJobs:
                                          allow_frame=True, stop_event=self.stop_event)
                 if refresh_since is not None:
                     used = source.controller.adapter.last_action != before
-                    LOG.info("sector_north_refresh_slot waited_s=%.2f used=%s", now - refresh_since, used)
+                    LOG.info("sector_north_refresh_slot waited_s=%.2f used=%s photo_slot=%s",
+                             now - refresh_since, used, shared_since is not None)
                     if used:
                         self.last_sector_refresh_slot_at = source.controller.adapter.last_action
                         source.last_maintenance_city_slot = self.last_sector_refresh_slot_at
+                        if shared_since is not None:
+                            self.last_sector_photo_turn = self.last_sector_refresh_slot_at
                         photo_reserved = False
                         allow_action = False
                 if frame is not None:

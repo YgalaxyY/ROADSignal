@@ -125,6 +125,11 @@ class SectorWatch:
         self.next_at = monotonic() + self.retry_seconds
         self.retry_seconds = min(self.retry_seconds * 2, MAX_RETRY_SECONDS)
 
+    @property
+    def behind_city(self):
+        return (self.navigated_at is not None and self.version is not None and self.latest_city_generation is not None
+                and self.latest_city_generation.strftime("%Y.%m.%d.%H.%M.%S") > self.version)
+
     def tick(self, *, allow_action, allow_frame, stop_event=None):
         """Advance at most one setup, navigation or capture step during a healthy city cycle."""
         try:
