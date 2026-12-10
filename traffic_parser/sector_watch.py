@@ -42,15 +42,16 @@ _GEOMETRY = """(map, selectors) => {
     };
     const matches = selector => [...document.querySelectorAll(selector)].filter(visible);
     if (matches(selectors.map).length !== 1) return {issue: 'map_count'};
-    if (matches(selectors.ready).length !== 1) return {issue: 'app_loading'};
+    if (matches(selectors.ready).length !== 1) return {issue: 'app_loading_' + document.visibilityState};
     const controls = matches('[role="checkbox"][aria-checked="true"]').filter(el =>
         /^(Дорожные события|Road events|Traffic alerts|Yol uyarıları)$/i.test(el.textContent.trim()));
     if (controls.length !== 1) return {issue: 'road_events_control_' + controls.length};
     const flat = matches(selectors.flat).length === 1;
     if (!flat && matches('.map-tilt-rotate-control__tilt').length) return {issue: 'visible_tilt_control'};
     const box = map.getBoundingClientRect();
-    if (box.left < 0 || box.top < 0 || box.right > innerWidth || box.bottom > innerHeight)
-        return {issue: 'map_clipped'};
+    if (box.left < -0.5 || box.top < -0.5 || box.right > innerWidth + 0.5 || box.bottom > innerHeight + 0.5)
+        return {issue: 'map_clipped_' + [box.left, box.top, box.width, box.height, innerWidth, innerHeight,
+                                        scrollX, scrollY].map(Math.round).join('_')};
     return {box: {x: box.x, y: box.y, width: box.width, height: box.height},
             viewport: {width: innerWidth, height: innerHeight}, dpr: devicePixelRatio, flat};
 }"""

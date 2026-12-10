@@ -246,8 +246,11 @@ class BackgroundMapPage:
             return False
         self.existing_pages = tuple(context.pages)
         self.session = context.browser.new_browser_cdp_session()
-        self.target_id = self.session.send("Target.createTarget", {"url": "about:blank", "background": True,
-                                          "browserContextId": context_id})["targetId"]
+        options = {"url": "about:blank", "browserContextId": context_id, "background": True}
+        if self.slot == "sector":
+            # Keep two active map surfaces. The sector needs its own 900px viewport while the city stays at 720px.
+            options.update(newWindow=True, background=False)
+        self.target_id = self.session.send("Target.createTarget", options)["targetId"]
         return True
 
     def attach(self):
