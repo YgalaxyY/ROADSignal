@@ -550,6 +550,18 @@ class TelegramStore:
                 LIMIT 1
             """, (event_key, recipient_id, recipient_id)).fetchone() is not None
 
+    def waiting_detail_identifiers(self, recipient_id: int | None) -> set[str]:
+        """Only ordinary first texts that Telegram accepted and we can still edit."""
+        with self.connection() as db:
+            return {row[0][5:] for row in db.execute("""
+                SELECT DISTINCT d.event_key
+                FROM telegram_deliveries AS d JOIN telegram_recipients AS r USING (chat_id)
+                WHERE d.event_key GLOB 'live:?*' AND d.status = 'sent' AND d.observed_only = 0
+                    AND d.message_kind = 'text' AND d.message_id > 0 AND d.message_event_status = 'ACTIVE'
+                    AND d.message_details_pending = 1 AND d.message_edit_abandoned = 0 AND r.active = 1
+                    AND (? IS NULL OR d.chat_id = ?)
+            """, (recipient_id, recipient_id))}
+
     def begin_attempt(self, event_key: str, chat_id: int, *, single_attempt=False, include_failed=False) -> bool:
         with self.connection() as db:
             # A crash while any send is in flight leaves its outcome unknown.

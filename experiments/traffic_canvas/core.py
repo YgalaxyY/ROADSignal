@@ -192,8 +192,9 @@ class Processor:
             for key in ("verified_window_bounds", "map_observation"):
                 if key in response:
                     event[key] = response[key]
-            if event["observation_valid"] and "overview_point" in response:
-                event["overview_point"] = response["overview_point"]
+            if event["observation_valid"]:
+                if "overview_point" in response:
+                    event["overview_point"] = response["overview_point"]
                 if "first_candidate_at" in response:
                     event["first_candidate_at"] = response["first_candidate_at"]
         return event

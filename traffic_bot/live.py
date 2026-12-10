@@ -5,6 +5,7 @@ import logging
 import sqlite3
 from collections import Counter
 from contextlib import suppress
+from dataclasses import asdict
 from enum import IntEnum
 from threading import Event
 from time import monotonic, time
@@ -20,6 +21,7 @@ from traffic_parser.geo import OVERVIEW_CITY_MARGIN_M
 from traffic_parser.history import utc_now
 from traffic_parser.yandex import YandexMapAdapter, YandexMapsSource
 
+from .delivery import alert_overview_location
 from .panel import last_success
 
 
@@ -454,6 +456,7 @@ class LiveMonitor:
                     overview_ready_for_edit = bool(verified_overview_ids and record["confirmed"])
                     edit_existing = (can_publish and not self.single_event_pilot
                                      and (sent > 0 or now >= edit_after or bool(record["removed_ids"])
+                                          or record.get("detail_preview_ready")
                                           or overview_ready_for_edit))
                     if edit_existing:
                         edit_after = now + MESSAGE_EDIT_RECHECK_SECONDS
@@ -524,6 +527,24 @@ class LiveMonitor:
             return (store.has_unattempted_delivery(event_key, recipient_id)
                     or store.has_waiting_details(event_key, recipient_id))
 
+        def waiting_detail_ids():
+            if resuming is not None or not queue_ready or adapter.blocked or self.stop_event.is_set():
+                return None
+            return store.waiting_detail_identifiers(recipient_id)
+
+        def photo_location(event, location):
+            if location is None:
+                return None
+            point = asdict(location)
+            if location.method == "map_overview_projection":
+                overview = alert_overview_location(event)
+                if overview is None or point["coordinates"] != overview["coordinates"]:
+                    return None
+                point["accuracy_m"] = overview["accuracy_m"]
+            if self.handlers.delivery.rejection_reason(f"live:{event['trfev']}", {**event, "location": point}) is None:
+                return point
+            return None
+
         boundary = self.handlers.delivery.live_boundary
 
         def near_city(point):
@@ -569,7 +590,9 @@ class LiveMonitor:
                                   on_confirmed=deliver_confirmed if early_delivery_enabled else None,
                                   force_reobserve=refresh_for_new_subscribers if catchup_enabled else None,
                                   retry_pending_details=details_needed if self.complete_alerts else None,
-                                  fast_overview_preview=fast_overview_preview if fast_overview_enabled else None)
+                                  fast_overview_preview=fast_overview_preview if fast_overview_enabled else None,
+                                  waiting_detail_ids=waiting_detail_ids if fast_overview_enabled else None,
+                                  photo_location=photo_location if fast_overview_enabled else None)
                 finally:
                     if adapter.access_restriction is not None:
                         store.set_live_restriction(adapter.access_restriction)

@@ -31,6 +31,7 @@ from experiments.traffic_canvas.state import event_store
 from .browser import Measurements, NavigationHTTPError, network_error_code, open_controller
 from .canvas import BrowserSource
 from .card_text import russian_card_text
+from .detail_jobs import CityDetailJobs
 from .history import ParserState, utc_now
 from .live_profile import VIEW_MIN_INTERVAL_MS, LiveProfile
 from .sources import CITY_SCENARIO, PILOT, RecordedSource, pilot_steps, plan_report
@@ -99,7 +100,7 @@ def diagnostics(directory, sequence, snapshot, candidates):
 def run(source, detector, cycle_config, state_path, output_directory=None, output=emit, *, bounds=None,
         max_errors=5, diagnostic_limit=40, startup_ms=None, stop_event=None, quiet_first_pass=False,
         on_reobserved=None, retry_pending_details=None, force_reobserve=None, on_confirmed=None,
-        fast_overview_preview=None):
+        fast_overview_preview=None, waiting_detail_ids=None, photo_location=None):
     if output_directory is not None:
         output_directory.mkdir(parents=True, exist_ok=True)
     timings = source.timings
@@ -149,6 +150,10 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
     with event_store(state_path) as db, ExitStack() as cleanup:
         state = ParserState(db, timings, source.name)
         covered = state.successful_areas() if quiet_first_pass else None
+        detail_jobs = None
+        if paced_overview and waiting_detail_ids is not None and photo_location is not None:
+            detail_jobs = CityDetailJobs(source, state, waiting_detail_ids, photo_location, stop_event)
+            cleanup.callback(detail_jobs.close)
 
         def coverage_ready():
             return covered is None or bool(source.coverage_ids and source.coverage_ids <= covered)
@@ -304,6 +309,14 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                         state.absent.clear()
                 if not partial_overview and not resting_overview:
                     source.update_removal_recheck(len(state.absent), generation is not None)
+            detail_preview_ready = False
+            if detail_jobs is not None:
+                complete = (full_frame and status in ("empty", "events") and not result["invalidated_reads"]
+                            and not result["unknown"] and snapshot.camera.get("overview_projection_verified"))
+                detail_preview_ready = timings.measure(
+                    "background_detail", detail_jobs.tick, full=complete,
+                    observed_ids=observed_ids, removed_ids=removed_ids,
+                )
             if output_directory is not None and cycle <= diagnostic_limit:
                 timings.measure("diagnostics", diagnostics, output_directory, cycle, source.snapshot, source.candidates)
             ms = timings.report()
@@ -335,6 +348,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 "deferred_candidates": deferred_candidates,
                 "outside_candidates": outside_candidates, "rejected": source.rejected,
                 "detail_checks": getattr(source, "detail_checks", 0),
+                "detail_preview_ready": detail_preview_ready,
                 "observed_ids": sorted(observed_ids), "removed_ids": removed_ids,
                 "invalidated_reads": result["invalidated_reads"],
                 "confirmed": len(result["events"]), "new": len(result["notified"]),

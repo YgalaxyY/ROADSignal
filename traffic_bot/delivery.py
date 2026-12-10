@@ -63,6 +63,17 @@ def event_coordinates(event: dict) -> dict | None:
     return None
 
 
+def alert_overview_location(event: dict) -> dict | None:
+    location = verified_overview_location(event)
+    if location is None:
+        return None
+    observation = event.get("map_observation") or {}
+    box = observation.get("capture_box_css") or {}
+    if observation.get("zoom") == 11 and (box.get("width"), box.get("height")) == (860, 720):
+        location["accuracy_m"] = Z11_OVERVIEW_MARGIN_M
+    return location
+
+
 def live_event_url(event: dict) -> str | None:
     url = event.get("event_url")
     identifier = event.get("trfev")
@@ -369,13 +380,9 @@ class Delivery:
         reason = self.rejection_reason(event_key, event)
         if reason != "live_coordinates_missing" or self.live_boundary is None:
             return reason
-        location = verified_overview_location(event)
+        location = alert_overview_location(event)
         if location is None:
             return reason
-        observation = event.get("map_observation") or {}
-        box = observation.get("capture_box_css") or {}
-        if observation.get("zoom") == 11 and (box.get("width"), box.get("height")) == (860, 720):
-            location["accuracy_m"] = Z11_OVERVIEW_MARGIN_M
         return self.rejection_reason(event_key, {**event, "location": location})
 
     async def send(self, bot, include_failed=False, *, only_event_key: str | None = None,

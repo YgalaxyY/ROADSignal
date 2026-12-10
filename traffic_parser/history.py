@@ -3,14 +3,19 @@
 import json
 import math
 from datetime import datetime, timedelta, timezone
+from time import time
+from urllib.parse import urlsplit
 
 from experiments.traffic_canvas.core import MAX_MAP_PREVIEW_BYTES
+from experiments.traffic_canvas.probe import trfev_from_url
 from experiments.traffic_canvas.state import SQLiteState
 
 from .geo import verified_overview_location
+from .live_profile import is_krasnodar_traffic_page
 
 
 MAX_DETAIL_ATTEMPTS = 3
+DETAIL_PREVIEW_RETRY_SECONDS = 60
 MAX_ABSENCE_OBSERVATION_GAP = timedelta(minutes=10)
 
 
@@ -19,13 +24,21 @@ def utc_now():
 
 
 def location_is_more_precise(previous, refined):
-    map_estimates = ("map_center", "map_detail_projection")
-    if previous.get("method") in map_estimates and refined.get("method") in map_estimates:
+    overview = "map_overview_projection"
+    map_estimates = ("map_center", "map_detail_projection", overview)
+    old_method, new_method = previous.get("method"), refined.get("method")
+    if old_method == overview and new_method == "card_description":
+        return True
+    if old_method == "card_description" and new_method == overview:
+        return False
+    if old_method in map_estimates and new_method in map_estimates:
         old_radius = previous.get("accuracy_m")
         new_radius = refined.get("accuracy_m")
         if all(type(radius) in (int, float) and math.isfinite(radius) and radius > 0
                for radius in (old_radius, new_radius)) and old_radius != new_radius:
             return new_radius < old_radius
+        if new_method == overview and old_method != overview:
+            return False
     return None
 
 
@@ -112,6 +125,13 @@ class ParserState(SQLiteState):
                     ALTER TABLE parser_map_previews ADD COLUMN kind TEXT NOT NULL DEFAULT 'detail'
                     CHECK (kind IN ('detail', 'overview'))
                 """)
+            database.execute("""
+                CREATE TABLE IF NOT EXISTS parser_detail_jobs (
+                    trfev TEXT PRIMARY KEY NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at REAL NOT NULL
+                )
+            """)
 
     def register(self, event):
         return self.timings.measure("sqlite", super().register, event)
@@ -122,18 +142,118 @@ class ParserState(SQLiteState):
     def update_location(self, identifier, location):
         return self.timings.measure("sqlite", super().update_location, identifier, location)
 
-    def store_map_preview(self, identifier, image, *, kind="detail"):
+    @staticmethod
+    def _validate_map_preview(image):
         if (not isinstance(image, bytes) or len(image) > MAX_MAP_PREVIEW_BYTES
                 or not image.startswith(b"\xff\xd8") or not image.endswith(b"\xff\xd9")):
             raise ValueError("Снимок карты должен быть JPEG размером до 1 МиБ.")
+
+    def _write_map_preview(self, identifier, image, kind):
+        return bool(self.timings.measure("sqlite", self.database.execute, """
+            INSERT INTO parser_map_previews (trfev, image, kind)
+            SELECT trfev, ?, ? FROM parser_events WHERE trfev = ?
+            ON CONFLICT (trfev) DO UPDATE SET image = excluded.image, kind = excluded.kind
+            WHERE parser_map_previews.kind = 'overview' AND excluded.kind = 'detail'
+        """, (image, kind, identifier)).rowcount)
+
+    def store_map_preview(self, identifier, image, *, kind="detail"):
+        self._validate_map_preview(image)
+        with self.database:
+            return self._write_map_preview(identifier, image, kind)
+
+    @staticmethod
+    def _detail_preview_event(identifier, payload):
+        event = json.loads(payload)
+        if (not isinstance(event, dict) or event.get("trfev") != identifier
+                or event.get("source") != "yandex_live" or event.get("origin") != "live"
+                or event.get("confirmed") is not True or event.get("observation_valid") is not True
+                or not isinstance(event.get("area_id"), str) or not event["area_id"].startswith("overview:")
+                or not isinstance(event.get("event_url"), str)):
+            return None
+        try:
+            parts = urlsplit(event["event_url"])
+        except ValueError:
+            return None
+        if is_krasnodar_traffic_page(parts) and trfev_from_url(parts.geturl()) == identifier:
+            return event
+        return None
+
+    def queue_detail_preview(self, identifier):
+        """Schedule an already alerted ordinary event without resetting its attempt budget."""
+        with self.database:
+            row = self.database.execute("""
+                SELECT e.payload FROM parser_events e
+                WHERE e.trfev = ? AND e.status = 'ACTIVE'
+                    AND NOT EXISTS (SELECT 1 FROM parser_map_previews p WHERE p.trfev = e.trfev AND p.kind = 'detail')
+                    AND NOT EXISTS (SELECT 1 FROM parser_detail_jobs j WHERE j.trfev = e.trfev)
+            """, (identifier,)).fetchone()
+            if row is None or self._detail_preview_event(identifier, row[0]) is None:
+                return False
+            return bool(self.database.execute("""
+                INSERT INTO parser_detail_jobs (trfev, next_attempt_at) VALUES (?, ?)
+                ON CONFLICT (trfev) DO NOTHING
+            """, (identifier, time())).rowcount)
+
+    def next_detail_preview(self, area_id, eligible_ids):
+        """Return one due city job whose ordinary message still awaits a close-up."""
+        eligible_ids = set(eligible_ids)
+        if not eligible_ids:
+            return None
+        rows = self.database.execute("""
+            SELECT e.trfev, e.payload FROM parser_detail_jobs j JOIN parser_events e USING (trfev)
+            WHERE e.status = 'ACTIVE' AND j.attempts < ? AND j.next_attempt_at <= ?
+                AND NOT EXISTS (SELECT 1 FROM parser_map_previews p WHERE p.trfev = e.trfev AND p.kind = 'detail')
+            ORDER BY j.next_attempt_at, j.rowid
+        """, (MAX_DETAIL_ATTEMPTS, time()))
+        for identifier, payload in rows:
+            if identifier in eligible_ids:
+                event = self._detail_preview_event(identifier, payload)
+                if event is not None and same_covered_area(event["area_id"], area_id):
+                    return event
+        return None
+
+    def record_detail_preview_attempt(self, identifier, eligible_ids):
+        """Charge a single attempt immediately before a guarded exact-link navigation."""
+        if identifier not in eligible_ids:
+            return None
+        started = time()
         with self.database:
             changed = self.timings.measure("sqlite", self.database.execute, """
-                INSERT INTO parser_map_previews (trfev, image, kind)
-                SELECT trfev, ?, ? FROM parser_events WHERE trfev = ?
-                ON CONFLICT (trfev) DO UPDATE SET image = excluded.image, kind = excluded.kind
-                WHERE parser_map_previews.kind = 'overview' AND excluded.kind = 'detail'
-            """, (image, kind, identifier)).rowcount
-        return bool(changed)
+                UPDATE parser_detail_jobs SET attempts = attempts + 1, next_attempt_at = ?
+                WHERE trfev = ? AND attempts < ? AND next_attempt_at <= ?
+                    AND EXISTS (SELECT 1 FROM parser_events e WHERE e.trfev = ? AND e.status = 'ACTIVE')
+                    AND NOT EXISTS (SELECT 1 FROM parser_map_previews p WHERE p.trfev = ? AND p.kind = 'detail')
+            """, (started + DETAIL_PREVIEW_RETRY_SECONDS, identifier, MAX_DETAIL_ATTEMPTS, started,
+                  identifier, identifier)).rowcount
+            if changed:
+                return self.database.execute("SELECT attempts FROM parser_detail_jobs WHERE trfev = ?",
+                                             (identifier,)).fetchone()[0]
+        return None
+
+    def defer_detail_preview(self, identifier):
+        """Delay a job that failed before navigation without charging an attempt."""
+        retry_at = time() + DETAIL_PREVIEW_RETRY_SECONDS
+        with self.database:
+            return bool(self.database.execute("""
+                UPDATE parser_detail_jobs SET next_attempt_at = ?
+                WHERE trfev = ? AND attempts < ? AND next_attempt_at < ?
+            """, (retry_at, identifier, MAX_DETAIL_ATTEMPTS, retry_at)).rowcount)
+
+    def complete_detail_preview(self, identifier, image, *, location=None):
+        """Commit a verified close-up and its optional location together while the event is active."""
+        self._validate_map_preview(image)
+        with self.database:
+            self.database.execute("BEGIN IMMEDIATE")
+            started = self.database.execute("""
+                SELECT 1 FROM parser_detail_jobs j JOIN parser_events e USING (trfev)
+                WHERE e.trfev = ? AND e.status = 'ACTIVE' AND j.attempts > 0
+            """, (identifier,)).fetchone()
+            if started is None or not self._write_map_preview(identifier, image, "detail"):
+                return False
+            if location is not None:
+                location = self.record_observation_location(identifier, location)
+                self._fill_location("pending_notifications", identifier, location)
+            return True
 
     def pending(self):
         return self.timings.measure("sqlite", super().pending)

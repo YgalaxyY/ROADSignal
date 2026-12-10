@@ -264,6 +264,8 @@ class YandexMapAdapter:
         self.failed_requests = deque(maxlen=12)
         self.blocked_request = None
         self.page = None
+        self.detail_page = None
+        self.detail_road_event_tiles = RoadEventTiles()
         self.last_action = None
         self.target = profile.camera
         self.card_reader = FreshCardReader(profile.close_selector, self.check_access, self.perform_action)
@@ -382,7 +384,9 @@ class YandexMapAdapter:
             if request.is_navigation_request():
                 main_document = is_main_document(request)
                 self.guard_navigation(request.url, main_document)
-                if not self.blocked and (main_document is None or main_document and request.frame.page != self.page):
+                if not self.blocked and (main_document is None or (
+                    main_document and request.frame.page not in (self.page, self.detail_page)
+                )):
                     self.blocked_request = {**network_location(request.url), "main_document": main_document,
                                             "reason": "unexpected_page"}
                     self.halt("Карта попыталась открыть другую вкладку. Автоматический доступ остановлен.")
@@ -398,17 +402,28 @@ class YandexMapAdapter:
         context.on("response", self.road_event_tiles.response_received)
         context.on("requestfinished", self.road_event_tiles.request_finished)
         context.on("requestfailed", self.road_event_tiles.request_failed)
+        context.on("response", self.detail_road_event_tiles.response_received)
+        context.on("requestfinished", self.detail_road_event_tiles.request_finished)
+        context.on("requestfailed", self.detail_road_event_tiles.request_failed)
 
     def observe_road_event_request(self, request):
-        if self.page is None or request.resource_type not in ("document", "image"):
+        if request.resource_type not in ("document", "image"):
             return
         with suppress(PlaywrightError):
-            if request.frame != self.page.main_frame:
+            frame = request.frame
+            page = frame.page
+            if frame != page.main_frame:
+                return
+            if page == self.page:
+                tiles = self.road_event_tiles
+            elif page == self.detail_page:
+                tiles = self.detail_road_event_tiles
+            else:
                 return
             if request.is_navigation_request():
-                self.road_event_tiles.reset()
+                tiles.reset()
             else:
-                self.road_event_tiles.request_started(request)
+                tiles.request_started(request)
 
     def check_access(self, page):
         self.check_halted()
@@ -425,35 +440,45 @@ class YandexMapAdapter:
         self.road_event_tiles.reset()
         if self.permit is not None:
             # Playwright routing handles other pages and resource requests, but skips redirect hops.
-            session = page.context.new_cdp_session(page)
-            frame_id = session.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
-
-            def guard_document(event):
-                url = event["request"]["url"]
-                main_document = event["frameId"] == frame_id
-                request_id = {"requestId": event["requestId"]}
-                if "responseStatusCode" in event:
-                    status = event["responseStatusCode"]
-                    location = network_location(url)
-                    if main_document:
-                        self.document_responses.append({**location, "status": status})
-                    if status in ACCESS_STATUSES and not self.blocked:
-                        retry_after = next((header["value"] for header in event.get("responseHeaders", ())
-                                            if header["name"].lower() == "retry-after"), "")
-                        self.observe_restriction(status, location["host"], "document", main_document, retry_after)
-                    # Continue the received response; subsequent request stages honor the stop.
-                    session.send("Fetch.continueRequest", request_id)
-                    return
-                self.guard_navigation(url, main_document)
-                if self.blocked:
-                    session.send("Fetch.failRequest", request_id | {"errorReason": "BlockedByClient"})
-                else:
-                    session.send("Fetch.continueRequest", request_id)
-
-            session.on("Fetch.requestPaused", guard_document)
-            session.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": stage}
-                                                       for stage in ("Request", "Response")]})
+            self.guard_document_session(page, page.context.new_cdp_session(page))
         return page.locator(self.profile.map_selector)
+
+    def register_detail_page(self, page, session):
+        self.require_event_access()
+        if self.detail_page is not None or page == self.page or page.url != "about:blank":
+            raise ValueError("Для крупного плана нужна отдельная пустая вкладка.")
+        self.guard_document_session(page, session)
+        self.detail_road_event_tiles.reset()
+        self.detail_page = page
+
+    def guard_document_session(self, page, session):
+        frame_id = session.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
+
+        def guard_document(event):
+            url = event["request"]["url"]
+            main_document = event["frameId"] == frame_id
+            request_id = {"requestId": event["requestId"]}
+            if "responseStatusCode" in event:
+                status = event["responseStatusCode"]
+                location = network_location(url)
+                if main_document and page == self.page:
+                    self.document_responses.append({**location, "status": status})
+                if status in ACCESS_STATUSES and not self.blocked:
+                    retry_after = next((header["value"] for header in event.get("responseHeaders", ())
+                                        if header["name"].lower() == "retry-after"), "")
+                    self.observe_restriction(status, location["host"], "document", main_document, retry_after)
+                # Continue the received response; subsequent request stages honor the stop.
+                session.send("Fetch.continueRequest", request_id)
+                return
+            self.guard_navigation(url, main_document)
+            if self.blocked:
+                session.send("Fetch.failRequest", request_id | {"errorReason": "BlockedByClient"})
+            else:
+                session.send("Fetch.continueRequest", request_id)
+
+        session.on("Fetch.requestPaused", guard_document)
+        session.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": stage}
+                                                   for stage in ("Request", "Response")]})
 
     def perform_action(self, page, operation, *args, **kwargs):
         self.check_halted()
