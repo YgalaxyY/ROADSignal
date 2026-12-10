@@ -97,7 +97,7 @@ class OsmRoads:
         return cls(tuple(road for element in document["elements"] if (road := _named_road(element)) is not None))
 
     @lru_cache(maxsize=1024)
-    def place_near(self, point: Coordinates, radius_m: float) -> str | None:
+    def place_near(self, point: Coordinates, radius_m: float, *, list_landmarks=False) -> str | None:
         if not math.isfinite(radius_m) or radius_m <= 0:
             raise ValueError("Радиус поиска улицы должен быть положительным и конечным.")
         latitude, longitude = point.latitude, point.longitude
@@ -143,6 +143,8 @@ class OsmRoads:
             nearest_by_name.setdefault(road.name.casefold(), (math.sqrt(distance_squared), road.name))
         if not nearest_by_name:
             return None
+        if list_landmarks:
+            return ", ".join(name for _, name in list(nearest_by_name.values())[:2])
         if len(nearest_by_name) == 1:
             return next(iter(nearest_by_name.values()))[1]
 

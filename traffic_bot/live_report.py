@@ -280,13 +280,23 @@ def coverage_lines(db, start, end):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Отчёт ROADSignal о первых доставках и кадрах обзора по МСК.")
     parser.add_argument("--db", type=Path, required=True, help="существующая база Telegram")
-    parser.add_argument("--date", type=date.fromisoformat, default=datetime.now(KRASNODAR_TIME).date(),
+    period = parser.add_mutually_exclusive_group()
+    period.add_argument("--last-24h", action="store_true", help="последние 1440 завершённых минут")
+    period.add_argument("--date", type=date.fromisoformat,
                         metavar="YYYY-MM-DD")
     parser.add_argument("--since", type=lambda value: datetime.strptime(value, "%H:%M").time(),
-                        default=time.min, metavar="HH:MM", help="начало интервала в выбранную дату по МСК")
+                        metavar="HH:MM", help="начало интервала в выбранную дату по МСК")
     args = parser.parse_args(argv)
-    start = datetime.combine(args.date, args.since, tzinfo=KRASNODAR_TIME)
-    end = datetime.combine(args.date + timedelta(days=1), time.min, tzinfo=KRASNODAR_TIME)
+    now = datetime.now(KRASNODAR_TIME)
+    if args.last_24h:
+        if args.since is not None:
+            parser.error("--since задаёт начало внутри календарной даты")
+        end = now.replace(second=0, microsecond=0)
+        start = end - timedelta(days=1)
+    else:
+        day = args.date or now.date()
+        start = datetime.combine(day, args.since or time.min, tzinfo=KRASNODAR_TIME)
+        end = datetime.combine(day + timedelta(days=1), time.min, tzinfo=KRASNODAR_TIME)
     history_path = args.db.with_name(f"{args.db.stem}-live-parser.db")
     try:
         with open_read_only(history_path) as db:
@@ -294,12 +304,12 @@ def main(argv=None):
             coverage = coverage_lines(db, start, end)
         with open_read_only(args.db) as db:
             deliveries = delivery_records(db, events)
-        totals, publication_verdicts, api_verdicts, lines = event_report(events, deliveries, args.date)
+        totals, publication_verdicts, api_verdicts, lines = event_report(events, deliveries, start.date())
     except (OSError, sqlite3.Error):
         parser.exit(2, "Не удалось прочитать существующие базы Telegram и парсера.\n")
     except ValueError as error:
         parser.exit(2, f"Не удалось сформировать отчёт. {error}\n")
-    print(f"ROADSignal · {args.date:%d.%m.%Y} с {start:%H:%M} МСК")
+    print(f"ROADSignal · {start:%d.%m.%Y %H:%M} — {end:%d.%m.%Y %H:%M} МСК")
     print(f"Новых ДТП {len(events)} · доставлено хотя бы раз {totals['sent']} · "
           f"без подтверждённой обычной доставки {totals['unfinished']} · без обычного задания {totals['no_task']}")
     print("От минуты карточки до публикации обычных сообщений в Telegram")

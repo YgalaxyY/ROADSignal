@@ -94,14 +94,18 @@ def local_place_hint(event: dict, roads: OsmRoads) -> str | None:
         return None
     # Match the map landmark at the location of the pin; its uncertainty belongs
     # in the label. Expanding this search to 800 m could pick a different junction.
-    place = roads.place_near(Coordinates(point["latitude"], point["longitude"]), 25)
-    if not place:
+    pin = Coordinates(point["latitude"], point["longitude"])
+    place = roads.place_near(pin, 25)
+    if place:
+        place = place.removeprefix("Ориентир — ")
+        if place.startswith("У перекрёстка "):
+            place = "перекрёсток " + place.removeprefix("У перекрёстка ")
+        prefix = "Ориентир по общему плану" if coarse else "Ориентир на карте"
+        label = f"{prefix} — {place}"
+    elif nearby := roads.place_near(pin, 100, list_landmarks=True):
+        label = f"Улицы рядом с примерной точкой — {nearby}"
+    else:
         return None
-    place = place.removeprefix("Ориентир — ")
-    if place.startswith("У перекрёстка "):
-        place = "перекрёсток " + place.removeprefix("У перекрёстка ")
-    prefix = "Ориентир по общему плану" if coarse else "Ориентир на карте"
-    label = f"{prefix} — {place}"
     if type(accuracy_m) in (float, int) and math.isfinite(accuracy_m) and accuracy_m > 0:
         label += f" (радиус около {math.ceil(accuracy_m)} м)"
     return label
