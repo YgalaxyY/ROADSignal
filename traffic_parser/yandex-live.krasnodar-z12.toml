@@ -27,6 +27,6 @@ flat = ".map-tilt-rotate-control__tilt:not(._tilted)"
 
 [overview]
 bounds = [38.76, 44.96, 39.16, 45.19]
-detector_threshold = 0.70
+detector_threshold = 0.64
 frame_interval_ms = 2000
 viewport = [1820, 1120]

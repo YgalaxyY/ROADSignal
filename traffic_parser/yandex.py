@@ -997,6 +997,7 @@ class YandexMapsSource:
         self.overview_fingerprints = {}
         self.confirmed_overview_markers: dict[tuple[int, int], ConfirmedOverviewMarker] = {}
         self.overview_attempt_times: dict[tuple[int, int], float] = {}
+        self.overview_repaint_order = None
         self.overview_recent_attempts = deque(maxlen=OVERVIEW_ATTEMPT_MEMORY_SIZE)
         self.overview_candidate_sightings: dict[tuple[int, int], tuple] = {}
         self.unread_overview_positions = set()
@@ -2233,6 +2234,35 @@ class YandexMapsSource:
                 return then
         return None
 
+    def overview_repaint_order_hints(self, hits, partial):
+        batch = self.road_event_batch
+        captured = self.snapshot.captured_monotonic
+        pending = self.overview_repaint_order
+        if pending is not None and pending[0] != batch:
+            self.overview_repaint_order = pending = None
+        if batch is None or captured is None:
+            return set()
+        if not hits and not partial:
+            if pending is None:
+                # Chrome can paint the icons after one complete but empty frame.
+                # Keep only exact pixel hints for the queue, separate from current ID evidence.
+                hints = {position: marker.fingerprint for position, marker in self.confirmed_overview_markers.items()
+                         if marker.batch is not None and not marker.fingerprint[3]}
+                if hints:
+                    self.overview_repaint_order = batch, captured, hints
+            elif captured - pending[1] >= self.profile.frame_interval_ms / 1000:
+                self.overview_repaint_order = None
+            return set()
+        if pending is None:
+            return set()
+        _, first_empty, hints = pending
+        restored = {position for position, fingerprint in hints.items()
+                    if self.overview_fingerprints.get(position) == fingerprint}
+        hints = {position: fingerprint for position, fingerprint in hints.items()
+                 if position in restored or (partial and self.overview_card_covers(position, max(fingerprint[:2]) / 2 + 5))}
+        self.overview_repaint_order = (batch, first_empty, hints) if hints else None
+        return restored
+
     def select_candidates(self, hits, image, retry_details, *, force_reobserve=False, limit_detail_rechecks=False,
                           paced=False, reuse_batch=False):
         if self.profile.overview is None:
@@ -2295,6 +2325,7 @@ class YandexMapsSource:
                         # A prior click orders reads only and does not change observation or retry state.
                         priority_hints[position] = attempted
         if paced:
+            repainted = self.overview_repaint_order_hints(hits, partial)
             self.unread_overview_positions = {(hit.x, hit.y) for hit in selected}
             positions = {(hit.x, hit.y) for hit in hits}
             self.overview_attempt_times = {pos: checked for pos, checked in self.overview_attempt_times.items()
@@ -2316,7 +2347,12 @@ class YandexMapsSource:
                 fallback = marker.checked_at if marker else priority_hints.get(position, 0)
                 return self.overview_attempt_times.get(position, fallback)
 
-            selected.sort(key=last_attempt)
+            def read_order(hit):
+                position = hit.x, hit.y
+                previously_seen = position in repainted or position in observed or position in self.overview_attempt_times
+                return bool(repainted and previously_seen), last_attempt(hit)
+
+            selected.sort(key=read_order)
             ready = self.controller.adapter.action_ready(now)
             self.park_overview_read = self.direct_overview_reads and self.road_event_batch is not None
             if partial:
@@ -2364,7 +2400,8 @@ class YandexMapsSource:
                 selected = selected[:1] if ready and not (sector_turn or refresh_turn or self.background_city_slot) else []
                 if selected and any(hit is selected[0] for _, _, hit in due_for_details):
                     self.park_overview_read = False
-            if selected and last_attempt(selected[0]) <= 0 and wanted > 1:
+            if (selected and last_attempt(selected[0]) <= 0 and wanted > 1
+                    and (selected[0].x, selected[0].y) not in repainted):
                 LOG.info("overview_new_marker_first candidates_waiting=%d", wanted - 1)
         for hit in selected:
             position = hit.x, hit.y
@@ -2471,6 +2508,7 @@ class YandexMapsSource:
             if layout != self.overview_layout and (layout is not None or self.parked_overview_card is None):
                 self.confirmed_overview_markers.clear()
                 self.overview_attempt_times.clear()
+                self.overview_repaint_order = None
                 self.overview_candidate_sightings.clear()
                 self.unread_overview_positions.clear()
                 self.overview_layout = layout
