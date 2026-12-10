@@ -317,8 +317,6 @@ class CityDetailJobs:
             self.attempt = self.state.record_detail_preview_attempt(identifier, current)
             if self.attempt:
                 self.last_photo_navigation_at = monotonic()
-                if photo_reserved:
-                    source.last_maintenance_city_slot = self.last_photo_navigation_at
                 LOG.info("background_marker_action_slot trfev=%s attempt=%d reserved=%s queued_s=%.2f",
                          identifier, self.attempt, photo_turn, self.last_photo_navigation_at - self.photo_selected_at)
             return self.attempt
@@ -334,9 +332,12 @@ class CityDetailJobs:
             LOG.info("background_marker_location_stored trfev=%s method=%s", identifier, location.method)
             return True
 
+        previous_action = source.controller.adapter.last_action
         result = self.stepper.step(self.event, allow_action=(allow_action or photo_turn), begin_attempt=begin_attempt,
                                    allow_setup=True, allow_capture=True, on_location=on_location,
                                    stop_event=self.stop_event)
+        if photo_reserved and source.controller.adapter.last_action != previous_action:
+            source.last_maintenance_city_slot = source.controller.adapter.last_action
         if result.state == "waiting":
             return location_ready
         event = self.event
