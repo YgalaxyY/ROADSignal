@@ -1660,12 +1660,30 @@ class YandexMapsSource:
             controller.adapter.check_halted()
             controller.reload_required = True
 
-    def recently_read_for_refresh(self, position, now):
-        fingerprint = self.overview_fingerprints.get(position)
+    def recently_read_for_refresh(self, position, now, fingerprint=None):
+        if fingerprint is None:
+            fingerprint = self.overview_fingerprints.get(position)
         if fingerprint is None or fingerprint[3]:
             return False
         last_read = self.remembered_overview_attempt(position, fingerprint, now, exact_confirmed=True)
         return last_read is not None and now - last_read < OVERVIEW_MARKER_RECHECK_SECONDS
+
+    def parked_unread_positions(self, now):
+        card = self.parked_overview_card
+        if card is None or self.snapshot is None:
+            return set()
+        clean = card["clean_overview"]
+        if (self.road_event_batch is None or self.road_event_batch != clean["batch"]
+                or now - clean["captured_at"] > 4 * self.profile.min_interval_ms / 1000):
+            return set()
+        # Until the first verified frame after a click or direct switch, the last
+        # balloon box belongs to the previous view. Protect the saved queue for that frame.
+        has_current_box = self.overview_card_box is not None and self.overview_card_marker == card["position"]
+        return {position for position, (fingerprint, _, batch) in clean["unread_sightings"].items()
+                if batch == self.road_event_batch and position != card["position"]
+                and position not in self.overview_attempt_times
+                and not self.recently_read_for_refresh(position, now, fingerprint)
+                and (not has_current_box or self.overview_card_covers(position, max(fingerprint[:2]) / 2 + 5))}
 
     def refresh_from_parked_overview(self, now):
         controller = self.controller
@@ -1697,14 +1715,9 @@ class YandexMapsSource:
             # A complete batch can bring new pixels even when its version is unchanged.
             LOG.info("overview_card_refresh_deferred reason=new_tile_batch")
             return False
-        if not peer_refresh:
-            sightings = self.overview_candidate_sightings | clean_overview["unread_sightings"]
-            for position, (fingerprint, _, seen_batch) in sightings.items():
-                if (position != card["position"] and position not in self.overview_attempt_times
-                        and seen_batch is not None and seen_batch[0] == self.road_event_required
-                        and self.overview_card_covers(position, radius=max(fingerprint[:2]) / 2 + 5)):
-                    LOG.info("overview_card_refresh_deferred reason=occluded_position")
-                    return False
+        if not peer_refresh and self.parked_unread_positions(now):
+            LOG.info("overview_card_refresh_deferred reason=occluded_position")
+            return False
         overview_url = clean_overview["url"]
         target = urlsplit(overview_url)
         page = controller.page
@@ -2352,7 +2365,7 @@ class YandexMapsSource:
         return restored
 
     def select_candidates(self, hits, image, retry_details, *, force_reobserve=False, limit_detail_rechecks=False,
-                          paced=False, reuse_batch=False):
+                          paced=False, reuse_batch=False, startup_positions=()):
         if self.profile.overview is None:
             return hits
         self.paced_selection = paced
@@ -2443,10 +2456,12 @@ class YandexMapsSource:
                 return position not in repainted and position not in observed and position not in self.overview_attempt_times
 
             def read_order(hit):
-                return bool(repainted and not needs_first_read(hit)), last_attempt(hit)
+                return (bool(repainted and not needs_first_read(hit)), last_attempt(hit),
+                        (hit.x, hit.y) in startup_positions)
 
             selected.sort(key=read_order)
-            unread_candidate = any(
+            hidden = self.parked_unread_positions(now) if partial else set()
+            unread_candidate = bool(hidden) or any(
                 needs_first_read(hit) and not self.recently_read_for_refresh((hit.x, hit.y), now)
                 for hit in selected
             )
@@ -2462,7 +2477,7 @@ class YandexMapsSource:
                 refresh_due = any(deadline is not None and deadline <= now
                                   and not self.unread_candidate_has_priority(now, deadline)
                                   for deadline in (self.overview_recheck_at(), self.removal_recheck_at))
-                can_switch = (self.parked_overview_card["switches"] == 0 and not refresh_due
+                can_switch = (not hidden and self.parked_overview_card["switches"] == 0 and not refresh_due
                               and first_delivery_priority != "due")
                 switch_to = []
                 if ready and self.park_overview_read and can_switch:
@@ -2482,7 +2497,11 @@ class YandexMapsSource:
                             break
                 selected = switch_to
                 if ready and not selected:
-                    if not self.refresh_from_parked_overview(now):
+                    if hidden:
+                        LOG.info("overview_card_reveal_unread positions=%d", len(hidden))
+                        self.unread_overview_positions.update(hidden)
+                        self.clear_parked_overview_card()
+                    elif not self.refresh_from_parked_overview(now):
                         self.clear_parked_overview_card()
             else:
                 self.first_delivery_city_slot = (first_delivery_priority == "due" or (
@@ -2613,7 +2632,7 @@ class YandexMapsSource:
         self.area_id, camera = next(self.areas) if self.areas is not None else ("pilot", self.profile.camera)
         if self.service_before_capture is not None:
             now = time.monotonic()
-            self.service_before_capture(first_read_waiting=any(
+            self.service_before_capture(first_read_waiting=bool(self.parked_unread_positions(now)) or any(
                 position not in self.overview_attempt_times and not self.recently_read_for_refresh(position, now)
                 for position in self.unread_overview_positions
             ))
@@ -2692,13 +2711,18 @@ class YandexMapsSource:
                 ))
                 if reply.get("kept_open") or reply.get("cleanup_pending"):
                     switches = 0 if previous_reply is None else previous_reply["switches"] + 1
-                    clean_overview = (previous_reply["clean_overview"] if previous_reply is not None else {
-                        "url": overview.camera["url"], "batch": self.road_event_batch,
-                        "unread_sightings": {
+                    if previous_reply is None:
+                        clean_overview = {"url": overview.camera["url"], "batch": self.road_event_batch,
+                                          "captured_at": overview.captured_monotonic, "unread_sightings": {}}
+                    else:
+                        clean_overview = previous_reply["clean_overview"]
+                    if clean_overview["batch"] == self.road_event_batch:
+                        # The current sightings carry still-occluded positions and newly
+                        # visible pixels. Never renew the lifetime of the last clean view.
+                        clean_overview["unread_sightings"] = {
                             pos: sighting for pos, sighting in self.overview_candidate_sightings.items()
                             if pos not in self.overview_attempt_times and sighting[2] == self.road_event_batch
-                        },
-                    })
+                        }
                     self.parked_overview_card = {**reply, "overview": overview,
                                                  "position": position, "page": self.controller.page,
                                                  "switches": switches, "clean_overview": clean_overview}

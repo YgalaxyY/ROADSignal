@@ -284,6 +284,7 @@ class CityDetailJobs:
         reused = current is not None and self.stepper.retarget_prepared(candidate)
         if not reused:
             self.close_photo()
+        if not reused or identifier != current:
             self.photo_selected_at = now
         self.event = candidate
         self.photo_confirmed_at = now if identifier in confirmed else None

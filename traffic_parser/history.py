@@ -197,6 +197,23 @@ class ParserState(SQLiteState):
                 return
             cursor = rows[-1][2], rows[-1][0]
 
+    def recent_city_positions(self, area_id, snapshot, max_age):
+        """Exact recent city pixels for ordering the first click after a restart."""
+        camera = snapshot.camera
+        if not camera.get("overview_projection_verified"):
+            return set()
+        positions = set()
+        batches = self.recent_overview_batches(area_id, snapshot.observed_at, max_age, 32)
+        for event in next(batches, []):
+            view = event.get("map_observation") or {}
+            if (event["area_id"] != area_id or view.get("sector") or view.get("detail_only")
+                    or any(view.get(key) != camera[key] for key in ("center", "zoom", "capture_box_css"))):
+                continue
+            marker = view.get("marker_css") or {}
+            if isinstance(marker.get("x"), int) and isinstance(marker.get("y"), int):
+                positions.add((marker["x"], marker["y"]))
+        return positions
+
     def sector_after_removal(self, identifier, generation):
         row = self.database.execute("SELECT payload, removed_at FROM parser_events WHERE trfev = ? AND status = 'REMOVED'",
                                     (identifier,)).fetchone()

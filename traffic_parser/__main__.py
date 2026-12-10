@@ -114,9 +114,10 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
     pending_presence_check = True
     paced_overview = fast_overview_preview is not None and isinstance(source, YandexMapsSource)
     city_archive = None
+    startup_order = None
 
     def detect(image):
-        nonlocal pending_presence_check
+        nonlocal pending_presence_check, startup_order
         source.candidates = timings.measure("detect", detector, image)
         if isinstance(source, YandexMapsSource):
             partial = source.overview_card_box is not None
@@ -141,10 +142,25 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             ready_for_recheck = not paced_overview or source.controller.adapter.action_ready(time.monotonic())
             explicit_recheck = on_reobserved is not None or (ready_for_recheck and force_reobserve is not None
                                                             and force_reobserve())
+            old_positions = ()
+            if (paced_overview and not partial and generation is not None
+                    and len(source.candidates) > 1 and not source.overview_recent_attempts
+                    and source.snapshot.camera.get("overview_projection_verified")):
+                camera = source.snapshot.camera
+                geometry = (source.area_id, camera["center"], camera["zoom"], camera["capture_box_css"])
+                if startup_order is None:
+                    positions = state.recent_city_positions(source.area_id, source.snapshot, ROAD_EVENT_MAX_AGE)
+                    startup_order = (geometry, source.snapshot.captured_monotonic, positions)
+                    LOG.info("overview_startup_read_order matched=%d candidates=%d",
+                             sum((hit.x, hit.y) in positions for hit in source.candidates), len(source.candidates))
+                elapsed = source.snapshot.captured_monotonic - startup_order[1]
+                if geometry == startup_order[0] and elapsed < 2 * source.profile.min_interval_ms / 1000:
+                    old_positions = startup_order[2]
             selected = source.select_candidates(
                 source.candidates, image, retry_details if retry_pending_details is not None else None,
                 force_reobserve=explicit_recheck or pending_presence_check, limit_detail_rechecks=on_confirmed is not None,
                 paced=paced_overview, reuse_batch=paced_overview and pending_presence_check and not explicit_recheck,
+                startup_positions=old_positions,
             )
             if city_archive is not None and not partial and source.coverage_ids == {source.area_id}:
                 city_archive.observe(source.snapshot, source.area_id, generation, source.road_event_layer,
