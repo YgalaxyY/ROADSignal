@@ -18,7 +18,8 @@ LOG = logging.getLogger(__name__)
 
 
 class CityDetailJobs:
-    def __init__(self, source, state, waiting_ids, photo_location, stop_event, *, sector_profile=None):
+    def __init__(self, source, state, waiting_ids, photo_location, stop_event, *, sector_profile=None,
+                 reference_path=None):
         self.source = source
         self.state = state
         self.waiting_ids = waiting_ids
@@ -31,6 +32,7 @@ class CityDetailJobs:
         self.on_sector_location = None
         self.sector_priority_until = 0.0
         self.last_sector_attempt = 0.0
+        self.reference_path = reference_path
         self.event = None
         self.assigned = set()
         self.next_queue_check = 0.0
@@ -57,6 +59,24 @@ class CityDetailJobs:
 
     def sector_before_city(self, now):
         return self.sector_has_priority(now) and self.source.last_city_attempt > self.last_sector_attempt
+
+    def save_reference(self, frame):
+        city = self.source.snapshot
+        generation = self.source.road_event_generation
+        if (self.reference_path is None or city.png is None or generation is None
+                or generation.strftime("%Y.%m.%d.%H.%M.%S") != frame.batch[0]):
+            return
+        prefix, self.reference_path = self.reference_path, None
+        try:
+            for name, image in (("city", city.png), ("north", frame.snapshot.png)):
+                path = prefix.with_name(f"{prefix.stem}-reference-{name}.png")
+                temporary = path.with_suffix(".tmp")
+                temporary.write_bytes(image)
+                temporary.replace(path)
+            LOG.info("sector_reference_saved city_at=%s north_at=%s version=%s", city.observed_at,
+                     frame.snapshot.observed_at, frame.batch[0])
+        except OSError as error:
+            LOG.warning("sector_reference_save_failed error=%s", type(error).__name__)
 
     def tick(self, *, full, observed_ids, removed_ids):
         if self.stop_event is not None and self.stop_event.is_set():
@@ -113,8 +133,11 @@ class CityDetailJobs:
                 # The warm sector can capture pixels even while the city or a photo owns the next action.
                 frame = self.sector.tick(allow_action=allow_action and self.event is None and not self.refinement.due,
                                          allow_frame=True, stop_event=self.stop_event)
-                if frame is not None and self.reader.offer(frame, self.sector.frame_is_current):
-                    self.sector_priority_until = monotonic() + 2 * source.profile.min_interval_ms / 1000
+                if frame is not None:
+                    if self.reader.offer(frame, self.sector.frame_is_current):
+                        self.sector_priority_until = monotonic() + 2 * source.profile.min_interval_ms / 1000
+                    elif full and not frame.hits and not source.candidates:
+                        self.save_reference(frame)
             sector_turn = (full and not source.parked_overview_card and not source.controller.reload_required
                            and self.sector_before_city(now))
             initial_action = allow_action or sector_turn or (city_clear and self.sector_has_priority(now))

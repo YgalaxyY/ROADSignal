@@ -598,7 +598,8 @@ class LiveMonitor:
                                   fast_overview_preview=fast_overview_preview if fast_overview_enabled else None,
                                   waiting_detail_ids=waiting_detail_ids if fast_overview_enabled else None,
                                   photo_location=photo_location if fast_overview_enabled else None,
-                                  sector_profile=self.sector_profile, sector_needs_location=sector_needs_location)
+                                  sector_profile=self.sector_profile, sector_needs_location=sector_needs_location,
+                                  save_sector_reference=self.handlers.owner_only and self.sector_profile is not None)
                 finally:
                     if adapter.access_restriction is not None:
                         store.set_live_restriction(adapter.access_restriction)

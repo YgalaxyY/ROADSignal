@@ -41,14 +41,16 @@ _GEOMETRY = """(map, selectors) => {
         return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible';
     };
     const matches = selector => [...document.querySelectorAll(selector)].filter(visible);
-    if (matches(selectors.map).length !== 1 || matches(selectors.ready).length !== 1) return null;
+    if (matches(selectors.map).length !== 1) return {issue: 'map_count'};
+    if (matches(selectors.ready).length !== 1) return {issue: 'app_loading'};
     const controls = matches('[role="checkbox"][aria-checked="true"]').filter(el =>
         /^(Дорожные события|Road events|Traffic alerts|Yol uyarıları)$/i.test(el.textContent.trim()));
-    if (controls.length !== 1) return null;
+    if (controls.length !== 1) return {issue: 'road_events_control_' + controls.length};
     const flat = matches(selectors.flat).length === 1;
-    if (!flat && document.querySelectorAll('.map-tilt-rotate-control__tilt').length) return null;
+    if (!flat && matches('.map-tilt-rotate-control__tilt').length) return {issue: 'visible_tilt_control'};
     const box = map.getBoundingClientRect();
-    if (box.left < 0 || box.top < 0 || box.right > innerWidth || box.bottom > innerHeight) return null;
+    if (box.left < 0 || box.top < 0 || box.right > innerWidth || box.bottom > innerHeight)
+        return {issue: 'map_clipped'};
     return {box: {x: box.x, y: box.y, width: box.width, height: box.height},
             viewport: {width: innerWidth, height: innerHeight}, dpr: devicePixelRatio, flat};
 }"""
@@ -92,6 +94,7 @@ class SectorWatch:
         self.last_log_frames = 0
         self.longest_gap = 0.0
         self.last_wait_log = None
+        self.window_issue = None
 
     def close(self):
         self.background.close()
@@ -153,7 +156,7 @@ class SectorWatch:
                        and now - self.navigated_at >= ROAD_EVENT_RECHECK_SECONDS)
         if geometry is None or batch is None:
             self.unavailable_since = self.unavailable_since or now
-            reason = reason if geometry is not None else "unverified_window"
+            reason = reason if geometry is not None else self.window_issue
             if self.last_wait_log is None or now - self.last_wait_log >= HEARTBEAT_SECONDS:
                 age = (datetime.now(timezone.utc) - generation).total_seconds() if generation else None
                 LOG.info("sector_north_wait reason=%s version=%s age_s=%s", reason, self.version, age)
@@ -211,11 +214,16 @@ class SectorWatch:
     def _geometry(self):
         page = self.background.page
         if page is None or page.is_closed() or page.url == "about:blank":
+            self.window_issue = "page_loading"
             return None
         self.adapter.check_access(page)
         parts = urlsplit(page.url)
-        if (parts.hostname != REGIONAL_MAP_HOST or not is_krasnodar_traffic_page(parts)
-                or not matches_camera(camera_from_url(page.url), self.profile.camera)):
+        if parts.hostname != REGIONAL_MAP_HOST or not is_krasnodar_traffic_page(parts):
+            self.window_issue = "map_route"
+            return None
+        actual = camera_from_url(page.url)
+        if not matches_camera(actual, self.profile.camera):
+            self.window_issue = f"camera_{actual}"
             return None
         try:
             geometry = self.background.region.evaluate(_GEOMETRY, {
@@ -224,17 +232,26 @@ class SectorWatch:
             }, timeout=80)
         except PlaywrightTimeout:
             self.adapter.check_halted()
+            self.window_issue = "map_dom_timeout"
             return None
-        if geometry is None or geometry["viewport"] != VIEWPORT or geometry["dpr"] != 1:
+        if geometry is None or "issue" in geometry:
+            self.window_issue = geometry["issue"] if geometry else "map_dom_missing"
+            return None
+        if geometry["viewport"] != VIEWPORT or geometry["dpr"] != 1:
+            viewport = geometry["viewport"]
+            self.window_issue = f"viewport_{viewport['width']}x{viewport['height']}_dpr_{geometry['dpr']}"
             return None
         box = geometry["box"]
         if (box["width"], box["height"]) != MAP_SIZE:
+            self.window_issue = f"map_{box['width']}x{box['height']}"
             return None
         cx, cy = self.center
         left, top, right, bottom = self.projected_bounds
         if (max(cx - left, right - cx) > box["width"] / 2 - GRID_EDGE_X_CSS
                 or max(cy - top, bottom - cy) > box["height"] / 2 - GRID_EDGE_Y_CSS):
+            self.window_issue = "sector_outside_frame"
             return None
+        self.window_issue = None
         return geometry
 
     def _batch(self):

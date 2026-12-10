@@ -101,7 +101,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
         max_errors=5, diagnostic_limit=40, startup_ms=None, stop_event=None, quiet_first_pass=False,
         on_reobserved=None, retry_pending_details=None, force_reobserve=None, on_confirmed=None,
         fast_overview_preview=None, waiting_detail_ids=None, photo_location=None, sector_profile=None,
-        sector_needs_location=None):
+        sector_needs_location=None, save_sector_reference=False):
     if output_directory is not None:
         output_directory.mkdir(parents=True, exist_ok=True)
     timings = source.timings
@@ -154,7 +154,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
         detail_jobs = None
         if paced_overview and waiting_detail_ids is not None and photo_location is not None:
             detail_jobs = CityDetailJobs(source, state, waiting_detail_ids, photo_location, stop_event,
-                                         sector_profile=sector_profile)
+                                         sector_profile=sector_profile,
+                                         reference_path=state_path if save_sector_reference else None)
             cleanup.callback(detail_jobs.close)
             if sector_profile is not None:
                 source.sector_has_priority = detail_jobs.sector_has_priority
