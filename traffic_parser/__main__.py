@@ -9,6 +9,7 @@ import statistics
 import sys
 import time
 from collections import defaultdict, deque
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from hashlib import sha256
 from itertools import cycle as repeat
@@ -145,7 +146,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             )
         return source.candidates
 
-    with event_store(state_path) as db:
+    with event_store(state_path) as db, ExitStack() as cleanup:
         state = ParserState(db, timings, source.name)
         covered = state.successful_areas() if quiet_first_pass else None
 
@@ -153,7 +154,11 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             return covered is None or bool(source.coverage_ids and source.coverage_ids <= covered)
 
         def publish(event):
-            if coverage_ready():
+            # A durable notification from an initialized area can survive a restart
+            # whose first frame is unavailable. Use the event's area when draining it.
+            area = event.get("area_id")
+            initialized = area in covered if covered is not None and area else coverage_ready()
+            if initialized:
                 timings.measure("terminal", output, {"kind": "new_event", "source": source.name, **event})
 
         def publish_confirmed(event):
@@ -187,6 +192,14 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                               defer_enrichment=lambda: (source.deferred_candidates > 0 or source.overview_recheck_due(time.monotonic())
                                                         or source.parked_overview_card is not None)
                               if paced_overview else False)
+        if paced_overview and on_confirmed is not None:
+            def record_detail_card(reply, observation, location, preview):
+                if not coverage_ready() or state.has_seen(reply["trfev"]):
+                    return False
+                return processor.record_detail_card(reply, source.name, observation, location, preview)
+
+            source.on_detail_card = record_detail_card
+            cleanup.callback(setattr, source, "on_detail_card", None)
         for cycle, name, result in monitor(source, processor, cycle_config, sleep=wait, stop_event=stop_event):
             snapshot = source.snapshot
             candidate_count = len(source.candidates)
@@ -209,8 +222,18 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 status = "degraded"
             else:
                 status = "events" if result["events"] or cached_candidates or deferred_candidates else "empty"
-            if not (partial_overview or resting_overview):
-                timings.measure("sqlite", state.record_area, source.area_id, status)
+            area_status = None if partial_overview or resting_overview else status
+            city_overview = isinstance(source, YandexMapsSource) and source.profile.overview is not None
+            full_frame = bool(city_overview and result["available"] and not partial_overview
+                              and snapshot.application_ready and snapshot.data_freshness == "confirmed"
+                              and source.coverage_ids == {source.area_id})
+            if city_overview:
+                timings.measure("sqlite", state.record_area, source.area_id, area_status,
+                                frame_at=snapshot.observed_at or utc_now(), full_frame=full_frame,
+                                deferred=deferred_candidates > 0,
+                                errors=status in ("unavailable", "degraded", "read_error"))
+            elif area_status is not None:
+                timings.measure("sqlite", state.record_area, source.area_id, area_status)
             if covered is not None and not partial_overview and status in ("empty", "events"):
                 covered.add(source.area_id)
             coverage_ids = source.coverage_ids if covered is not None else ()
@@ -297,6 +320,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 "area_id": source.area_id, "observed_at": source.snapshot.observed_at,
                 "source_state": snapshot.source_state, "frame_available": result["available"],
                 "partial_overview": partial_overview,
+                "full_overview": full_frame,
                 "application_ready": snapshot.application_ready, "data_freshness": snapshot.data_freshness,
                 "camera": snapshot.camera, "source_error": snapshot.error,
                 "road_event_layer": road_event_layer,

@@ -94,6 +94,14 @@ class ParserState(SQLiteState):
                 )
             """)
             database.execute("""
+                CREATE TABLE IF NOT EXISTS parser_coverage_minutes (
+                    area_id TEXT NOT NULL, minute_utc INTEGER NOT NULL,
+                    cycles INTEGER NOT NULL, full_frames INTEGER NOT NULL,
+                    deferred_cycles INTEGER NOT NULL, error_cycles INTEGER NOT NULL,
+                    last_full_at TEXT, PRIMARY KEY (minute_utc, area_id)
+                ) WITHOUT ROWID
+            """)
+            database.execute("""
                 CREATE TABLE IF NOT EXISTS parser_map_previews (
                     trfev TEXT PRIMARY KEY NOT NULL, image BLOB NOT NULL,
                     kind TEXT NOT NULL DEFAULT 'detail' CHECK (kind IN ('detail', 'overview'))
@@ -107,6 +115,9 @@ class ParserState(SQLiteState):
 
     def register(self, event):
         return self.timings.measure("sqlite", super().register, event)
+
+    def has_seen(self, identifier):
+        return self.database.execute("SELECT 1 FROM seen_events WHERE trfev = ?", (identifier,)).fetchone() is not None
 
     def update_location(self, identifier, location):
         return self.timings.measure("sqlite", super().update_location, identifier, location)
@@ -169,8 +180,14 @@ class ParserState(SQLiteState):
         }
         location = event["location"]
         previous_location = previous.get("location")
+        last_view = previous.get("map_observation") or {}
+        confirmed_from_overview = (last_view.get("detail_only") is True
+                                   and last_view.get("needs_overview_location") is True
+                                   and event.get("observation_valid") is True
+                                   and event.get("overview_point") is not None)
         if location is None:
-            location = previous_location
+            if not confirmed_from_overview:
+                location = previous_location
         elif previous_location:
             more_precise = location_is_more_precise(previous_location, location)
             if more_precise is False or (
@@ -186,6 +203,8 @@ class ParserState(SQLiteState):
                 first_seen_at = excluded.first_seen_at, last_seen_at = excluded.last_seen_at,
                 observations = excluded.observations, status = excluded.status, removed_at = NULL
         """, (identifier, json.dumps(latest, ensure_ascii=False), first, now, count))
+        if confirmed_from_overview:
+            event["_confirmed_from_overview"] = True
 
     def record_observation_location(self, identifier, location):
         return self._fill_location("parser_events", identifier, location, prefer_location=prefer_refined_location)
@@ -324,13 +343,26 @@ class ParserState(SQLiteState):
             "SELECT area_id FROM parser_areas WHERE last_success_at IS NOT NULL"
         )}
 
-    def record_area(self, area_id, status):
+    def record_area(self, area_id, status, *, frame_at=None, full_frame=False, deferred=False, errors=False):
         now = utc_now()
         successful = now if status in ("empty", "events") else None
         with self.database:
-            self.database.execute("""
-                INSERT INTO parser_areas VALUES (?, ?, ?, ?)
-                ON CONFLICT (area_id) DO UPDATE SET status = excluded.status,
-                    last_attempt_at = excluded.last_attempt_at,
-                    last_success_at = COALESCE(excluded.last_success_at, parser_areas.last_success_at)
-            """, (area_id, status, now, successful))
+            if status is not None:
+                self.database.execute("""
+                    INSERT INTO parser_areas VALUES (?, ?, ?, ?)
+                    ON CONFLICT (area_id) DO UPDATE SET status = excluded.status,
+                        last_attempt_at = excluded.last_attempt_at,
+                        last_success_at = COALESCE(excluded.last_success_at, parser_areas.last_success_at)
+                """, (area_id, status, now, successful))
+            if frame_at is not None:
+                minute = int(datetime.fromisoformat(frame_at).timestamp()) // 60
+                self.database.execute("""
+                    INSERT INTO parser_coverage_minutes
+                        (area_id, minute_utc, cycles, full_frames, deferred_cycles, error_cycles, last_full_at)
+                    VALUES (?, ?, 1, ?, ?, ?, ?)
+                    ON CONFLICT (minute_utc, area_id) DO UPDATE SET
+                        cycles = cycles + 1, full_frames = full_frames + excluded.full_frames,
+                        deferred_cycles = deferred_cycles + excluded.deferred_cycles,
+                        error_cycles = error_cycles + excluded.error_cycles,
+                        last_full_at = COALESCE(excluded.last_full_at, last_full_at)
+                """, (area_id, minute, int(full_frame), int(deferred), int(errors), frame_at if full_frame else None))

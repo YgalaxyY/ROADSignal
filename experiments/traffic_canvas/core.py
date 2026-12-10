@@ -174,16 +174,20 @@ class Processor:
         self.defer_enrichment = defer_enrichment
 
     def _normalize_observation(self, frame, response, x, y):
-        event = self.measure(
-            "normalize", normalize_event, response,
-            lambda: frame.locate_pixel(x, y)
-            if frame.locate_pixel and not response.get("view_invalidated") else None,
-        )
+        def estimate():
+            if frame.locate_pixel and not response.get("view_invalidated"):
+                return frame.locate_pixel(x, y)
+            return None
+
+        return self._normalize_card(response, estimate, frame.source, frame.observation)
+
+    def _normalize_card(self, response, estimate, source, observation):
+        event = self.measure("normalize", normalize_event, response, estimate)
         location = event["location"]
         if self.bounds is not None and (location is None or not self.bounds.contains(location["coordinates"])):
             return None
-        if frame.observation is not None:
-            event.update(frame.observation, confirmed=True, source=frame.source, event_url=response.get("event_url"))
+        if observation is not None:
+            event.update(observation, confirmed=True, source=source, event_url=response.get("event_url"))
             event["observation_valid"] = not (response.get("view_invalidated") or response.get("halt_after_record"))
             for key in ("verified_window_bounds", "map_observation"):
                 if key in response:
@@ -200,7 +204,8 @@ class Processor:
         except SourceHalted:
             raise
         except Exception as error:
-            result["delivery_errors"] += 1
+            if result is not None:
+                result["delivery_errors"] += 1
             LOG.error("early_notification_failed", extra={"fields": {
                 **fields, "trfev": event["trfev"], "error_type": type(error).__name__,
             }})
@@ -219,10 +224,25 @@ class Processor:
             raise
         if halt_after_record is not None:
             raise halt_after_record
+        confirmed_from_overview = event.pop("_confirmed_from_overview", False)
         observed = {**event, "new": new}
-        if confirmed_at is not None and event.get("confirmed_at") == confirmed_at:
+        if confirmed_at is not None and (event.get("confirmed_at") == confirmed_at or confirmed_from_overview):
             self._publish_confirmed(observed, result, fields)
         return observed
+
+    def record_detail_card(self, response, source, observation, location, preview):
+        """Record an independently read card without making it evidence of overview presence."""
+        event = self._normalize_card(response, lambda: location, source, observation)
+        if event is None or event["location"] is None or event.get("observation_valid") is not True:
+            return False
+        if event["location"].get("method") == "map_detail_projection" and not self.fast_overview_preview(event):
+            event["map_observation"] = {**event["map_observation"], "needs_overview_location": True}
+        fields = {"source": source, "frame": observation["area_id"]}
+        observed = self._register_observation(response, event, None, fields)
+        if observed["new"] is not True:
+            return False
+        self._save_map_preview(event["trfev"], preview, fields, kind="detail")
+        return True
 
     def _lookup_location(self, lookup, event, x, y, fields, *, capture_map_preview):
         halt = None
@@ -265,12 +285,11 @@ class Processor:
         if halt is not None:
             raise halt
 
-    def _save_overview_preview(self, frame, hit, event, fields):
-        identifier = event["trfev"]
+    def _save_map_preview(self, identifier, render, fields, *, kind):
         try:
-            preview = frame.overview_preview(hit)
-            if preview is not None and self.state.store_map_preview(identifier, preview, kind="overview"):
-                LOG.info("overview_map_preview_saved trfev=%s", identifier)
+            preview = render()
+            if preview is not None and self.state.store_map_preview(identifier, preview, kind=kind):
+                LOG.info("%s_map_preview_saved trfev=%s", kind, identifier)
         except SourceHalted:
             raise
         except Exception as error:
@@ -356,7 +375,7 @@ class Processor:
                     and not response.get("view_invalidated") and frame.overview_preview is not None
                     and self.fast_overview_preview is not None and self.fast_overview_preview(observed)):
                 if new is True or (self.retry_details is not None and self.retry_details(identifier)):
-                    self._save_overview_preview(frame, hit, observed, fields)
+                    self._save_map_preview(identifier, lambda: frame.overview_preview(hit), fields, kind="overview")
                 continue
             if (lookup is not None and identifier is not None and identifier not in location_lookups
                     and not response.get("view_invalidated") and (location is None or frame.capture_map_preview)):

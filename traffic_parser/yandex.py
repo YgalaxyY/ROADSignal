@@ -26,7 +26,7 @@ from experiments.traffic_canvas.probe import (
 )
 
 from .browser import Measurements, NavigationHTTPError, ViewSnapshot, click_point, network_error_code
-from .geo import distance_m, verified_overview_location
+from .geo import OVERVIEW_CITY_MARGIN_M, distance_m, verified_overview_location
 from .live_profile import (
     PUBLIC_MAP_HOSTS, REGIONAL_MAP_HOST, REGIONAL_TRAFFIC_ROUTE, ROUTES, Camera, LivePermit,
     is_krasnodar_traffic_page,
@@ -932,6 +932,7 @@ class YandexMapsSource:
         self.quick_overview_details = quick_overview_details
         self.accept_projected_detail = accept_projected_detail
         self.direct_overview_reads = direct_overview_reads
+        self.on_detail_card = None
         self.timings = Measurements()
         self.areas = None
         self.grid_size = None
@@ -1291,7 +1292,7 @@ class YandexMapsSource:
                 return snapshot, nearby
         return None
 
-    def match_centered_marker(self, snapshot, identifier, candidates):
+    def match_centered_marker(self, snapshot, identifier, candidates, *, overview=None):
         for offset, hit in candidates[:2]:
             reply = self.controller.read_card(hit.x, hit.y, self.card_timeout_ms, snapshot=snapshot)
             if restriction := reply.get("halt_after_record"):
@@ -1299,10 +1300,52 @@ class YandexMapsSource:
             if (reply["status"] == "card_error" or reply.get("view_invalidated")
                     or not self.controller.camera_matches(snapshot)):
                 return None
-            if reply["status"] == "ok" and reply["trfev"] == identifier:
-                return hit, offset
+            if reply["status"] == "ok":
+                if reply["trfev"] == identifier:
+                    return hit, offset
+                if overview is not None and self.on_detail_card is not None:
+                    self.record_detail_neighbor(overview, snapshot, hit, offset, reply)
         LOG.info("marker_center_unmatched trfev=%s candidates=%d", identifier, len(candidates))
         return None
+
+    def record_detail_neighbor(self, overview, detail, hit, offset, reply):
+        bounds = self.profile.overview
+        if (bounds is None or not overview.camera.get("overview_projection_verified")
+                or detail.view.zoom < MIN_CENTERED_PREVIEW_ZOOM
+                or detail.camera.get("device_pixel_ratio") != overview.camera.get("device_pixel_ratio")):
+            return
+        identifier = reply["trfev"]
+        parts = urlsplit(reply.get("event_url") or "")
+        if not identifier or not is_krasnodar_traffic_page(parts) or trfev_from_url(parts.geturl()) != identifier:
+            return
+        camera = detail.view
+        center = Coordinates(camera.latitude, camera.longitude)
+        if offset <= CENTER_TOLERANCE_CSS:
+            location = self.centered_location(camera, offset, None)
+        else:
+            point = self.overview_focus_hint(detail, hit.x, hit.y)
+            radius = OVERVIEW_CITY_MARGIN_M + distance_m(
+                (center.latitude, center.longitude), (point.latitude, point.longitude),
+            )
+            location = Location(None, point, "map_detail_projection", "approximate", radius)
+        coords = reply["card"].get("coordinates") or asdict(location.coordinates)
+        if not bounds.contains(coords) or (self.overview_filter is not None and not self.overview_filter(Coordinates(**coords))):
+            return
+        reply = {**reply, "verified_window_bounds": None, "map_observation": {
+            "marker_css": {"x": hit.x, "y": hit.y},
+            "center": detail.camera["center"], "zoom": camera.zoom,
+            "capture_box_css": detail.camera["capture_box_css"], "detail_only": True,
+        }}
+        observation = {"observed_at": detail.observed_at, "area_id": self.area_id, "origin": "live",
+                       "data_freshness": detail.data_freshness}
+        try:
+            if self.on_detail_card(reply, observation, location, lambda: encode_map_preview(detail.png, hit)):
+                LOG.info("marker_detail_neighbor_registered trfev=%s zoom=%g offset_css=%.2f",
+                         identifier, camera.zoom, offset)
+        except SourceHalted:
+            raise
+        except Exception as error:
+            LOG.warning("marker_detail_neighbor_record_failed trfev=%s error=%s", identifier, type(error).__name__)
 
     def refine_marker_location(self, overview, identifier, location, preview, *, refine_location, focus_hint=None,
                                event=None):
@@ -1329,7 +1372,7 @@ class YandexMapsSource:
                          identifier, target.zoom)
                 return MarkerDetails(location, preview)
             detail, candidates = recaptured
-            match = self.match_centered_marker(detail, identifier, candidates)
+            match = self.match_centered_marker(detail, identifier, candidates, overview=overview)
             if match is None:
                 return MarkerDetails(location, preview)
             hit, offset = match

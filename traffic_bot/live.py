@@ -460,8 +460,8 @@ class LiveMonitor:
                          record["read_errors"], failed)
                 if record["coverage"] is not None:
                     visited, total = record["coverage"]
-                    LOG.info("LIVE обход · покрыто %s из %s · первый проход завершён %s",
-                             visited, total, visited == total)
+                    LOG.info("LIVE обход · пройдено областей %s из %s · первый проход завершён %s · "
+                             "текущий обзор целиком %s", visited, total, visited == total, record["full_overview"])
                 failed_read = unavailable or record["read_errors"] > 0
                 if failed_read and not source_issue:
                     reason = "кадр недоступен." if not record["frame_available"] else "возникли ошибки чтения карточек."

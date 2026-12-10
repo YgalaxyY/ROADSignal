@@ -9,9 +9,10 @@ from datetime import datetime, timedelta, timezone
 from html import unescape
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
+import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, InputMediaPhoto, LinkPreviewOptions
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram.error import BadRequest, ChatMigrated, Conflict, Forbidden, InvalidToken, RetryAfter, TelegramError
 
 from experiments.traffic_canvas.core import CycleConfig, DetectorConfig
 from experiments.traffic_canvas.coverage import Bounds
@@ -209,6 +210,12 @@ def displayed_card_minute(value, observed_at):
     return minute if minute <= observed else None
 
 
+def telegram_message_time(value):
+    if isinstance(value, datetime) and value.utcoffset() is not None:
+        return value.astimezone(timezone.utc).replace(microsecond=0)
+    return None
+
+
 def first_delivery_timing(event, received_at, telegram_date):
     """Bound the delay using the precision of the card (minute) and Telegram Message.date (second)."""
     # A card may be read after midnight from an overview captured the evening before.
@@ -220,10 +227,6 @@ def first_delivery_timing(event, received_at, telegram_date):
     candidate_seconds = None
     if candidate is not None and candidate <= received_at:
         candidate_seconds = round((received_at - candidate).total_seconds(), 3)
-    if isinstance(telegram_date, datetime) and telegram_date.utcoffset() is not None:
-        telegram_date = telegram_date.astimezone(timezone.utc).replace(microsecond=0)
-    else:
-        telegram_date = None
     endpoint = telegram_date or received_at
     lower = upper = None
     verdict = "unknown"
@@ -265,6 +268,12 @@ async def send_notification(bot, chat_id, event, *, map_preview: bytes | None = 
         chat_id=chat_id, text=text, reply_markup=keyboard, parse_mode=ParseMode.HTML,
         link_preview_options=LinkPreviewOptions(is_disabled=True), protect_content=True,
     )
+
+
+def flood_wait_seconds(error: RetryAfter) -> int:
+    wait = error.retry_after
+    seconds = wait.total_seconds() if isinstance(wait, timedelta) else wait
+    return max(1, math.ceil(seconds))
 
 
 class Delivery:
@@ -361,11 +370,11 @@ class Delivery:
             if should_pause is not None and should_pause():
                 return sent, failed
             live_available = self.live_enabled and self.store.live_restriction() is None
-            if not (live_available or self.publications_enabled) or not self.store.sending_enabled():
+            if not (live_available or self.publications_enabled) or not self.store.delivery_ready():
                 return 0, 0
             preview_event_key = None
             preview = None
-            for event_key, chat_id, payload in self.store.outstanding(
+            for event_key, chat_id, payload, retry_mode in self.store.outstanding(
                     include_failed, observed_ids=observed_ids, only_event_key=only_event_key,
                     initial_text_only=early and only_event_key is None, allow_observed_initial=fast_overview):
                 if should_pause is not None and should_pause():
@@ -373,6 +382,7 @@ class Delivery:
                 if self.recipient_id is not None and chat_id != self.recipient_id:
                     continue
                 event = json.loads(payload)
+                initial_text = early or (include_failed and retry_mode == "text" and not require_photo)
                 if event_key.startswith("publication:"):
                     if not self.publications_enabled:
                         continue
@@ -380,25 +390,27 @@ class Delivery:
                 else:
                     if not live_available:
                         continue
-                    if should_pause is not None:
+                    if should_pause is not None or retry_mode is not None:
                         current = self.store.current_live_event(event_key)
-                        if current is None and (early or event.get("current_delivery")):
+                        if current is None and (retry_mode is not None or initial_text or event.get("current_delivery")):
                             continue
                         if current is not None:
                             event = dict(current, current_delivery=bool(event.get("current_delivery")))
-                    check = self.early_rejection_reason if early else self.rejection_reason
+                    if retry_mode is not None and event.get("event_status") not in ("ACTIVE", "REMOVED"):
+                        continue
+                    check = self.early_rejection_reason if initial_text else self.rejection_reason
                     reason = "event_removed" if event.get("event_status") == "REMOVED" else check(event_key, event)
                 if reason:
-                    if early:
+                    if initial_text and reason != "event_removed":
                         continue
                     if reason not in ("live_coordinates_missing", "live_bounds_missing", "live_boundary_uncertain"):
                         self.store.finish_attempt(event_key, chat_id, reason, cancelled=True)
                         LOG.info("telegram_delivery_cancelled reason=%s", reason)
                     continue
                 live_alert = is_live_alert(event_key, event)
-                strict_photo = not early and (require_photo or (self.require_complete_live_alerts and live_alert))
+                strict_photo = not initial_text and (require_photo or (self.require_complete_live_alerts and live_alert))
                 map_preview = None
-                if not early and self.attach_map_preview and live_alert:
+                if not initial_text and self.attach_map_preview and live_alert:
                     if preview_event_key != event_key:
                         preview_event_key = event_key
                         preview = self.store.map_preview(event["trfev"])
@@ -410,10 +422,10 @@ class Delivery:
                         LOG.warning("telegram_photo_pilot_cancelled reason=%s", reason)
                         failed += 1
                     continue
-                single_attempt = strict_photo or early
+                single_attempt = strict_photo or initial_text
                 if should_pause is not None and should_pause():
                     break
-                if not self.store.begin_attempt(event_key, chat_id, single_attempt=single_attempt):
+                if not self.store.begin_attempt(event_key, chat_id, single_attempt=single_attempt, include_failed=include_failed):
                     continue
                 try:
                     if strict_photo:
@@ -422,24 +434,44 @@ class Delivery:
                             raise TelegramError("Telegram did not return a photo message")
                     else:
                         message = await send_notification(bot, chat_id,
-                                                          {**event, "details_pending": early and not fast_overview},
+                                                          {**event, "details_pending": initial_text and not fast_overview},
                                                           map_preview=map_preview)
+                except RetryAfter as error:
+                    seconds = flood_wait_seconds(error)
+                    retry = self.store.defer_delivery("RetryAfter", event_key=event_key, chat_id=chat_id, retry_after=seconds)
+                    LOG.warning("telegram_flood_wait event_key=%s wait_s=%d delivery=%s", event_key, seconds,
+                                retry[0] if retry else "cancelled")
+                    failed += 1
+                    break
                 except TelegramError as error:
                     kind = type(error).__name__
-                    if not single_attempt:
-                        self.store.finish_attempt(event_key, chat_id, kind)
-                    LOG.warning("telegram_delivery_failed error=%s", kind)
+                    # PTB preserves the httpx cause. Only connection establishment and pool acquisition precede the send.
+                    cause = error.__cause__
+                    if isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+                        reason = type(cause).__name__
+                        retry = self.store.defer_delivery(reason, event_key=event_key, chat_id=chat_id)
+                        if retry:
+                            LOG.warning("telegram_pre_send_failure event_key=%s error=%s delivery=%s wait_s=%d",
+                                        event_key, reason, *retry)
+                    else:
+                        if isinstance(error, (Forbidden, BadRequest, InvalidToken, ChatMigrated, Conflict)):
+                            if single_attempt:
+                                self.store.defer_delivery(kind, event_key=event_key, chat_id=chat_id, manual_only=True)
+                            else:
+                                self.store.finish_attempt(event_key, chat_id, kind)
+                        LOG.warning("telegram_delivery_failed error=%s", kind)
                     failed += 1
                 else:
                     message_id = getattr(message, "message_id", None)
                     if live_alert and type(message_id) is int:
                         kind = "photo" if getattr(message, "photo", None) else "text"
+                        message_time = telegram_message_time(getattr(message, "date", None))
                         first_sent_at = self.store.finish_attempt(event_key, chat_id, None, message_id=message_id,
                                                                   message_kind=kind, event_status="ACTIVE",
-                                                                  details_pending=early)
+                                                                  details_pending=initial_text,
+                                                                  telegram_message_at=message_time.isoformat() if message_time else None)
                         if first_sent_at is not None:
-                            timing = first_delivery_timing(event, datetime.fromisoformat(first_sent_at),
-                                                           getattr(message, "date", None))
+                            timing = first_delivery_timing(event, datetime.fromisoformat(first_sent_at), message_time)
                             LOG.info("telegram_live_first_delivery_latency event_key=%(key)s message_id=%(id)d "
                                      "kind=%(kind)s card_minute=%(card_minute)s telegram_message_at=%(telegram_message_at)s "
                                      "api_response_received_at=%(api_response_received_at)s "
@@ -449,7 +481,7 @@ class Delivery:
                                      {**timing, "key": event_key, "id": message_id, "kind": kind})
                     else:
                         self.store.finish_attempt(event_key, chat_id, None)
-                    if early:
+                    if initial_text:
                         LOG.info("telegram_live_initial_sent event_key=%s message_id=%d confirmed_at=%s "
                                  "first_captured_at=%s protected=%s first_candidate_at=%s",
                                  event_key, message.message_id, event.get("confirmed_at"), event.get("first_captured_at"),
@@ -467,7 +499,7 @@ class Delivery:
         async with self.lock:
             if should_pause is not None and should_pause():
                 return updated
-            if not self.live_enabled or self.store.live_restriction() is not None or not self.store.sending_enabled():
+            if not self.live_enabled or self.store.live_restriction() is not None or not self.store.delivery_ready():
                 return updated
             for edit in self.store.pending_message_edits(recipient_id=self.recipient_id):
                 if should_pause is not None and should_pause():
@@ -510,6 +542,11 @@ class Delivery:
                         await bot.edit_message_text(**common, text=text, reply_markup=keyboard,
                                                     parse_mode=ParseMode.HTML,
                                                     link_preview_options=LinkPreviewOptions(is_disabled=True))
+                except RetryAfter as error:
+                    seconds = flood_wait_seconds(error)
+                    self.store.defer_delivery("RetryAfter", retry_after=seconds)
+                    LOG.warning("telegram_edit_flood_wait wait_s=%d", seconds)
+                    break
                 except BadRequest as error:
                     reason = str(error).casefold()
                     if "message is not modified" not in reason:

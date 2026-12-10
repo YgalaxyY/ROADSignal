@@ -1,0 +1,238 @@
+"""Read the daily Krasnodar LIVE delivery and overview records from SQLite."""
+
+import argparse
+import json
+import re
+import sqlite3
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import date, datetime, time, timedelta, timezone
+from hashlib import sha256
+from itertools import groupby
+from operator import itemgetter
+from pathlib import Path
+
+from .delivery import displayed_card_minute, first_delivery_timing
+from .ui import KRASNODAR_TIME, parse_time
+
+
+VERDICTS = {
+    "within": "≤ 60 с",
+    "over": "более 60 с",
+    "indeterminate": "порог пересекает диапазон",
+    "unknown": "нет данных для сравнения",
+}
+DELIVERY_STATES = {
+    "pending": "в очереди",
+    "failed": "ошибка",
+    "unconfirmed": "исход неизвестен",
+    "cancelled": "отменено",
+}
+PUBLIC_EVENT_ID = re.compile(r"u[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+DELIVERY_QUERY_BATCH = 500
+
+
+def open_read_only(path):
+    return closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True))
+
+
+def table_columns(db, table):
+    return {row[0] for row in db.execute("SELECT name FROM pragma_table_info(?)", (table,))}
+
+
+def parser_events(db, start, end):
+    columns = table_columns(db, "parser_events")
+    if not {"trfev", "registered_at", "payload"} <= columns:
+        raise ValueError("В базе парсера нет истории ДТП.")
+    source_exists = bool(table_columns(db, "parser_source"))
+    if source_exists and db.execute("SELECT name FROM parser_source").fetchall() != [("yandex_live",)]:
+        raise ValueError("База парсера относится к другому источнику.")
+    first_seen = "first_seen_at" if "first_seen_at" in columns else "NULL"
+    events = {}
+    # julianday normalizes old UTC strings and tolerates offsets. Include a small overlap so
+    # SQLite's millisecond rounding cannot lose events at midnight before the exact check below.
+    query = f"""
+        SELECT trfev, registered_at, {first_seen}, payload FROM parser_events
+        WHERE COALESCE(julianday({first_seen}), julianday(registered_at))
+            BETWEEN julianday(?) AND julianday(?)
+    """
+    padding = timedelta(milliseconds=1)
+    for identifier, registered, seen, raw in db.execute(query, ((start - padding).isoformat(), (end + padding).isoformat())):
+        first = parse_time(seen) or parse_time(registered)
+        if first is not None and start <= first < end:
+            event = json.loads(raw)
+            if not isinstance(event, dict):
+                event = {}
+            if not isinstance(event.get("card"), dict):
+                event["card"] = {}
+            # Relative labels such as «вчера» belong to the last stored card read.
+            read_at = parse_time(event.get("processed_at")) or parse_time(event.get("confirmed_at")) or first
+            events[f"live:{identifier}"] = (first, {**event, "processed_at": read_at.isoformat()})
+    return events
+
+
+def delivery_records(db, event_keys):
+    columns = table_columns(db, "telegram_deliveries")
+    if not {"event_key", "status"} <= columns:
+        raise ValueError("В базе Telegram нет истории доставок.")
+    optional = ("observed_only", "last_error", "sent_at", "telegram_message_at", "message_details_at",
+                "message_event_status")
+    fields = ", ".join(field if field in columns else "NULL" for field in optional)
+    records = defaultdict(list)
+    keys = tuple(event_keys)
+    for start in range(0, len(keys), DELIVERY_QUERY_BATCH):
+        batch = keys[start:start + DELIVERY_QUERY_BATCH]
+        placeholders = ", ".join("?" for _ in batch)
+        query = f"SELECT event_key, status, {fields} FROM telegram_deliveries WHERE event_key IN ({placeholders})"
+        for key, *row in db.execute(query, batch):
+            records[key].append(row)
+    return records
+
+
+def format_time(moment, report_day):
+    if moment is None:
+        return "—"
+    local = moment.astimezone(KRASNODAR_TIME)
+    return local.strftime("%H:%M:%S" if local.date() == report_day else "%d.%m %H:%M:%S")
+
+
+def format_receipt(receipt, report_day):
+    if receipt is None:
+        return "—"
+    received_at, message_at = receipt
+    source = "Telegram" if message_at is not None else "локальная квитанция"
+    return f"{format_time(message_at or received_at, report_day)} ({source})"
+
+
+def report_event_id(key):
+    identifier = key.removeprefix("live:")
+    if PUBLIC_EVENT_ID.fullmatch(identifier):
+        return identifier[:14]
+    return sha256(identifier.encode()).hexdigest()[:12]
+
+
+def event_report(events, deliveries, day):
+    totals = Counter()
+    verdicts = Counter()
+    lines = []
+    for index, (key, (first, event)) in enumerate(sorted(events.items(), key=lambda row: (row[1][0], row[0])), 1):
+        normal = Counter()
+        receipts = []
+        catchup = edits = 0
+        for status, observed_only, error, sent_at, message_at, details_at, message_state in deliveries.get(key, ()):
+            catchup += bool(observed_only and status == "sent")
+            edits += bool(details_at or message_state == "REMOVED")
+            if observed_only:
+                continue
+            normal["unconfirmed" if error == "delivery_unconfirmed" else status] += 1
+            if status == "sent":
+                received, message = parse_time(sent_at), parse_time(message_at)
+                if received is not None or message is not None:
+                    receipts.append((received or message, message))
+        receipts.sort(key=lambda receipt: (receipt[1] or receipt[0], receipt[0]))
+        if normal["sent"]:
+            totals["sent"] += 1
+        elif not normal:
+            totals["no_task"] += 1
+        else:
+            totals["unfinished"] += 1
+        if receipts:
+            timing = first_delivery_timing(event, *receipts[0])
+            card = parse_time(timing["card_minute"])
+            delay = (f"{timing['card_delay_min_s']}–{timing['card_delay_max_s']} с"
+                     if timing["card_delay_min_s"] is not None else "—")
+            verdict = timing["card_delay_60s"]
+        else:
+            card = displayed_card_minute((event.get("card") or {}).get("shown_time"), parse_time(event["processed_at"]))
+            delay, verdict = "—", "unknown"
+        verdicts[verdict] += 1
+        state = ", ".join(f"{label} {normal[name]}" for name, label in DELIVERY_STATES.items() if normal[name])
+        legacy = normal["sent"] - len(receipts)
+        extra = [value for value in (state, f"без времени {legacy}" if legacy else "",
+                                     f"догоняющих {catchup}" if catchup else "", f"строк с правками {edits}" if edits else "")
+                 if value]
+        card_label = format_time(card, day).removesuffix(":00") if card is not None else "—"
+        begin = format_receipt(receipts[0] if receipts else None, day)
+        end = format_receipt(receipts[-1] if receipts else None, day)
+        if not normal:
+            extra.insert(0, "без обычного задания")
+        note = " · " + ", ".join(extra) if extra else ""
+        lines.append(f"{index}. ДТП {report_event_id(key)} · учёт {format_time(first, day)} · карточка {card_label} · "
+                     f"обычных {normal['sent']} · первая {begin} · последняя {end} · {delay} · {VERDICTS[verdict]}{note}")
+    return totals, verdicts, lines
+
+
+def minute_label(minute_utc):
+    return datetime.fromtimestamp(minute_utc * 60, timezone.utc).astimezone(KRASNODAR_TIME).strftime("%H:%M")
+
+
+def minute_ranges(minutes):
+    ranges = []
+    for _, consecutive in groupby(enumerate(sorted(minutes)), key=lambda item: item[1] - item[0]):
+        first, *rest = map(itemgetter(1), consecutive)
+        label = minute_label(first)
+        ranges.append(label + "–" + minute_label(rest[-1]) if rest else label)
+    return ", ".join(ranges) or "—"
+
+
+def coverage_lines(db, start, end):
+    if not table_columns(db, "parser_coverage_minutes"):
+        return ["Нет истории полного обзора в этой базе."]
+    grouped = defaultdict(dict)
+    totals = Counter()
+    query = """
+        SELECT area_id, minute_utc, cycles, full_frames, deferred_cycles, error_cycles
+        FROM parser_coverage_minutes WHERE minute_utc >= ? AND minute_utc < ? ORDER BY minute_utc
+    """
+    for area, minute, cycles, full, deferred, errors in db.execute(query, (int(start.timestamp()) // 60,
+                                                                          int(end.timestamp()) // 60)):
+        grouped[area][minute] = full
+        totals.update(cycles=cycles, full=full, deferred=deferred, errors=errors)
+    if not grouped:
+        return ["Нет истории полного обзора за выбранную дату."]
+    lines = [f"Областей {len(grouped)} · циклов {totals['cycles']} · полных кадров {totals['full']} · "
+             f"отложено {totals['deferred']} · ошибок {totals['errors']}"]
+    for area, measured in sorted(grouped.items()):
+        first, last = min(measured), max(measured)
+        zero = {minute for minute, full in measured.items() if not full}
+        missing = set(range(first, last + 1)) - measured.keys()
+        lines.append(f"{area} · замеры {minute_label(first)}–{minute_label(last)} · полных кадров {sum(measured.values())}")
+        lines.append(f"  Без полного кадра {len(zero)} · {minute_ranges(zero)}")
+        lines.append(f"  Нет записи между замерами {len(missing)} · {minute_ranges(missing)}")
+    return lines
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Отчёт ROADSignal о первых доставках и кадрах обзора по МСК.")
+    parser.add_argument("--db", type=Path, required=True, help="существующая база Telegram")
+    parser.add_argument("--date", type=date.fromisoformat, default=datetime.now(KRASNODAR_TIME).date(),
+                        metavar="YYYY-MM-DD")
+    args = parser.parse_args(argv)
+    start = datetime.combine(args.date, time.min, tzinfo=KRASNODAR_TIME)
+    end = start + timedelta(days=1)
+    history_path = args.db.with_name(f"{args.db.stem}-live-parser.db")
+    try:
+        with open_read_only(history_path) as db:
+            events = parser_events(db, start, end)
+            coverage = coverage_lines(db, start, end)
+        with open_read_only(args.db) as db:
+            deliveries = delivery_records(db, events)
+        totals, verdicts, lines = event_report(events, deliveries, args.date)
+    except (OSError, sqlite3.Error):
+        parser.exit(2, "Не удалось прочитать существующие базы Telegram и парсера.\n")
+    except ValueError as error:
+        parser.exit(2, f"Не удалось сформировать отчёт. {error}\n")
+    print(f"ROADSignal · {args.date:%d.%m.%Y} МСК")
+    print(f"Новых ДТП {len(events)} · доставлено хотя бы раз {totals['sent']} · "
+          f"без подтверждённой обычной доставки {totals['unfinished']} · без обычного задания {totals['no_task']}")
+    print("Минута в карточке → первая обычная доставка")
+    print(" · ".join(f"{label} {verdicts[name]}" for name, label in VERDICTS.items()))
+    if lines:
+        print("\n".join(lines))
+    print("\nПолный обзор карты")
+    print("\n".join(coverage))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
