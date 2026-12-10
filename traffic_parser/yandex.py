@@ -2256,21 +2256,30 @@ class YandexMapsSource:
         scale = 2 ** (view.zoom - 15)
         return center_x * scale + x - box["width"] / 2, center_y * scale + y - box["height"] / 2
 
+    def invalidate_absent_overview_attempts(self, identifiers):
+        attempts = self.overview_recent_attempts
+        # Keep the attempt in order so an exact lookup cannot reuse an older confirmation.
+        self.overview_recent_attempts = deque(
+            ((*attempt[:-1], None) if attempt[-1] in identifiers else attempt for attempt in attempts),
+            maxlen=attempts.maxlen,
+        )
+
     def remembered_overview_attempt(self, position, fingerprint, now, *, exact_confirmed=False):
         if not self.overview_recent_attempts or fingerprint is None:
             return None
         x, y = self.overview_attempt_position(self.snapshot, *position)
         oldest = now - ROAD_EVENT_MAX_AGE.total_seconds()
-        for then, zoom, old_x, old_y, old_fingerprint, confirmed in reversed(self.overview_recent_attempts):
+        for then, zoom, old_x, old_y, old_fingerprint, identifier in reversed(self.overview_recent_attempts):
             if then < oldest:
                 break
             if zoom != self.snapshot.view.zoom:
                 continue
             offset = math.hypot(x - old_x, y - old_y)
             if exact_confirmed:
-                if confirmed and offset < OVERVIEW_RESERVATION_POSITION_EPSILON_CSS and old_fingerprint == fingerprint:
-                    return then
-            elif ((confirmed and offset <= GRID_PAN_TOLERANCE_CSS)
+                if offset < OVERVIEW_RESERVATION_POSITION_EPSILON_CSS:
+                    # The latest attempt can invalidate an older confirmation at this position.
+                    return then if identifier and old_fingerprint == fingerprint else None
+            elif ((identifier and offset <= GRID_PAN_TOLERANCE_CSS)
                     or (offset <= 1 and self.overview_marker_matches(old_fingerprint, fingerprint))):
                 return then
         return None
@@ -2441,6 +2450,7 @@ class YandexMapsSource:
                 # It does not confirm the ID in the new frame or defer a changed position.
                 self.sector_refresh_city_slot = (
                     ready and not (self.first_delivery_city_slot or sector_turn or required_rechecks)
+                    and (not force_reobserve or not selected)
                     and self.background_can_take_city_slot(now, overdue_sector_only=True)
                     and all(position not in changed_positions and self.recently_read_for_refresh(position, now)
                             for position in ((hit.x, hit.y) for hit in selected))
@@ -2594,7 +2604,7 @@ class YandexMapsSource:
             keep_open = (lambda: self.controller.camera_matches(overview)) if self.park_overview_read else None
             fingerprint = self.overview_fingerprints.get(position)
             anchor = None
-            confirmed = False
+            confirmed_id = None
             try:
                 if self.paced_selection:
                     self.last_city_attempt = self.overview_attempt_times[position] = time.monotonic()
@@ -2628,8 +2638,11 @@ class YandexMapsSource:
                 self.rejected += reply["status"] == "not_accident"
                 if (fingerprint is not None and reply["status"] == "ok" and reply["trfev"]
                         and not reply.get("view_invalidated") and not reply.get("halt_after_record")):
-                    confirmed = True
                     batch = self.road_event_batch if self.road_event_batch_unchanged() else None
+                    # A valid card can outlive the pixels used to locate it.
+                    # Only the same tile batch ties its ID to this saved fingerprint.
+                    if batch is not None:
+                        confirmed_id = reply["trfev"]
                     self.confirmed_overview_markers[position] = ConfirmedOverviewMarker(
                         fingerprint, reply["trfev"], time.monotonic(), batch,
                         self.road_event_generation if batch is not None else None,
@@ -2643,7 +2656,7 @@ class YandexMapsSource:
             finally:
                 if anchor is not None:
                     self.overview_recent_attempts.append((self.last_city_attempt, overview.view.zoom, *anchor,
-                                                          fingerprint, confirmed))
+                                                          fingerprint, confirmed_id))
 
         def locate(x, y):
             return self.timings.measure("location", self.locate, overview, x, y)

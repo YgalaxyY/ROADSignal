@@ -427,6 +427,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                                                                         event, controls, empty_overview=empty_overview),
                                                                     confirm_removal=source.confirm_removal_link),
                         )
+                        if paced_overview and (state.absent or removed_ids):
+                            source.invalidate_absent_overview_attempts(state.absent.keys() | removed_ids)
                         for identifier, count in state.absent.items():
                             LOG.info("live_marker_absence_confirmed trfev=%s generation=%s observations=%d/%d empty=%s",
                                      identifier, generation.isoformat(), count, source.profile.removal_observations,
