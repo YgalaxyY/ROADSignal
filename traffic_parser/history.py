@@ -25,7 +25,7 @@ def utc_now():
 
 def location_is_more_precise(previous, refined):
     overview = "map_overview_projection"
-    map_estimates = ("map_center", "map_detail_projection", overview)
+    map_estimates = ("map_center", "map_detail_projection", "public_card_footprint", overview)
     old_method, new_method = previous.get("method"), refined.get("method")
     if old_method == overview and new_method == "card_description":
         return True

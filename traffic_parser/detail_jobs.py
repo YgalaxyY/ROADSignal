@@ -103,7 +103,7 @@ class CityDetailJobs:
         return since is not None and (not self.photo_before_city(now) or since <= self.photo_selected_at)
 
     def overdue_sector_refresh(self, now):
-        if (self.sector is None or self.reader.busy or self.sector.refresh_requested_at is None
+        if (self.sector is None or self.reader.busy
                 or (self.refinement is not None and self.refinement.due)):
             return None
         waiting_since = self.sector.navigation_wait_since(now)
@@ -112,9 +112,12 @@ class CityDetailJobs:
             return waiting_since
         return None
 
-    def background_before_city(self, now, *, overdue_sector_only=False):
-        if overdue_sector_only:
-            return self.overdue_sector_refresh(now) is not None
+    def background_before_city(self, now, *, overdue_background_only=False):
+        if overdue_background_only:
+            since = self.overdue_sector_refresh(now)
+            if self.photo_before_city(now):
+                since = self.photo_selected_at if since is None else min(since, self.photo_selected_at)
+            return since
         if self.refinement is not None and self.refinement.awaiting_navigation:
             return (self.source.reserved_overview_position(now) is None and not self.source.first_city_read_waiting()
                     and (self.source.last_city_attempt > self.last_sector_attempt
@@ -214,7 +217,9 @@ class CityDetailJobs:
             return False
         waiting.difference_update(removed_ids)
         self.assigned.intersection_update(waiting)
-        for identifier in (confirmed & waiting) - self.assigned:
+        # A first Telegram receipt can arrive between frames. The original
+        # confirmed observation is sufficient to queue its exact public link.
+        for identifier in waiting - self.assigned:
             self.state.queue_detail_preview(identifier)
             self.assigned.add(identifier)
         if self.event and self.event["trfev"] not in waiting:
@@ -231,6 +236,9 @@ class CityDetailJobs:
                            and not source.controller.reload_required and source.incomplete_recheck_at is None
                            and source.stale_generation is None and not source.first_city_read_waiting())
         first_delivery_slot = full and source.first_delivery_city_slot
+        reserved_background = (full and source.maintenance_city_slot and not source.controller.reload_required
+                               and (source.removal_recheck_at is None or now < source.removal_recheck_at))
+        photo_reserved = reserved_background and self.photo_before_city(now)
         if self.sector is not None:
             if not self.reader.busy:
                 # The warm sector can capture pixels even while the city or a photo owns the next action.
@@ -238,12 +246,14 @@ class CityDetailJobs:
                 if self.event is not None:
                     sector_navigation = sector_navigation and self.sector_navigation_before_photo(now)
                 refresh_since = None
-                if (full and source.sector_refresh_city_slot and not source.parked_overview_card
+                if (full and source.maintenance_city_slot and not source.parked_overview_card
                         and not source.controller.reload_required
                         and (source.removal_recheck_at is None or now < source.removal_recheck_at)):
                     refresh_since = self.overdue_sector_refresh(now)
+                if photo_reserved and (refresh_since is None or self.photo_selected_at < refresh_since):
+                    sector_navigation = False
+                    refresh_since = None
                 if refresh_since is not None:
-                    self.last_sector_refresh_slot_at = now
                     before = source.controller.adapter.last_action
                     sector_navigation = True
                 frame = self.sector.tick(allow_action=sector_navigation,
@@ -252,6 +262,9 @@ class CityDetailJobs:
                     used = source.controller.adapter.last_action != before
                     LOG.info("sector_north_refresh_slot waited_s=%.2f used=%s", now - refresh_since, used)
                     if used:
+                        self.last_sector_refresh_slot_at = source.controller.adapter.last_action
+                        source.last_maintenance_city_slot = self.last_sector_refresh_slot_at
+                        photo_reserved = False
                         allow_action = False
                 if frame is not None:
                     if self.reader.offer(frame, self.sector.frame_is_current):
@@ -293,7 +306,7 @@ class CityDetailJobs:
             return False
         identifier = self.event["trfev"]
         location_ready = False
-        photo_turn = background_slot and not refinement_due and self.photo_before_city(monotonic())
+        photo_turn = photo_reserved or (background_slot and not refinement_due and self.photo_before_city(monotonic()))
 
         def begin_attempt():
             if self.stop_event is not None and self.stop_event.is_set():
@@ -304,6 +317,8 @@ class CityDetailJobs:
             self.attempt = self.state.record_detail_preview_attempt(identifier, current)
             if self.attempt:
                 self.last_photo_navigation_at = monotonic()
+                if photo_reserved:
+                    source.last_maintenance_city_slot = self.last_photo_navigation_at
                 LOG.info("background_marker_action_slot trfev=%s attempt=%d reserved=%s queued_s=%.2f",
                          identifier, self.attempt, photo_turn, self.last_photo_navigation_at - self.photo_selected_at)
             return self.attempt

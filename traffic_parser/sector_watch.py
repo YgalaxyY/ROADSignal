@@ -107,7 +107,9 @@ class SectorWatch:
 
     def navigation_wait_since(self, now):
         page = self.background.page
-        if page is None or page.is_closed():
+        if page is None:
+            return self.started_at
+        if page.is_closed():
             return None
         if self.navigated_at is None:
             return self.started_at
@@ -145,15 +147,11 @@ class SectorWatch:
             return None
         page = self.background.page
         if self.started_at is None:
-            if self.background.open():
-                self.started_at = now
-            return None
+            self.started_at = now
         if page is None:
-            if now - self.started_at >= READY_SECONDS:
-                self._retry("page_attach_timeout")
-            else:
-                self.background.attach()
-            return None
+            if not allow_action or not self.adapter.action_ready(now) or not self.background.open():
+                return None
+            page = self.background.page
         if page.is_closed():
             self._retry("page_closed")
             return None

@@ -287,7 +287,16 @@ class BackgroundMapPage:
         if self.slot == "sector" or self.separate_window:
             # Separate windows keep their own map surfaces active in the shared browser.
             options.update(newWindow=True, background=False)
-        self.target_id = self.session.send("Target.createTarget", options)["targetId"]
+        try:
+            with context.expect_page(timeout=MAX_STEP_MS):
+                self.target_id = self.session.send("Target.createTarget", options)["targetId"]
+            self.attach()
+        except PlaywrightError:
+            self.close()
+            raise
+        if self.page is None:
+            self.close()
+            return False
         return True
 
     def attach(self):
@@ -335,6 +344,9 @@ class DetailPreviewStepper(BackgroundMapPage):
 
     @property
     def navigation_prepared(self):
+        if self.page is None:
+            # The scheduler can reserve the next action without opening an empty window.
+            return self.target is not None and self.navigated_at is None
         if self.location_only:
             if self.target is None or self.page is None or self.page.is_closed() or self.navigated_at is not None:
                 return False
@@ -433,19 +445,30 @@ class DetailPreviewStepper(BackgroundMapPage):
         return replace(hits[0], x=hits[0].x + left, y=hits[0].y + top) if len(hits) == 1 else None
 
     def _pin_location(self, geometry, camera, hit):
-        offset = math.hypot(hit.x - geometry["width"] / 2, hit.y - geometry["height"] / 2)
-        if offset <= CENTER_TOLERANCE_CSS:
+        # A selected public balloon can cover its icon. Use its footprint as a
+        # landmark only for an already delivered event, never to qualify an initial alert.
+        px, py = (hit.x, hit.y) if hit is not None else (geometry["anchorX"], geometry["anchorY"])
+        offset = math.hypot(px - geometry["width"] / 2, py - geometry["height"] / 2)
+        if hit is not None and offset <= CENTER_TOLERANCE_CSS:
             tip_offset = math.hypot(geometry["anchorX"] - geometry["width"] / 2,
                                     geometry["anchorY"] - geometry["height"] / 2)
             location = self.source.centered_location(camera, max(offset, tip_offset), None)
         else:
             x, y = project(camera.longitude, camera.latitude)
             scale = 2 ** (camera.zoom - 15)
-            coords = unproject(x + (hit.x - geometry["width"] / 2) / scale,
-                               y + (hit.y - geometry["height"] / 2) / scale)
+            coords = unproject(x + (px - geometry["width"] / 2) / scale,
+                               y + (py - geometry["height"] / 2) / scale)
             pin = Camera(coords["latitude"], coords["longitude"], camera.zoom)
             place = self.source.centered_location(pin, 0, None)
             location = replace(place, method="map_detail_projection", accuracy_m=DETAIL_PROJECTION_MARGIN_M)
+            if hit is None:
+                meters_per_pixel = math.tau * 6_378_137 * math.cos(math.radians(pin.latitude)) / (256 * 2 ** pin.zoom)
+                footprint = math.hypot(geometry["cardWidth"] / 2, geometry["cardHeight"]) + ANCHOR_EDGE_CSS
+                radius = max(DETAIL_PROJECTION_MARGIN_M, math.ceil(footprint * meters_per_pixel))
+                if radius >= (self.target.location.accuracy_m or 0):
+                    return None
+                # The UI resolves an explicitly approximate landmark around this point.
+                location = replace(location, method="public_card_footprint", address=None, accuracy_m=radius)
         previous = self.target.location.coordinates
         refined = location.coordinates
         radius = max(DETAIL_PROJECTION_MARGIN_M, self.target.location.accuracy_m or 0)
@@ -511,7 +534,9 @@ class DetailPreviewStepper(BackgroundMapPage):
         if stop_event is not None and stop_event.is_set():
             return DetailStep("failed", reason="stopped")
         hit = self._matched_hit(png, geometry, clip) if target.coarse or self.location_only else None
-        location = self._pin_location(geometry, camera, hit) if hit is not None and projection else None
+        location = None
+        if projection and (hit is not None or (target.coarse and not self.location_only)):
+            location = self._pin_location(geometry, camera, hit)
         if self.location_only:
             if location is None:
                 return self._wait("selected_marker_unverified")
@@ -597,19 +622,21 @@ class DetailPreviewStepper(BackgroundMapPage):
                 self.started_at = time.monotonic()
                 if self.source.snapshot is not None:
                     self.projection = self.source.snapshot.camera
-                result = (self._wait("page_attach") if self.target is not None and self.open()
+                result = (self._wait("navigation_slot") if self.target is not None
                           else DetailStep("failed", reason="target_or_page"))
             elif event["trfev"] != self.target.identifier:
                 result = DetailStep("failed", reason="target_changed")
             elif self._expired():
                 result = DetailStep("failed", reason=f"timeout:{self.last_wait or 'unknown'}")
-            elif self.page is None:
-                self.attach()
-                result = self._wait("page_attach")
-            elif self.page.is_closed():
+            elif self.page is not None and self.page.is_closed():
                 result = DetailStep("failed", reason="page_closed")
             elif self.navigated_at is None:
                 result = self._wait("navigation_slot")
+                if self.page is None:
+                    if not allow_action or not self.adapter.action_ready(time.monotonic()):
+                        return result
+                    if not self.open():
+                        return self._wait("page_slot")
                 if allow_setup and self.page.url == "about:blank":
                     snapshot = self.source.snapshot
                     if snapshot is not None and snapshot.camera and snapshot.camera.get("overview_projection_verified"):
@@ -617,10 +644,9 @@ class DetailPreviewStepper(BackgroundMapPage):
                     viewport = self.projection.get("viewport") if self.projection else None
                     if viewport and self.page.viewport_size != viewport:
                         self.page.set_viewport_size(viewport)
-                        if time.monotonic() >= deadline:
-                            return self._wait("viewport_setup_budget")
                     self.viewport_prepared = bool(viewport) or not self.location_only
                 if self.location_only and not self.navigation_prepared:
+                    self.close()
                     return self._wait("location_window_setup")
                 if allow_action and self.adapter.action_ready(time.monotonic()):
                     if not self.location_only:
@@ -659,7 +685,11 @@ class DetailPreviewStepper(BackgroundMapPage):
             if self.adapter.blocked:
                 self.close()
             self.adapter.check_halted()
-            result = self._wait("navigation_commit")
+            if self.navigated_at is None:
+                self.close()
+                result = DetailStep("failed", reason="page_setup_timeout")
+            else:
+                result = self._wait("navigation_commit")
         except (PlaywrightError, KeyError, TypeError, ValueError, cv.error) as error:
             if self.adapter.blocked:
                 self.close()
@@ -686,6 +716,8 @@ class DetailPreviewStepper(BackgroundMapPage):
 
     def _expired(self):
         now = time.monotonic()
+        if self.page is None and self.navigated_at is None:
+            return False
         if self.navigated_at is not None:
             return now - self.navigated_at >= (MAX_JOB_SECONDS if self.location_only else PHOTO_JOB_SECONDS)
         if self.location_only:
