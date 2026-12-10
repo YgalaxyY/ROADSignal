@@ -177,7 +177,7 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         profile = LiveProfile.load(config)
         detector = profile.detector_config.detector([image])
         handlers = TelegramHandlers(ADMIN, self.store, MOCK_LIVE_BOUNDS)
-        monitor = LiveMonitor(profile, profile.authorize("локальная фикстура"), detector,
+        monitor = LiveMonitor(profile, profile.authorize(), detector,
                               CycleConfig(None, profile.min_interval_ms), handlers)
         calls = []
 
@@ -200,7 +200,7 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         reopened = TelegramStore(self.path)
         self.assertEqual(reopened.live_restriction()["reason"], "HTTP 429")
         handlers = TelegramHandlers(ADMIN, reopened, MOCK_LIVE_BOUNDS)
-        monitor = LiveMonitor(profile, profile.authorize("локальная фикстура"), detector,
+        monitor = LiveMonitor(profile, profile.authorize(), detector,
                               CycleConfig(None, profile.min_interval_ms), handlers)
         with (patch("traffic_bot.live.open_controller") as launch,
               self.assertLogs("traffic_bot.live", level="ERROR") as logs):
@@ -210,7 +210,7 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(handlers.monitor_phase, "failed")
         self.assertIn("--resume-live", "\n".join(logs.output))
 
-        monitor = LiveMonitor(profile, profile.authorize("локальная фикстура после восстановления"), detector,
+        monitor = LiveMonitor(profile, profile.authorize(), detector,
                               CycleConfig(1, profile.min_interval_ms), handlers, resume_live=True)
         with (patch("traffic_bot.live.open_controller", side_effect=browser),
               self.assertLogs("traffic_bot.live", level="INFO")):
@@ -224,7 +224,7 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         profile = LiveProfile.load(config)
         detector = profile.detector_config.detector([image])
         handlers = TelegramHandlers(ADMIN, self.store, MOCK_LIVE_BOUNDS)
-        monitor = LiveMonitor(profile, profile.authorize("локальная фикстура"), detector,
+        monitor = LiveMonitor(profile, profile.authorize(), detector,
                               CycleConfig(None, profile.min_interval_ms), handlers)
         loop = asyncio.get_running_loop()
         launch_entered = asyncio.Event()
@@ -563,7 +563,7 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
                     yield controller
 
             handlers = TelegramHandlers(ADMIN, self.store, scope)
-            job = LiveMonitor(profile, profile.authorize("локальная фикстура"), detector, CycleConfig(cycles, 1), handlers)
+            job = LiveMonitor(profile, profile.authorize(), detector, CycleConfig(cycles, 1), handlers)
             with (patch("traffic_bot.live.open_controller", side_effect=browser),
                   self.assertLogs("traffic_bot.live", level="INFO") as logs):
                 await job.start(self.app)
@@ -640,7 +640,7 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
                 api = MockTelegramAPI()
                 app = Application.builder().token("12345:offline-mock").request(api).get_updates_request(api).build()
                 handlers = TelegramHandlers(ADMIN, store, MOCK_LIVE_BOUNDS, owner_only=True)
-                monitor = LiveMonitor(profile, profile.authorize("локальная фикстура"), detector,
+                monitor = LiveMonitor(profile, profile.authorize(), detector,
                                       CycleConfig(2, 1), handlers, single_event_pilot=True)
 
                 @contextmanager
@@ -704,7 +704,7 @@ dpr = 1
                     yield controller
 
             handlers = TelegramHandlers(ADMIN, self.store, MOCK_LIVE_BOUNDS)
-            job = LiveMonitor(verified, verified.authorize("локальная фикстура"), detector,
+            job = LiveMonitor(verified, verified.authorize(), detector,
                               CycleConfig(cycles, 1), handlers)
             with patch("traffic_bot.live.open_controller", side_effect=browser):
                 await job.start(self.app)
@@ -787,7 +787,7 @@ class NotificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             profile, _ = pilot_fixture(path)
-            argv = ["traffic_bot", "--live-profile", str(profile), "--confirm-live-access", "offline mock"]
+            argv = ["traffic_bot", "--live-profile", str(profile)]
             original_shutdown = Application.shutdown
             for interrupted, expected_code in ((False, 1), (True, 0)):
                 with self.subTest(interrupted=interrupted):
@@ -835,8 +835,7 @@ class NotificationTests(unittest.TestCase):
     def test_live_headed_flag_reaches_browser_controller(self):
         with tempfile.TemporaryDirectory() as directory:
             config, _ = pilot_fixture(Path(directory))
-            argv = ["traffic_bot", "--live-profile", str(config), "--confirm-live-access", "offline mock",
-                    "--channel", "chrome", "--headed"]
+            argv = ["traffic_bot", "--live-profile", str(config), "--channel", "chrome", "--headed"]
             with (patch.object(sys, "argv", argv), patch("traffic_bot.__main__.Application.builder") as builder,
                   patch("traffic_bot.__main__.polling_lock", return_value=nullcontext()),
                   patch("traffic_bot.__main__.TelegramStore"), patch("traffic_bot.__main__.TelegramHandlers"),
@@ -854,18 +853,18 @@ class NotificationTests(unittest.TestCase):
             self.assertEqual(browser.call_args.args[0], "chrome")
             self.assertFalse(browser.call_args.kwargs["headless"])
 
-    def test_live_launch_requires_access_before_starting_telegram_or_browser(self):
+    def test_live_launch_requires_bounds_before_starting_telegram_or_browser(self):
         with tempfile.TemporaryDirectory() as directory:
             config, _ = pilot_fixture(Path(directory))
             argv = ["traffic_bot", "--live-profile", str(config)]
             with (patch.object(sys, "argv", argv), patch("traffic_bot.__main__.Application.builder") as builder,
                   patch("traffic_bot.__main__.settings", return_value={
                       "TELEGRAM_BOT_TOKEN": "12345:offline-mock", "TELEGRAM_ADMIN_ID": "101",
-                      "TELEGRAM_DB_PATH": "", "TELEGRAM_LIVE_BOUNDS": "38.9,45,39.1,45.1",
+                      "TELEGRAM_DB_PATH": "", "TELEGRAM_LIVE_BOUNDS": "",
                   }), redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as action):
                 main()
             self.assertEqual(action.exception.code, 2)
-            self.assertIn("подтверждение допустимого режима", stderr.getvalue())
+            self.assertIn("TELEGRAM_LIVE_BOUNDS", stderr.getvalue())
             builder.assert_not_called()
 
     def test_owner_pilot_checks_database_before_polling(self):

@@ -1,10 +1,10 @@
 # Selectors observed manually in Firefox. Verify them on the live map in Chromium.
 url = "https://yandex.ru/maps/35/krasnodar/probki/"
 # The English public view uses https://yandex.com/maps/35/krasnodar/traffic/.
-# For the pilot use the approved POC-004 light crop (17 x 18 px).
+# For the pilot use the POC-004 light crop (17 x 18 px).
 template = ""
 refresh = "in_place"
-# Enable after the LIVE basis covers the visible What's here? action.
+# Enable when the What's here? action is available in the same view.
 lookup_marker_location = false
 # Move the same accident marker to the camera center and verify its trfev before taking coordinates.
 center_marker_location = false
@@ -12,9 +12,9 @@ center_marker_location = false
 # osm_roads = "krasnodar-roads.json"
 # Optional close-up before trusting a more precise landmark. The same trfev must be re-read.
 # detail_zoom = 17.76
-# Use a confirmed close-up for the Telegram photo.
+# Use a close-up crop for the Telegram photo.
 attach_map_preview = false
-# Minimum for event reading, from confirmed access conditions. The one-page browser check uses --interval-ms.
+# Minimum interval between map actions for event reading. The one-page browser check uses --interval-ms.
 min_interval_ms = 0
 
 [detector]

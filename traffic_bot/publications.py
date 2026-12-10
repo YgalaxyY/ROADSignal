@@ -88,11 +88,10 @@ def load_sources(path):
                 raise ValueError(f"Некорректная запись в [[{kind}]].")
             if not record.get("enabled", True):
                 continue
-            identifier, name, basis = (record.get(field) for field in ("id", "name", "use_basis"))
+            identifier, name = (record.get(field) for field in ("id", "name"))
             if (not isinstance(identifier, str) or not SOURCE_ID.fullmatch(identifier)
-                    or identifier in identifiers or not isinstance(name, str) or not name.strip()
-                    or not isinstance(basis, str) or not basis.strip()):
-                raise ValueError(f"Для активного [[{kind}]] нужны уникальный id, name и подтверждённое use_basis.")
+                    or identifier in identifiers or not isinstance(name, str) or not name.strip()):
+                raise ValueError(f"Для активного [[{kind}]] нужны уникальный id и name.")
             identifiers.add(identifier)
             if kind == "feeds":
                 url, period = record.get("url"), record.get("interval_seconds")

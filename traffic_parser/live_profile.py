@@ -44,11 +44,7 @@ class Camera:
 @dataclass(frozen=True)
 class LivePermit:
     url: str
-    basis: str | None
-
-    @property
-    def view_only(self):
-        return self.basis is None
+    view_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -197,7 +193,7 @@ class LiveProfile:
             template = None
         interval = raw.get("min_interval_ms")
         if type(interval) is not int or interval < 0 or (interval == 0 and view_interval_ms is None):
-            raise ValueError("Укажите положительный min_interval_ms из условий разрешённого режима.")
+            raise ValueError("Укажите положительный min_interval_ms для чтения событий.")
         if view_interval_ms is not None:
             if type(view_interval_ms) is not int or view_interval_ms < VIEW_MIN_INTERVAL_MS:
                 raise ValueError(f"Локальная пауза диагностики должна быть не менее {VIEW_MIN_INTERVAL_MS} мс.")
@@ -224,12 +220,12 @@ class LiveProfile:
                    overview_frame_interval_ms=overview_interval, overview_viewport=overview_viewport,
                    removal_observations=removal_observations)
 
-    def authorize(self, basis):
-        if not basis or not basis.strip() or self.min_interval_ms <= 0:
-            raise ValueError("LIVE отключён. Для запуска нужно подтверждение допустимого режима доступа.")
-        return LivePermit(self.url, basis.strip())
+    def authorize(self):
+        if self.min_interval_ms <= 0:
+            raise ValueError("Для чтения событий задайте положительный min_interval_ms.")
+        return LivePermit(self.url)
 
     def view_permit(self):
         if self.grid is not None or self.refresh != "in_place" or self.min_interval_ms < VIEW_MIN_INTERVAL_MS:
             raise ValueError("Проверка страницы требует одного вида и явно заданной локальной паузы.")
-        return LivePermit(self.url, None)
+        return LivePermit(self.url, view_only=True)

@@ -1,4 +1,4 @@
-"""Run ROADSignal on a local source or an authorized Yandex Maps profile."""
+"""Run ROADSignal on a local source or a configured Yandex Maps profile."""
 
 import argparse
 import json
@@ -566,12 +566,11 @@ def main():
     parser.add_argument("--channel", choices=("chrome", "msedge"))
     parser.add_argument("--source", choices=("local", "replay", "live"), default="local")
     parser.add_argument("--live-profile", type=Path)
-    parser.add_argument("--confirm-live-access", metavar="BASIS")
     diagnostic_mode = parser.add_mutually_exclusive_group()
     diagnostic_mode.add_argument("--check-page", action="store_true",
                                  help="однократно проверить страницу и дорожный слой без сбора событий")
     diagnostic_mode.add_argument("--diagnostic-pilot", action="store_true",
-                                 help="дважды прочитать события при подтверждённом доступе")
+                                 help="дважды прочитать события по профилю LIVE")
     parser.add_argument("--probe-overview-cards", action="store_true",
                         help="проверить публичную ссылку отметки и переход между двумя карточками в одном LIVE-виде")
     parser.add_argument("--manifest", type=Path)
@@ -612,19 +611,18 @@ def main():
         logging.basicConfig(level=args.log_level)
         live = args.source == "live"
         pilot = args.diagnostic_pilot
-        if args.probe_overview_cards and (not live or not pilot or not args.confirm_live_access
+        if args.probe_overview_cards and (not live or not pilot
                                           or args.state is not None or args.diagnostics is not None):
-            raise ValueError("Пробе карточек нужен разрешённый --diagnostic-pilot без файлов состояния и снимков.")
-        # Preserve the previous page-check invocation without a basis.
-        view_only = args.check_page or (pilot and args.confirm_live_access is None)
+            raise ValueError("Пробе карточек нужен --diagnostic-pilot без файлов состояния и снимков.")
+        view_only = args.check_page or (pilot and args.check_config)
         if (pilot or view_only) and not live:
             raise ValueError("Диагностика страницы и пилот применяются только с --source live.")
-        if live and (args.live_profile is None or (not view_only and not args.check_config and not args.confirm_live_access)):
-            raise ValueError("LIVE отключён. Нужны профиль карты и подтверждение допустимого режима доступа.")
+        if live and args.live_profile is None:
+            raise ValueError("Для --source live нужен профиль --live-profile.")
         if live and args.plan:
             raise ValueError("Модельный расчёт --plan запускается отдельно от LIVE.")
-        if not live and (args.live_profile or args.confirm_live_access):
-            raise ValueError("Профиль и подтверждение используются только с --source live.")
+        if not live and args.live_profile:
+            raise ValueError("Профиль используется только с --source live.")
         if min(args.width, args.height, args.timeout_ms, args.card_timeout_ms,
                args.max_source_errors, args.diagnostic_limit) <= 0:
             raise ValueError("Размеры окна, тайм-ауты и пределы должны быть положительными.")
@@ -644,8 +642,6 @@ def main():
             if args.manifest or args.pilot or args.resume or args.plan:
                 raise ValueError("Для LIVE используются камера и сетка профиля. Локальные сценарии неприменимы.")
             if view_only:
-                if args.confirm_live_access is not None:
-                    raise ValueError("--check-page не принимает --confirm-live-access. Для чтения событий используйте отдельный режим.")
                 if args.state is not None or args.diagnostics is not None:
                     raise ValueError("Проверка публичной страницы не сохраняет кадры и SQLite.")
                 if (args.interval_ms is None or not math.isfinite(args.interval_ms)
@@ -702,7 +698,7 @@ def main():
                               lookup_marker_location=False,
                               attach_map_preview=False, center_marker_location=False, osm_roads=None)
         if live and not args.check_config:
-            permit = profile.authorize(args.confirm_live_access)
+            permit = profile.authorize()
         if live:
             mode = "yandex_diagnostic" if pilot else "yandex_live"
         elif replay_source is not None:

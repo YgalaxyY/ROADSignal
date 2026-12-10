@@ -1,17 +1,13 @@
-# Owner-only pilot. Enable further sources after confirming their access and terms.
-
 [[feeds]]
 id = "yugopolis"
 name = "Югополис"
 url = "https://www.yugopolis.ru/category/incidents/feed/"
-use_basis = "Публичная RSS-лента редакции. https://www.yugopolis.ru/about/ . Личный пилот: факт, имя издания, прямая ссылка."
 interval_seconds = 900
 
 [[feeds]]
 id = "livekuban"
 name = "Живая Кубань"
 url = "https://www.livekuban.ru/news/yandex-rss"
-use_basis = "Публичная RSS-лента редакции. https://www.livekuban.ru/ . Личный пилот: факт, имя издания, прямая ссылка."
 interval_seconds = 900
 
 [[feeds]]
@@ -30,8 +26,8 @@ id = "93ru"
 name = "93.ру"
 enabled = false
 
-# Telegram Bot API needs bot membership and an agreed use_basis for each channel.
-# After approval set the numeric Bot API chat_id and remove enabled = false.
+# Telegram Bot API needs bot membership in each channel.
+# After adding the bot set the numeric chat_id and remove enabled = false.
 
 [[channels]]
 id = "chpkrasnodara"

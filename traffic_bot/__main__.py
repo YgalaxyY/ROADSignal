@@ -33,10 +33,6 @@ SETTING_NAMES = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_ADMIN_ID", "TELEGRAM_DB_PATH", 
 PUBLICATION_DB_PATH = Path("captures/telegram-publications-owner-test.db")
 
 
-def managed_live_basis(value):
-    return (value or "").strip() or "Штатный городской мониторинг ROADSignal"
-
-
 def check_owner_database(path: Path, admin_id: int, *, allow_other_recipients=False):
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         if allow_other_recipients:
@@ -106,11 +102,10 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--identify", action="store_true", help="Ответить на /start своим Telegram ID без меню и рассылки.")
     mode.add_argument("--check-config", action="store_true", help="Проверить локальные настройки без подключения к Telegram.")
-    parser.add_argument("--live-profile", type=Path, help="Запустить разрешённый мониторинг вместе с ботом.")
+    parser.add_argument("--live-profile", type=Path, help="Запустить мониторинг Яндекс Карт вместе с ботом.")
     parser.add_argument("--live-boundary", type=Path, help="Ограничить отправку ДТП полигоном города GeoJSON.")
     parser.add_argument("--north-sector", action="store_true", help="Добавить проверенный северный вид z15.")
-    parser.add_argument("--confirm-live-access", metavar="BASIS", help="Действующее основание для доступа и рассылки.")
-    parser.add_argument("--resume-live", action="store_true", help="Возобновить чтение после подтверждения штатного доступа.")
+    parser.add_argument("--resume-live", action="store_true", help="Возобновить чтение после сохранённой паузы.")
     parser.add_argument("--channel", choices=("chrome", "msedge", "chromium"))
     parser.add_argument("--headed", action="store_true", help="Запустить браузер LIVE с видимым окном.")
     parser.add_argument("--cycles", type=int, help="Число циклов мониторинга для конечной проверки.")
@@ -139,8 +134,7 @@ def main():
         if not args.live_profile or args.quiet_first_pass:
             parser.error("Для --single-event-pilot нужен профиль LIVE с отправкой на первом проходе.")
         args.owner_only = True
-    if not args.live_profile and (args.live_boundary is not None or args.confirm_live_access is not None
-                                  or args.resume_live or args.channel
+    if not args.live_profile and (args.live_boundary is not None or args.resume_live or args.channel
                                   or args.headed or args.cycles is not None
                                   or args.quiet_first_pass or args.require_complete_live_alerts
                                   or (args.owner_only and args.publication_config is None)):
@@ -178,7 +172,7 @@ def main():
             if db_path.exists():
                 check_owner_database(db_path, admin_id)
             if not args.check_config and not (feeds or channels):
-                raise ValueError("Включите источники с подтверждёнными условиями использования.")
+                raise ValueError("В конфигурации нет активных источников.")
             if args.publication_once and not feeds:
                 raise ValueError("Для однократного прохода включите хотя бы одну ленту RSS.")
         except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
@@ -217,14 +211,9 @@ def main():
                     raise ValueError("Для текстового пилота нужны два цикла.")
                 else:
                     args.cycles = 2
-            basis = args.confirm_live_access
-            if (args.owner_only or managed_live) and basis is None:
-                basis = os.environ.get("ROADSIGNAL_LIVE_BASIS")
-            if managed_live:
-                basis = managed_live_basis(basis)
-            permit = None if args.check_config else profile.authorize(basis)
+            permit = None if args.check_config else profile.authorize()
             if live_bounds is None:
-                raise ValueError("Укажите согласованные границы TELEGRAM_LIVE_BOUNDS для рассылки.")
+                raise ValueError("Укажите границы TELEGRAM_LIVE_BOUNDS для рассылки.")
             if args.live_boundary is not None:
                 live_boundary = CityBoundary.load(args.live_boundary)
                 extent = live_boundary.bounds

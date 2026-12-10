@@ -90,7 +90,7 @@ def scan_map(scenario, channel, headed, profile, store, notify):
                           lambda route: route.fulfill(status=200, content_type="text/html", body=html))
         ctl.context.route(lambda url: url in tiles, lambda route: route.fulfill(status=204, content_type="image/png"))
         adapter.configure_context(ctl.context)
-        adapter.validate_permit(profile.authorize("Изолированная локальная карта теста задержки"))
+        adapter.validate_permit(profile.authorize())
         adapter.grid_projection_verified = True  # The fixture camera has known geometry.
         timings = Measurements()
         timings.reset()

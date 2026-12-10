@@ -281,11 +281,9 @@ class YandexMapAdapter:
 
     def validate_permit(self, permit):
         if not isinstance(permit, LivePermit) or permit.url != self.profile.url:
-            raise SourceHalted("Профиль не разрешён для автоматизированного доступа.")
+            raise SourceHalted("Профиль не соответствует адаптеру Яндекс Карт.")
         if permit.view_only:
             self.profile.view_permit()
-        elif not permit.basis.strip():
-            raise SourceHalted("Чтение ДТП требует действующего основания доступа.")
         self.permit = permit
 
     def marker_place_point(self, url):
@@ -542,7 +540,7 @@ class YandexMapAdapter:
     def require_event_access(self):
         self.check_halted()
         if self.permit is None or self.permit.view_only:
-            raise SourceHalted("Захват кадра и чтение ДТП требуют действующего основания доступа.")
+            raise SourceHalted("Захват кадра и чтение ДТП требуют полного LIVE-профиля.")
 
     def open_public_view(self, page):
         self.check_halted()

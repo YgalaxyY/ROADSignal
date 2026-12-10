@@ -154,7 +154,7 @@ def intercept(controller, adapter, status=200, *, document=LOCAL_DOM, headers=No
     # More-specific route is fulfilled locally. The context denies any other HTTP or WebSocket request.
     controller.context.route(adapter.profile.url.rstrip("/") + "/**", offline_response)
     adapter.configure_context(controller.context)
-    adapter.validate_permit(adapter.profile.authorize("локальная подмена транспорта"))
+    adapter.validate_permit(adapter.profile.authorize())
     return requests
 
 
@@ -163,7 +163,7 @@ class YandexAdapterTests(unittest.TestCase):
         return open_controller(os.environ.get("PARSER_TEST_CHANNEL"), 600, 420, 1300,
                                adapter=adapter, device_pixel_ratio=2)
 
-    def test_without_permission_main_does_not_open_browser(self):
+    def test_live_without_valid_profile_does_not_open_browser(self):
         with patch.object(sys, "argv", ["traffic_parser", "--source", "live", "--live-profile", "unused.toml"]), \
                 patch("traffic_parser.__main__.open_controller") as browser, patch("sys.stderr"):
             self.assertEqual(main(), 1)
@@ -193,8 +193,6 @@ class YandexAdapterTests(unittest.TestCase):
                 with patch.object(sys, "argv", base + ["--check-config", "--state", str(state)]):
                     self.assertEqual(main(), 1)
                 with patch.object(sys, "argv", base + ["--check-config", "--diagnostics", str(directory / "frames")]):
-                    self.assertEqual(main(), 1)
-                with patch.object(sys, "argv", base + ["--confirm-live-access", "локальная фикстура"]):
                     self.assertEqual(main(), 1)
                 with patch.object(sys, "argv", base + ["--check-config"]):
                     self.assertEqual(main(), 0)
@@ -245,10 +243,7 @@ class YandexAdapterTests(unittest.TestCase):
                   patch("traffic_parser.__main__.event_store") as store,
                   patch("traffic_parser.__main__.decode_image") as decode,
                   patch("traffic_parser.__main__.run_diagnostic_pilot") as read_events,
-                  patch.dict(os.environ, {"ROADSIGNAL_LIVE_BASIS": "unused"}), patch("sys.stderr")):
-                with patch.object(sys, "argv", argv + ["--confirm-live-access", "unused"]):
-                    self.assertEqual(main(), 1)
-                browser.assert_not_called()
+                  patch("sys.stderr")):
                 with patch.object(sys, "argv", argv):
                     self.assertEqual(main(), 0)
             browser.assert_called_once()
@@ -278,7 +273,7 @@ class YandexAdapterTests(unittest.TestCase):
                          for x, y, identifier in [(65, 45, "fixture-id-a"), (150, 95, "fixture-id-b")]]
                 browser.page.evaluate("(data) => { marks = data; paint(); }", marks)
                 args = ["traffic_parser", "--source", "live", "--live-profile", str(config), "--diagnostic-pilot",
-                        "--confirm-live-access", "локальная подмена транспорта", "--card-timeout-ms", "400"]
+                        "--card-timeout-ms", "400"]
                 records = []
                 with (patch.object(sys, "argv", args),
                       patch("traffic_parser.__main__.open_controller", return_value=nullcontext(browser)),
