@@ -2,7 +2,7 @@
 Description=ROADSignal Krasnodar LIVE
 Wants=network-online.target
 After=network-online.target
-StartLimitIntervalSec=180
+StartLimitIntervalSec=120
 StartLimitBurst=5
 
 [Service]

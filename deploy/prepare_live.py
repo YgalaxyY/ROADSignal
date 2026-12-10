@@ -5,7 +5,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from traffic_bot.__main__ import check_owner_database, settings, telegram_id
+from traffic_bot.__main__ import check_owner_database, managed_live_basis, settings, telegram_id
 from traffic_bot.storage import TelegramStore
 from traffic_parser.live_profile import LiveProfile
 
@@ -17,7 +17,7 @@ def main():
     if not bot_id.isascii() or not bot_id.isdecimal() or not secret or any(char.isspace() for char in secret):
         raise ValueError("Укажите токен бота в TELEGRAM_BOT_TOKEN.")
     profile = LiveProfile.load(Path("traffic_parser/yandex-live.krasnodar.toml"))
-    profile.authorize(os.environ.get("ROADSIGNAL_LIVE_BASIS"))
+    profile.authorize(managed_live_basis(os.environ.get("ROADSIGNAL_LIVE_BASIS")))
     database = Path(config["TELEGRAM_DB_PATH"])
     if database.parent != Path("/var/lib/roadsignal"):
         raise ValueError("TELEGRAM_DB_PATH должен указывать на файл в /var/lib/roadsignal.")

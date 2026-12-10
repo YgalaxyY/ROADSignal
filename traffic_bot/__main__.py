@@ -33,6 +33,10 @@ SETTING_NAMES = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_ADMIN_ID", "TELEGRAM_DB_PATH", 
 PUBLICATION_DB_PATH = Path("captures/telegram-publications-owner-test.db")
 
 
+def managed_live_basis(value):
+    return (value or "").strip() or "Штатный городской мониторинг ROADSignal"
+
+
 def check_owner_database(path: Path, admin_id: int, *, allow_other_recipients=False):
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         if allow_other_recipients:
@@ -203,8 +207,8 @@ def main():
             basis = args.confirm_live_access
             if (args.owner_only or managed_live) and basis is None:
                 basis = os.environ.get("ROADSIGNAL_LIVE_BASIS")
-            if managed_live and not (basis or "").strip():
-                basis = "Штатный городской мониторинг ROADSignal"
+            if managed_live:
+                basis = managed_live_basis(basis)
             permit = None if args.check_config else profile.authorize(basis)
             if live_bounds is None:
                 raise ValueError("Укажите согласованные границы TELEGRAM_LIVE_BOUNDS для рассылки.")
