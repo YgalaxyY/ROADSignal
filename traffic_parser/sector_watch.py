@@ -20,8 +20,7 @@ from .detail_preview import BackgroundMapPage, matches_css_box, matches_dpr
 from .live_profile import REGIONAL_MAP_HOST, is_krasnodar_traffic_page
 from .road_event_tiles import tiles_covering
 from .yandex import (GRID_EDGE_X_CSS, GRID_EDGE_Y_CSS, ROAD_EVENT_MAX_AGE,
-                     ROAD_EVENT_RECHECK_SECONDS, ROAD_EVENT_REFRESH_SECONDS, ROAD_EVENT_RENDER_SETTLE_SECONDS,
-                     ROAD_EVENT_STAGNATION_MIN_AGE, camera_from_url, matches_camera)
+                     ROAD_EVENT_REFRESH_SECONDS, ROAD_EVENT_RENDER_SETTLE_SECONDS, camera_from_url, matches_camera)
 
 
 LOG = logging.getLogger(__name__)
@@ -88,8 +87,10 @@ class SectorWatch:
         self.interval = profile.frame_interval_ms / 1000
         self.next_at = 0.0
         self.started_at = self.navigated_at = self.last_frame_at = None
-        self.version = self.generation_at = self.unavailable_since = None
+        self.version = self.unavailable_since = None
+        self.latest_city_generation = None
         self.refresh_version = None
+        self.refresh_delay = ROAD_EVENT_REFRESH_SECONDS
         self.refresh_requested_at = None
         self.retry_seconds = RETRY_SECONDS
         self.frames = 0
@@ -103,6 +104,7 @@ class SectorWatch:
         self.background.close()
         self.started_at = self.navigated_at = self.unavailable_since = None
         self.refresh_version = None
+        self.refresh_delay = ROAD_EVENT_REFRESH_SECONDS
         self.refresh_requested_at = None
 
     def navigation_wait_since(self, now):
@@ -113,7 +115,7 @@ class SectorWatch:
             return None
         if self.navigated_at is None:
             return self.started_at
-        if now - self.navigated_at >= ROAD_EVENT_RECHECK_SECONDS and not trfev_from_url(page.url):
+        if now - self.navigated_at >= self.refresh_delay and not trfev_from_url(page.url):
             return self.refresh_requested_at
         return None
 
@@ -143,6 +145,9 @@ class SectorWatch:
 
     def _tick(self, allow_action, allow_frame, stop_event):
         now = monotonic()
+        city = self.source.road_event_generation
+        if city is not None and (self.latest_city_generation is None or city > self.latest_city_generation):
+            self.latest_city_generation = city
         if now < self.next_at and not (allow_action and self.navigation_wait_since(now) is not None):
             return None
         page = self.background.page
@@ -164,8 +169,6 @@ class SectorWatch:
         self.next_at = now + self.interval
         geometry = self._geometry()
         batch, generation, reason = self._batch()
-        can_refresh = (allow_action and self.adapter.action_ready(monotonic())
-                       and now - self.navigated_at >= ROAD_EVENT_RECHECK_SECONDS)
         if geometry is None or batch is None:
             self.unavailable_since = self.unavailable_since or now
             reason = reason if geometry is not None else self.window_issue
@@ -174,38 +177,41 @@ class SectorWatch:
                 LOG.info("sector_north_wait reason=%s version=%s age_s=%s", reason, self.version, age)
                 self.last_wait_log = now
             if reason == "stale_version":
-                self.refresh_requested_at = self.refresh_requested_at or now
-                if can_refresh:
-                    self._refresh(page, generation, reason, stop_event)
+                self._request_refresh(page, generation, reason, now, allow_action, stop_event)
             elif now - self.unavailable_since >= READY_SECONDS:
                 self._retry(reason)
             return None
         self.unavailable_since = None
-        if batch[0] != self.version:
-            self.version, self.generation_at = batch[0], now
-        city_generation = self.source.road_event_generation
-        behind_city = city_generation is not None and city_generation > generation
-        if not behind_city or self.refresh_version != batch[0]:
+        self.version = batch[0]
+        if self.refresh_version is not None and generation > self.refresh_version:
+            self.refresh_version = None
+            self.refresh_delay = ROAD_EVENT_REFRESH_SECONDS
+        if self.latest_city_generation is not None and generation < self.latest_city_generation:
+            if self._request_refresh(page, generation, "behind_city", now, allow_action, stop_event):
+                return None
+        else:
             self.refresh_requested_at = None
-        if can_refresh and behind_city and self.refresh_version == batch[0]:
-            self._refresh(page, generation, "behind_city", stop_event)
-            return None
-        frame = self._capture(geometry, batch, generation, stop_event)
-        if (frame is not None and behind_city
-                and now - self.generation_at >= ROAD_EVENT_REFRESH_SECONDS
-                and datetime.now(timezone.utc) - generation >= ROAD_EVENT_STAGNATION_MIN_AGE):
-            self.refresh_version = batch[0]
-            self.refresh_requested_at = self.refresh_requested_at or now
-        return frame
+        return self._capture(geometry, batch, generation, stop_event)
 
-    def _refresh(self, page, generation, reason, stop_event):
-        if trfev_from_url(page.url):
-            return
+    def _request_refresh(self, page, generation, reason, now, allow_action, stop_event):
+        if self.refresh_requested_at is None:
+            self.refresh_requested_at = now
+            LOG.info("sector_north_refresh_requested reason=%s version=%s city_version=%s",
+                     reason, generation, self.latest_city_generation)
+        if not (allow_action and self.navigation_wait_since(now) is not None
+                and self.adapter.action_ready(monotonic())):
+            return False
+        if self.refresh_version is not None and generation <= self.refresh_version:
+            self.refresh_delay = min(MAX_RETRY_SECONDS, 2 * self.refresh_delay)
+        else:
+            self.refresh_delay = ROAD_EVENT_REFRESH_SECONDS
+        self.refresh_version = generation
         LOG.info("sector_north_refresh reason=%s version=%s city_version=%s retry_not_before_s=%d",
-                 reason, generation, self.source.road_event_generation, ROAD_EVENT_RECHECK_SECONDS)
-        self.refresh_version = self.unavailable_since = None
+                 reason, generation, self.latest_city_generation, self.refresh_delay)
+        self.unavailable_since = None
         self.refresh_requested_at = None
         self._navigate(page, stop_event, reload=True)
+        return True
 
     def _navigate(self, page, stop_event, *, reload=False):
         camera = self.profile.camera
@@ -216,7 +222,6 @@ class SectorWatch:
             self.close()
             return
         self.navigated_at = monotonic()
-        self.generation_at = self.navigated_at
         LOG.info("sector_north_navigate zoom=%s reload=%s", camera.zoom, reload)
         try:
             operation, args = (page.reload, ()) if reload else (page.goto, (f"{self.profile.url}?{query}",))

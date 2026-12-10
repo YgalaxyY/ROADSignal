@@ -102,9 +102,9 @@ class CityDetailJobs:
         since = self.sector.navigation_wait_since(now)
         return since is not None and (not self.photo_before_city(now) or since <= self.photo_selected_at)
 
-    def overdue_sector_refresh(self, now):
+    def overdue_sector_refresh(self, now, *, recovery=False):
         if (self.sector is None or self.reader.busy
-                or (self.refinement is not None and self.refinement.due)):
+                or (not recovery and self.refinement is not None and self.refinement.due)):
             return None
         waiting_since = self.sector.navigation_wait_since(now)
         interval = self.source.profile.min_interval_ms / 1000
@@ -112,7 +112,9 @@ class CityDetailJobs:
             return waiting_since
         return None
 
-    def background_before_city(self, now, *, overdue_background_only=False):
+    def background_before_city(self, now, *, overdue_background_only=False, overdue_sector_only=False):
+        if overdue_sector_only:
+            return self.overdue_sector_refresh(now, recovery=True)
         if overdue_background_only:
             since = self.overdue_sector_refresh(now)
             if self.photo_before_city(now):
@@ -249,8 +251,9 @@ class CityDetailJobs:
                 if (full and source.maintenance_city_slot and not source.parked_overview_card
                         and not source.controller.reload_required
                         and (source.removal_recheck_at is None or now < source.removal_recheck_at)):
-                    refresh_since = self.overdue_sector_refresh(now)
-                if photo_reserved and (refresh_since is None or self.photo_selected_at < refresh_since):
+                    refresh_since = self.overdue_sector_refresh(now, recovery=source.sector_recovery_city_slot)
+                if photo_reserved and not source.sector_recovery_city_slot and (
+                        refresh_since is None or self.photo_selected_at < refresh_since):
                     sector_navigation = False
                     refresh_since = None
                 if refresh_since is not None:

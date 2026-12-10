@@ -986,6 +986,7 @@ class YandexMapsSource:
         self.background_before_city = None
         self.background_city_slot = False
         self.maintenance_city_slot = False
+        self.sector_recovery_city_slot = False
         self.last_maintenance_city_slot = 0.0
         self.last_city_attempt = 0.0
         self.on_sector_card = None
@@ -1779,18 +1780,25 @@ class YandexMapsSource:
                 or now - self.overview_reloaded_at >= ROAD_EVENT_REFRESH_SECONDS))
 
     def note_sector_generation(self, generation):
-        city = self.road_event_generation
-        if (not self.early_overview_refresh or self.road_event_batch is None or city is None or generation <= city
-                or (self.last_sector_hint is not None and generation <= self.last_sector_hint)
-                or self.stale_generation is not None or self.incomplete_recheck_at is not None):
+        if not self.early_overview_refresh or (self.last_sector_hint is not None and generation <= self.last_sector_hint):
             return
         self.last_sector_hint = generation
+        # A partial city frame clears road_event_generation. Keep its last
+        # verified version so a healthy sector can shorten a long recovery wait.
+        city = self.overview_refresh_generation
+        if ((city is None and self.incomplete_recheck_at is None and self.stale_generation is None)
+                or (city is not None and generation <= city)):
+            return
         now = time.monotonic()
         due = max(now, (self.overview_reloaded_at or 0) + ROAD_EVENT_REFRESH_SECONDS)
-        if self.stale_recheck_at is None or due < self.stale_recheck_at:
-            self.stale_recheck_at = due
+        deadline = self.overview_recheck_at()
+        if deadline is None or due < deadline:
+            if self.incomplete_recheck_at is not None:
+                self.incomplete_recheck_at = due
+            else:
+                self.stale_recheck_at = due
             LOG.info("overview_newer_sector_layer city=%s north=%s recheck_in_s=%.2f",
-                     city.isoformat(), generation.isoformat(), due - now)
+                     city.isoformat() if city else "unverified", generation.isoformat(), due - now)
 
     def first_city_read_waiting(self, *, except_position=None):
         return any(pos != except_position and pos not in self.overview_attempt_times
@@ -1837,18 +1845,20 @@ class YandexMapsSource:
         LOG.info("overview_refresh_slot_reserved reload_in_s=%.2f hold_s=%.2f", max(0, reload_at - now), hold)
         return True
 
-    def background_can_take_city_slot(self, now, *, overdue_background_only=False):
+    def background_can_take_city_slot(self, now, *, overdue_background_only=False, overdue_sector_only=False):
         if (self.background_before_city is None or self.road_event_batch is None
                 or self.parked_overview_card is not None or self.controller.reload_required
                 or self.incomplete_recheck_at is not None or self.stale_generation is not None
                 or (self.removal_recheck_at is not None and now >= self.removal_recheck_at)):
             return False
-        if not overdue_background_only:
+        if not (overdue_background_only or overdue_sector_only):
             return not self.first_city_read_waiting() and self.background_before_city(now)
         next_turn = now + (self.profile.min_interval_ms + self.profile.frame_interval_ms) / 1000
         deadline = self.overview_recheck_at()
         if deadline is not None and next_turn >= deadline + ROAD_EVENT_REFRESH_SECONDS:
             return False
+        if overdue_sector_only:
+            return self.background_before_city(now, overdue_sector_only=True)
         return self.background_before_city(now, overdue_background_only=True)
 
     def first_delivery_navigation_priority(self, now):
@@ -1948,6 +1958,9 @@ class YandexMapsSource:
         self.pending_overview_refresh_at = None
         if previous is None or generation > previous:
             rechecking = self.stale_recheck_at is not None
+            if previous is not None and self.last_sector_hint is not None and previous < self.last_sector_hint <= generation:
+                LOG.info("overview_sector_version_reached previous=%s requested=%s current=%s",
+                         previous.isoformat(), self.last_sector_hint.isoformat(), generation.isoformat())
             if previous is not None and rechecking:
                 LOG.info("overview_stagnation_ended previous=%s current=%s", previous.isoformat(), generation.isoformat())
             self.overview_refresh_generation = generation
@@ -1962,6 +1975,11 @@ class YandexMapsSource:
                 # A warm reload already spent part of this interval on navigation and rendering.
                 self.stale_recheck_at = max(navigation + ROAD_EVENT_REFRESH_SECONDS,
                                            captured_monotonic + minimum_age_wait)
+            if self.last_sector_hint is not None and generation < self.last_sector_hint:
+                # The reload can return an intermediate version. Keep waiting
+                # for the witnessed version rather than declaring the views synced.
+                self.stale_recheck_at = max(captured_monotonic, (self.overview_reloaded_at or 0)
+                                            + ROAD_EVENT_REFRESH_SECONDS)
         elif (generation == previous and self.stale_recheck_at is None and age >= ROAD_EVENT_STAGNATION_MIN_AGE
               and captured_monotonic - self.overview_generation_started_at >= ROAD_EVENT_REFRESH_SECONDS):
             self.stale_recheck_at = captured_monotonic
@@ -2453,8 +2471,16 @@ class YandexMapsSource:
                 # intervals a healthy full frame can yield one action to a backlogged
                 # side window. Unread markers remain queued for the next city turn.
                 overdue = bool(waiting_since and now - max(waiting_since, self.last_maintenance_city_slot) >= 3 * interval)
-                self.maintenance_city_slot = (
-                    ready and not (self.first_delivery_city_slot or sector_turn) and bool(waiting_since)
+                can_yield = ready and not (self.first_delivery_city_slot or sector_turn)
+                sector_since = self.background_can_take_city_slot(now, overdue_sector_only=True) if can_yield else None
+                self.sector_recovery_city_slot = bool(
+                    sector_since and now - sector_since >= 6 * interval
+                    and now - self.last_maintenance_city_slot >= interval
+                    and any(identifier and at > self.last_maintenance_city_slot and now - at <= 6 * interval
+                            for at, _, _, _, _, identifier in self.overview_recent_attempts)
+                )
+                self.maintenance_city_slot = self.sector_recovery_city_slot or (
+                    can_yield and bool(waiting_since)
                     and ((overdue and not first_read_waiting and not changed_positions)
                          or (not required_rechecks and (not force_reobserve or not selected)
                                      and all(position not in changed_positions and self.recently_read_for_refresh(position, now)
@@ -2545,6 +2571,7 @@ class YandexMapsSource:
         self.first_delivery_city_slot = False
         self.background_city_slot = False
         self.maintenance_city_slot = False
+        self.sector_recovery_city_slot = False
         self.outside_candidates = 0
         self.area_id, camera = next(self.areas) if self.areas is not None else ("pilot", self.profile.camera)
         overview, image = self.decode_overview(self.capture_overview(camera, self.snapshot))
