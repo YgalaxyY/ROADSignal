@@ -12,7 +12,7 @@ from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
 
-from .delivery import displayed_card_minute, first_delivery_timing
+from .delivery import event_card_minute, first_delivery_timing
 from .ui import KRASNODAR_TIME, parse_time
 
 
@@ -22,6 +22,7 @@ VERDICTS = {
     "indeterminate": "порог пересекает диапазон",
     "unknown": "нет данных для сравнения",
 }
+DEADLINES = (30, 60)
 DELIVERY_STATES = {
     "pending": "в очереди",
     "failed": "ошибка",
@@ -65,7 +66,7 @@ def parser_events(db, start, end):
                 event = {}
             if not isinstance(event.get("card"), dict):
                 event["card"] = {}
-            # Relative labels such as «вчера» belong to the last stored card read.
+            # Older payloads may only have a registration timestamp to date the card.
             read_at = parse_time(event.get("processed_at")) or parse_time(event.get("confirmed_at")) or first
             events[f"live:{identifier}"] = (first, {**event, "processed_at": read_at.isoformat()})
     return events
@@ -111,9 +112,38 @@ def report_event_id(key):
     return sha256(identifier.encode()).hexdigest()[:12]
 
 
+def delivery_deadlines(timings, assigned_count, *, publication):
+    """Classify the earliest and all assigned deliveries from affirmative timing evidence."""
+    for limit in DEADLINES:
+        verdicts = Counter()
+        for timing in timings:
+            verdict = timing[f"card_delay_{limit}s"]
+            if publication and timing["endpoint"] == "api_response_received" and verdict == "over":
+                # The response bounds the time of publication from above.
+                verdict = "indeterminate"
+            verdicts[verdict] += 1
+        first = last = "indeterminate"
+        if verdicts["within"]:
+            first = "within"
+            if verdicts["within"] == assigned_count:
+                last = "within"
+        if verdicts["over"]:
+            last = "over"
+            if verdicts["over"] == assigned_count:
+                first = "over"
+        yield (limit, "first", first)
+        yield (limit, "last", last)
+
+
+def format_delay(timing):
+    if timing["card_delay_min_s"] is None:
+        return "—"
+    return f"{timing['card_delay_min_s']}–{timing['card_delay_max_s']} с"
+
+
 def event_report(events, deliveries, day):
     totals = Counter()
-    verdicts = Counter()
+    publication_verdicts, api_verdicts = Counter(), Counter()
     lines = []
     for index, (key, (first, event)) in enumerate(sorted(events.items(), key=lambda row: (row[1][0], row[0])), 1):
         normal = Counter()
@@ -128,24 +158,29 @@ def event_report(events, deliveries, day):
             if status == "sent":
                 received, message = parse_time(sent_at), parse_time(message_at)
                 if received is not None or message is not None:
-                    receipts.append((received or message, message))
-        receipts.sort(key=lambda receipt: (receipt[1] or receipt[0], receipt[0]))
+                    receipts.append((received, message))
+        receipts.sort(key=lambda receipt: (receipt[1] or receipt[0], receipt[0] or receipt[1]))
+        api_receipts = sorted(received for received, _ in receipts if received is not None)
+        timings = [first_delivery_timing(event, received or message, message) for received, message in receipts]
+        api_timings = [first_delivery_timing(event, received, None) for received in api_receipts]
+        assigned_count = normal.total()
+        publication_verdicts.update(delivery_deadlines(timings, assigned_count, publication=True))
+        api_verdicts.update(delivery_deadlines(api_timings, assigned_count, publication=False))
         if normal["sent"]:
             totals["sent"] += 1
         elif not normal:
             totals["no_task"] += 1
         else:
             totals["unfinished"] += 1
-        if receipts:
-            timing = first_delivery_timing(event, *receipts[0])
+        if timings:
+            timing = timings[0]
             card = parse_time(timing["card_minute"])
-            delay = (f"{timing['card_delay_min_s']}–{timing['card_delay_max_s']} с"
-                     if timing["card_delay_min_s"] is not None else "—")
+            delay_label = "до ответа API" if timing["endpoint"] == "api_response_received" else "до публикации"
+            delay = f"{delay_label} {format_delay(timing)}"
             verdict = timing["card_delay_60s"]
         else:
-            card = displayed_card_minute((event.get("card") or {}).get("shown_time"), parse_time(event["processed_at"]))
+            card = event_card_minute(event)
             delay, verdict = "—", "unknown"
-        verdicts[verdict] += 1
         state = ", ".join(f"{label} {normal[name]}" for name, label in DELIVERY_STATES.items() if normal[name])
         legacy = normal["sent"] - len(receipts)
         extra = [value for value in (state, f"без времени {legacy}" if legacy else "",
@@ -154,12 +189,28 @@ def event_report(events, deliveries, day):
         card_label = format_time(card, day).removesuffix(":00") if card is not None else "—"
         begin = format_receipt(receipts[0] if receipts else None, day)
         end = format_receipt(receipts[-1] if receipts else None, day)
+        label_suffix = " известная квитанция" if len(receipts) < assigned_count else ""
+        api = ""
+        if api_timings and (receipts[0][1] is not None or receipts[0][0] != api_receipts[0]):
+            api = f" · первый ответ API {format_time(api_receipts[0], day)} · {format_delay(api_timings[0])}"
         if not normal:
             extra.insert(0, "без обычного задания")
         note = " · " + ", ".join(extra) if extra else ""
         lines.append(f"{index}. ДТП {report_event_id(key)} · учёт {format_time(first, day)} · карточка {card_label} · "
-                     f"обычных {normal['sent']} · первая {begin} · последняя {end} · {delay} · {VERDICTS[verdict]}{note}")
-    return totals, verdicts, lines
+                     f"обычных {normal['sent']}/{assigned_count} · первая{label_suffix} {begin} · "
+                     f"последняя{label_suffix} {end} · "
+                     f"{delay} · {VERDICTS[verdict]}{api}{note}")
+    return totals, publication_verdicts, api_verdicts, lines
+
+
+def print_deadlines(verdicts):
+    for limit in DEADLINES:
+        endpoints = []
+        for endpoint, label in (("first", "первая"), ("last", "последняя из назначенных")):
+            within, over, uncertain = (verdicts[limit, endpoint, outcome] for outcome in
+                                       ("within", "over", "indeterminate"))
+            endpoints.append(f"{label} · успели {within}, опоздали {over}, неопределённо {uncertain}")
+        print(f"{limit} с · {' | '.join(endpoints)}")
 
 
 def minute_label(minute_utc):
@@ -227,7 +278,7 @@ def main(argv=None):
             coverage = coverage_lines(db, start, end)
         with open_read_only(args.db) as db:
             deliveries = delivery_records(db, events)
-        totals, verdicts, lines = event_report(events, deliveries, args.date)
+        totals, publication_verdicts, api_verdicts, lines = event_report(events, deliveries, args.date)
     except (OSError, sqlite3.Error):
         parser.exit(2, "Не удалось прочитать существующие базы Telegram и парсера.\n")
     except ValueError as error:
@@ -235,8 +286,11 @@ def main(argv=None):
     print(f"ROADSignal · {args.date:%d.%m.%Y} с {start:%H:%M} МСК")
     print(f"Новых ДТП {len(events)} · доставлено хотя бы раз {totals['sent']} · "
           f"без подтверждённой обычной доставки {totals['unfinished']} · без обычного задания {totals['no_task']}")
-    print("От минуты в карточке до первой обычной доставки")
-    print(" · ".join(f"{label} {verdicts[name]}" for name, label in VERDICTS.items()))
+    print("От минуты карточки до публикации обычных сообщений в Telegram")
+    print("Локальная квитанция подтверждает лишь верхнюю границу времени публикации.")
+    print_deadlines(publication_verdicts)
+    print("От минуты карточки до локального ответа Bot API по обычным сообщениям")
+    print_deadlines(api_verdicts)
     if lines:
         print("\n".join(lines))
     print("\nПолный обзор карты")

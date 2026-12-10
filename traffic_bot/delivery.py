@@ -216,37 +216,44 @@ def telegram_message_time(value):
     return None
 
 
-def first_delivery_timing(event, received_at, telegram_date):
-    """Bound the delay using the precision of the card (minute) and Telegram Message.date (second)."""
+def event_card_minute(event):
     # A card may be read after midnight from an overview captured the evening before.
-    observed = (parse_time(event.get("processed_at"), require_offset=True)
+    observed = (parse_time(event.get("card_time_read_at"))
+                or parse_time(event.get("processed_at"), require_offset=True)
                 or parse_time(event.get("confirmed_at"), require_offset=True)
                 or parse_time(event.get("observed_at"), require_offset=True))
-    card_minute = displayed_card_minute((event.get("card") or {}).get("shown_time"), observed)
+    return displayed_card_minute((event.get("card") or {}).get("shown_time"), observed)
+
+
+def first_delivery_timing(event, received_at, telegram_date):
+    """Bound the delay using the precision of the card (minute) and Telegram Message.date (second)."""
+    card_minute = event_card_minute(event)
     candidate = parse_time(event.get("first_candidate_at"), require_offset=True)
     candidate_seconds = None
     if candidate is not None and candidate <= received_at:
         candidate_seconds = round((received_at - candidate).total_seconds(), 3)
     endpoint = telegram_date or received_at
     lower = upper = None
-    verdict = "unknown"
+    verdicts = dict.fromkeys((30, 60), "unknown")
     if card_minute is not None and endpoint >= card_minute:
         seconds = (endpoint - card_minute).total_seconds()
         # The card represents [minute, minute + 60s). Telegram timestamps are whole Unix seconds.
         earliest = seconds - 60
         latest = seconds + (1 if telegram_date is not None else 0)
         lower, upper = max(0, math.floor(earliest)), math.ceil(latest)
-        if latest <= 60:
-            verdict = "within"
-        elif earliest >= 60:
-            verdict = "over"
-        else:
-            verdict = "indeterminate"
+        for limit in verdicts:
+            if latest <= limit:
+                verdicts[limit] = "within"
+            elif earliest >= limit:
+                verdicts[limit] = "over"
+            else:
+                verdicts[limit] = "indeterminate"
     return {"card_minute": card_minute.isoformat() if card_minute else None,
             "telegram_message_at": telegram_date.isoformat() if telegram_date else None,
             "api_response_received_at": received_at.isoformat(), "candidate_to_response_s": candidate_seconds,
             "endpoint": "telegram_message_date" if telegram_date is not None else "api_response_received",
-            "card_delay_min_s": lower, "card_delay_max_s": upper, "card_delay_60s": verdict}
+            "card_delay_min_s": lower, "card_delay_max_s": upper,
+            "card_delay_60s": verdicts[60], "card_delay_30s": verdicts[30]}
 
 
 async def send_map_preview(bot, chat_id, map_preview, content):
@@ -488,7 +495,7 @@ class Delivery:
                                      "api_response_received_at=%(api_response_received_at)s "
                                      "candidate_to_response_s=%(candidate_to_response_s)s endpoint=%(endpoint)s "
                                      "card_delay_min_s=%(card_delay_min_s)s card_delay_max_s=%(card_delay_max_s)s "
-                                     "card_delay_60s=%(card_delay_60s)s",
+                                     "card_delay_60s=%(card_delay_60s)s card_delay_30s=%(card_delay_30s)s",
                                      {**timing, "key": event_key, "id": message_id, "kind": kind})
                     else:
                         self.store.finish_attempt(event_key, chat_id, None)

@@ -198,8 +198,15 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                     return False
                 return processor.record_detail_card(reply, source.name, observation, location, preview)
 
+            def publish_refined_location(event, location):
+                if ((stop_event is not None and stop_event.is_set()) or not coverage_ready()):
+                    return False
+                return processor.publish_refined_location(event, location)
+
             source.on_detail_card = record_detail_card
+            source.on_detail_location = publish_refined_location
             cleanup.callback(setattr, source, "on_detail_card", None)
+            cleanup.callback(setattr, source, "on_detail_location", None)
         for cycle, name, result in monitor(source, processor, cycle_config, sleep=wait, stop_event=stop_event):
             snapshot = source.snapshot
             candidate_count = len(source.candidates)

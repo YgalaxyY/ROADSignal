@@ -201,6 +201,7 @@ class Processor:
     def _publish_confirmed(self, event, result, fields):
         try:
             self.measure("confirmed", self.on_confirmed, event)
+            return True
         except SourceHalted:
             raise
         except Exception as error:
@@ -209,6 +210,7 @@ class Processor:
             LOG.error("early_notification_failed", extra={"fields": {
                 **fields, "trfev": event["trfev"], "error_type": type(error).__name__,
             }})
+            return False
 
     def _register_observation(self, response, event, result, fields):
         halt_after_record = response.get("halt_after_record")
@@ -244,7 +246,36 @@ class Processor:
         self._save_map_preview(event["trfev"], preview, fields, kind="detail")
         return True
 
-    def _lookup_location(self, lookup, event, x, y, fields, *, capture_map_preview):
+    @staticmethod
+    def detail_location(event, location):
+        value = asdict(location)
+        value["address"] = event["card"].get("address") or value["address"]
+        return value
+
+    def publish_refined_location(self, event, location):
+        if event.get("observation_valid") is not True or self.fast_overview_preview(event):
+            return False
+        candidate = self.detail_location(event, location)
+        if not self.fast_overview_preview({**event, "location": candidate}):
+            return False
+        fields = {"source": event["source"], "frame": event["area_id"]}
+        previous = event["location"]
+        try:
+            event["location"] = self.state.update_location(event["trfev"], candidate)
+        except SourceHalted:
+            raise
+        except Exception as error:
+            LOG.warning("marker_early_location_store_failed", extra={"fields": {
+                **fields, "trfev": event["trfev"], "error_type": type(error).__name__,
+            }})
+            return False
+        if self.fast_overview_preview(event) and self._publish_confirmed(event, None, fields):
+            return True
+        # Let the normal enrichment path retry publication after cleanup.
+        event["location"] = previous
+        return False
+
+    def _lookup_location(self, lookup, event, x, y, result, fields, *, capture_map_preview):
         halt = None
         if self.record_detail_attempt is not None:
             self.record_detail_attempt(event["trfev"])
@@ -262,11 +293,12 @@ class Processor:
             return
         if details is None:
             return
+        previous_location = event["location"]
         if details.location is not None and (event["location"] is None or self.retry_details is not None):
-            location = asdict(details.location)
-            location["address"] = event["card"].get("address") or location["address"]
+            location = self.detail_location(event, details.location)
             try:
-                event["location"] = self.state.update_location(event["trfev"], location)
+                if location != previous_location:
+                    event["location"] = self.state.update_location(event["trfev"], location)
             except Exception as error:
                 if halt is not None:
                     raise halt from error
@@ -284,6 +316,9 @@ class Processor:
                 }})
         if halt is not None:
             raise halt
+        if (self.on_confirmed is not None and event.get("observation_valid") is True
+                and event["location"] != previous_location):
+            self._publish_confirmed(event, result, fields)
 
     def _save_map_preview(self, identifier, render, fields, *, kind):
         try:
@@ -386,12 +421,8 @@ class Processor:
 
         if lookup is not None and (self.defer_enrichment is None or not self.defer_enrichment()):
             for observed, x, y in list(location_lookups.values())[:self.enrichment_limit]:
-                previous_location = observed["location"]
-                self._lookup_location(lookup, observed, x, y, fields,
+                self._lookup_location(lookup, observed, x, y, result, fields,
                                       capture_map_preview=frame.capture_map_preview)
-                if (self.on_confirmed is not None and observed.get("observation_valid") is True
-                        and observed["location"] != previous_location):
-                    self._publish_confirmed(observed, result, fields)
 
         for event in self.state.pending():
             identifier = event["trfev"]

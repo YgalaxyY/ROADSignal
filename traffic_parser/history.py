@@ -156,6 +156,14 @@ class ParserState(SQLiteState):
             return
         self.absent.pop(identifier, None)
         event.update(first_seen_at=first, last_seen_at=now, processed_at=now)
+        previous_card = previous.get("card") or {}
+        if event["card"].get("shown_time"):
+            event["card_time_read_at"] = event.get("confirmed_at") or now
+        elif previous_card.get("shown_time") and not previous.get("card_time_read_at"):
+            # Keep the best existing date when the payload predates per-field timestamps.
+            prior_read = previous.get("processed_at") or previous.get("confirmed_at") or previous.get("observed_at")
+            if prior_read:
+                event["card_time_read_at"] = prior_read
         if previous.get("first_captured_at"):
             event["first_captured_at"] = previous["first_captured_at"]
         elif (not previous or previous.get("observation_valid") is False) and (
@@ -173,7 +181,6 @@ class ParserState(SQLiteState):
         latest.pop("new", None)
         latest.pop("status", None)
         latest.pop("removed_at", None)
-        previous_card = previous.get("card") or {}
         latest["card"] = previous_card | {
             key: value if value is not None else previous_card.get(key)
             for key, value in event["card"].items()

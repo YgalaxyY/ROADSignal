@@ -158,7 +158,10 @@ def find_markers(image, templates, threshold):
         if np.ptp(template) == 0:
             raise ValueError("Шаблон должен содержать значок с ненулевым контрастом.")
         scores = cv.matchTemplate(image, template, cv.TM_CCOEFF_NORMED)
-        peaks = (scores >= threshold) & (scores == cv.dilate(scores, np.ones((3, 3), np.uint8)))
+        above_threshold = scores >= threshold
+        if not above_threshold.any():
+            continue
+        peaks = above_threshold & (scores == cv.dilate(scores, np.ones((3, 3), np.uint8)))
         rows, columns = np.nonzero(peaks)
         for y, x in zip(rows, columns):
             point = Detection(int(x) + width // 2, int(y) + height // 2, float(scores[y, x]), width, height)

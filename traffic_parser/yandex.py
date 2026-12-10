@@ -934,6 +934,7 @@ class YandexMapsSource:
         self.accept_projected_detail = accept_projected_detail
         self.direct_overview_reads = direct_overview_reads
         self.on_detail_card = None
+        self.on_detail_location = None
         self.timings = Measurements()
         self.areas = None
         self.grid_size = None
@@ -1123,12 +1124,12 @@ class YandexMapsSource:
                         or self.profile.detail_zoom == MIN_CENTERED_PREVIEW_ZOOM):
                     return details
                 return self.refine_marker_location(
-                    overview, identifier, details.location, preview, refine_location=False,
+                    overview, identifier, details.location, preview, refine_location=False, event=event,
                 )
         if known is not None:
             location = Location(**{**known, "coordinates": Coordinates(**known["coordinates"])})
         elif self.profile.center_marker_location and self.detail_detector is not None:
-            centered = self.locate_centered_marker(overview, identifier, x, y)
+            centered = self.locate_centered_marker(overview, identifier, x, y, event=event)
             location, preview = centered.location, centered.preview or preview
             if location is not None and not self.profile.attach_map_preview:
                 return centered
@@ -1138,7 +1139,8 @@ class YandexMapsSource:
             return MarkerDetails(location, preview)
         try:
             return self.refine_marker_location(overview, identifier, location, preview,
-                                               refine_location=known is None and self.profile.lookup_marker_location)
+                                               refine_location=known is None and self.profile.lookup_marker_location,
+                                               event=event)
         except LocationLookupHalted:
             raise
         except SourceHalted as error:
@@ -1213,7 +1215,14 @@ class YandexMapsSource:
                 location = replace(location, address=f"{place} (© OpenStreetMap contributors)")
         return location
 
-    def locate_centered_marker(self, overview, identifier, x, y, *, restore_view=True):
+    def publish_detail_location(self, event, identifier, location):
+        if self.on_detail_location is None or event is None or event["trfev"] != identifier:
+            return
+        self.controller.adapter.check_halted()
+        if self.on_detail_location(event, location):
+            LOG.info("marker_detail_location_ready trfev=%s method=%s", identifier, location.method)
+
+    def locate_centered_marker(self, overview, identifier, x, y, *, restore_view=True, event=None):
         controller = self.controller
         if not controller.camera_matches(overview):
             return MarkerDetails(None)
@@ -1251,6 +1260,7 @@ class YandexMapsSource:
                          identifier, attempt, offset, camera.zoom)
                 if offset <= CENTER_TOLERANCE_CSS:
                     location = self.centered_location(camera, offset, meters_per_pixel)
+                    self.publish_detail_location(event, identifier, location)
                     if self.profile.attach_map_preview and camera.zoom >= MIN_CENTERED_PREVIEW_ZOOM:
                         with suppress(cv.error):
                             preview = encode_map_preview(centered.png, hit)
@@ -1259,6 +1269,8 @@ class YandexMapsSource:
                     break
                 x, y = hit.x, hit.y
                 snapshot = centered
+        except SourceHalted as error:
+            raise LocationLookupHalted(str(error), location, preview) from error
         except (PlaywrightError, ValueError) as error:
             LOG.info("marker_center_unavailable trfev=%s error=%s", identifier, type(error).__name__)
         finally:
@@ -1378,6 +1390,15 @@ class YandexMapsSource:
                 return MarkerDetails(location, preview)
             hit, offset = match
             LOG.info("marker_detail_confirmed trfev=%s zoom=%g", identifier, detail.view.zoom)
+            verify_center = (not refine_location and (focus_hint is not None or (
+                (self.profile.grid is not None or self.profile.overview is not None) and map_estimate
+                and detail.view.zoom >= MIN_CENTERED_PREVIEW_ZOOM > overview.view.zoom
+            )))
+            if verify_center and offset <= CENTER_TOLERANCE_CSS:
+                location = self.centered_location(detail.view, offset, None)
+                LOG.info("marker_detail_centered trfev=%s zoom=%g residual_css=%.2f", identifier,
+                         detail.view.zoom, offset)
+                self.publish_detail_location(event, identifier, location)
             if self.profile.attach_map_preview:
                 with suppress(cv.error):
                     preview = encode_map_preview(detail.png, hit) or preview
@@ -1386,29 +1407,24 @@ class YandexMapsSource:
                 if refined is not None:
                     LOG.info("marker_location_resolved zoom=%g method=%s", detail.view.zoom, refined.method)
                     location = refined
-            elif (focus_hint is not None or ((self.profile.grid is not None or self.profile.overview is not None)
-                  and map_estimate
-                  and detail.view.zoom >= MIN_CENTERED_PREVIEW_ZOOM > overview.view.zoom)):
-                if offset <= CENTER_TOLERANCE_CSS:
-                    location = self.centered_location(detail.view, offset, None)
-                    LOG.info("marker_detail_centered trfev=%s zoom=%g residual_css=%.2f", identifier,
-                             detail.view.zoom, offset)
-                else:
-                    if (preview is not None and event is not None and self.accept_projected_detail is not None
-                            and detail.camera.get("device_pixel_ratio") == overview.camera.get("device_pixel_ratio")):
-                        point = self.overview_focus_hint(detail, hit.x, hit.y)
-                        pin = Camera(point.latitude, point.longitude, detail.view.zoom)
-                        projected = replace(self.centered_location(pin, 0, None), method="map_detail_projection",
-                                            accuracy_m=DETAIL_PROJECTION_MARGIN_M)
-                        if self.accept_projected_detail(event, asdict(projected)):
-                            location = projected
-                            LOG.info("marker_detail_projection_used trfev=%s zoom=%g offset_css=%.2f", identifier,
-                                     detail.view.zoom, offset)
-                            return MarkerDetails(location, preview)
-                    centered = self.locate_centered_marker(detail, identifier, hit.x, hit.y, restore_view=False)
-                    if centered.location is not None:
-                        location = centered.location
-                        preview = centered.preview or preview
+                    self.publish_detail_location(event, identifier, location)
+            elif verify_center and offset > CENTER_TOLERANCE_CSS:
+                if (focus_hint is not None and preview is not None and event is not None
+                        and self.accept_projected_detail is not None
+                        and detail.camera.get("device_pixel_ratio") == overview.camera.get("device_pixel_ratio")):
+                    point = self.overview_focus_hint(detail, hit.x, hit.y)
+                    pin = Camera(point.latitude, point.longitude, detail.view.zoom)
+                    projected = replace(self.centered_location(pin, 0, None), method="map_detail_projection",
+                                        accuracy_m=DETAIL_PROJECTION_MARGIN_M)
+                    if self.accept_projected_detail(event, asdict(projected)):
+                        location = projected
+                        LOG.info("marker_detail_projection_used trfev=%s zoom=%g offset_css=%.2f", identifier,
+                                 detail.view.zoom, offset)
+                        return MarkerDetails(location, preview)
+                centered = self.locate_centered_marker(detail, identifier, hit.x, hit.y, restore_view=False, event=event)
+                if centered.location is not None:
+                    location = centered.location
+                    preview = centered.preview or preview
             return MarkerDetails(location, preview)
         except LocationLookupHalted as error:
             raise LocationLookupHalted(str(error), error.location or location, error.preview or preview) from error

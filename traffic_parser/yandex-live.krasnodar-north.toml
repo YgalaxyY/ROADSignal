@@ -10,7 +10,7 @@ attach_map_preview = true
 
 [detector]
 threshold = 0.70
-scales = [0.75, 0.875, 0.95, 1.0, 1.125, 1.25, 1.5]
+scales = [0.75, 0.875, 0.95, 1.0, 1.125, 1.1875, 1.25, 1.5]
 
 [camera]
 latitude = 45.1345
