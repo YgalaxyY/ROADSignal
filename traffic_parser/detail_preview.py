@@ -138,7 +138,7 @@ _CARD_VIEW = r"""({mapSelector, cardSelector, field, readySelector, layerSelecto
         /^(Дорожные события|Road events|Traffic alerts|Yol uyarıları)$/i.test(el.textContent.trim()));
     if (checked.length !== 1 && (!layerSelector || visibleMatches(layerSelector).length !== 1)) return null;
     if (visibleMatches(flatSelector).length !== 1 && (!regional ||
-        document.querySelectorAll('.map-tilt-rotate-control__tilt').length)) return null;
+        visibleMatches('.map-tilt-rotate-control__tilt').length)) return null;
     const card = cards[0];
     const text = suffix => card.querySelector(field + suffix)?.innerText.trim().replace(/\s+/g, ' ') || null;
     const title = text('title');
@@ -159,6 +159,15 @@ _CARD_VIEW = r"""({mapSelector, cardSelector, field, readySelector, layerSelecto
             card: {title, description, shown_time: shownTime, address},
             href: location.href, viewportWidth: innerWidth, viewportHeight: innerHeight, dpr: devicePixelRatio};
 }"""
+
+
+def matches_css_box(box, expected):
+    return all(math.isclose(box[key], expected[key], rel_tol=0, abs_tol=0.01)
+               for key in ("x", "y", "width", "height"))
+
+
+def matches_dpr(actual, expected):
+    return math.isclose(actual, expected, rel_tol=0, abs_tol=0.000001)
 
 
 def read_card_geometry(adapter, page, camera, identifier, deadline, *, poll=True):
@@ -319,7 +328,8 @@ class DetailPreviewStepper(BackgroundMapPage):
             box = {"width": geometry["width"], "height": geometry["height"],
                    "x": geometry["left"], "y": geometry["top"]}
             if (not expected or not expected.get("overview_projection_verified")
-                    or geometry["dpr"] != expected["device_pixel_ratio"] or box != expected["capture_box_css"]
+                    or not matches_dpr(geometry["dpr"], expected["device_pixel_ratio"])
+                    or not matches_css_box(box, expected["capture_box_css"])
                     or {"width": geometry["viewportWidth"], "height": geometry["viewportHeight"]} != expected["viewport"]):
                 return DetailStep("waiting")
             radius = 2 * ANCHOR_MATCH_CSS

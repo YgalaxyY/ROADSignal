@@ -16,7 +16,7 @@ from experiments.traffic_canvas.coverage import project, unproject
 from experiments.traffic_canvas.probe import decode_image, trfev_from_url
 
 from .browser import ViewSnapshot
-from .detail_preview import BackgroundMapPage
+from .detail_preview import BackgroundMapPage, matches_css_box, matches_dpr
 from .live_profile import REGIONAL_MAP_HOST, is_krasnodar_traffic_page
 from .road_event_tiles import tiles_covering
 from .yandex import (GRID_EDGE_X_CSS, GRID_EDGE_Y_CSS, ROAD_EVENT_MAX_AGE,
@@ -27,6 +27,7 @@ from .yandex import (GRID_EDGE_X_CSS, GRID_EDGE_Y_CSS, ROAD_EVENT_MAX_AGE,
 LOG = logging.getLogger(__name__)
 VIEWPORT = {"width": 1280, "height": 900}
 MAP_SIZE = (860, 900)
+MAP_BOX = {"x": VIEWPORT["width"] - MAP_SIZE[0], "y": 0, "width": MAP_SIZE[0], "height": MAP_SIZE[1]}
 VERIFIED_CENTER = (45.1345, 39.0)
 DETECTION_PAD_CSS = 32
 READY_SECONDS = 35
@@ -238,14 +239,17 @@ class SectorWatch:
         if geometry is None or "issue" in geometry:
             self.window_issue = geometry["issue"] if geometry else "map_dom_missing"
             return None
-        if geometry["viewport"] != VIEWPORT or geometry["dpr"] != 1:
+        if geometry["viewport"] != VIEWPORT or not matches_dpr(geometry["dpr"], 1):
             viewport = geometry["viewport"]
             self.window_issue = f"viewport_{viewport['width']}x{viewport['height']}_dpr_{geometry['dpr']}"
             return None
         box = geometry["box"]
-        if (box["width"], box["height"]) != MAP_SIZE:
-            self.window_issue = f"map_{box['width']}x{box['height']}"
+        if not matches_css_box(box, MAP_BOX):
+            self.window_issue = f"map_{box['x']}_{box['y']}_{box['width']}x{box['height']}"
             return None
+        # Chromium may report CSS pixel 1 as 1.000000015; capture the verified integral rectangle.
+        geometry["box"] = box = MAP_BOX.copy()
+        geometry["dpr"] = 1
         cx, cy = self.center
         left, top, right, bottom = self.projected_bounds
         if (max(cx - left, right - cx) > box["width"] / 2 - GRID_EDGE_X_CSS
@@ -274,7 +278,7 @@ class SectorWatch:
             return None
         captured_at = monotonic()
         observed_at = datetime.now(timezone.utc).isoformat()
-        png = region.screenshot(scale="css", timeout=IO_BUDGET_MS)
+        png = page.screenshot(clip=geometry["box"], scale="css", timeout=IO_BUDGET_MS)
         if self._geometry() != geometry or self._batch()[0] != batch or trfev_from_url(page.url):
             return None
         if stop_event is not None and stop_event.is_set():
