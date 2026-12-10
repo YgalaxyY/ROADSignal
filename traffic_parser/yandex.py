@@ -52,6 +52,7 @@ GRID_PAN_TOLERANCE_CSS = 4
 GRID_PROBE_X_CSS = 96
 GRID_PROBE_Y_CSS = 64
 OVERVIEW_MARKER_RECHECK_SECONDS = 120
+OVERVIEW_RESERVATION_POSITION_EPSILON_CSS = 1e-4
 OVERVIEW_MARKER_SEPARATION_CSS = 24
 OVERVIEW_ATTEMPT_MEMORY_SIZE = 64
 OVERVIEW_FOCUS_TOLERANCE_CSS = 6
@@ -1021,6 +1022,7 @@ class YandexMapsSource:
         self.overview_generation_started_at = None
         self.overview_reloaded_at = None
         self.pending_overview_refresh_at = None
+        self.overview_refresh_reservation = None
         self.incomplete_recheck_at = None
         self.incomplete_retry_delay = ROAD_EVENT_REFRESH_SECONDS
         self.removal_recheck_at = None
@@ -1709,8 +1711,50 @@ class YandexMapsSource:
             LOG.info("overview_newer_sector_layer city=%s north=%s recheck_in_s=%.2f",
                      city.isoformat(), generation.isoformat(), due - now)
 
-    def first_city_read_waiting(self):
-        return any(pos not in self.overview_attempt_times for pos in self.unread_overview_positions)
+    def first_city_read_waiting(self, *, except_position=None):
+        return any(pos != except_position and pos not in self.overview_attempt_times
+                   for pos in self.unread_overview_positions)
+
+    def reserved_overview_position(self, now):
+        if self.overview_refresh_reservation is None:
+            return None
+        position, fingerprint, started_at, until = self.overview_refresh_reservation
+        view_changed_at = max(self.overview_reloaded_at or 0, self.controller.adapter.road_event_view_changed_at)
+        if (now < until and view_changed_at < started_at
+                and self.overview_fingerprints.get(position) == fingerprint):
+            return position
+        return None
+
+    def reserve_nearby_overview_refresh(self, position, marker, now, interval):
+        deadline = self.stale_recheck_at
+        if (not self.early_overview_refresh or deadline is None or self.road_event_batch is None
+                or self.stale_generation is not None or self.incomplete_recheck_at is not None
+                or self.controller.reload_required):
+            return False
+        reload_at = max(deadline, (self.overview_reloaded_at or 0) + ROAD_EVENT_REFRESH_SECONDS)
+        if (reload_at > now + interval
+                or (self.removal_recheck_at is not None and self.removal_recheck_at <= reload_at)):
+            return False
+        if self.overview_refresh_reservation is not None:
+            return self.reserved_overview_position(now) == position
+        fingerprint = self.overview_fingerprints.get(position)
+        if fingerprint is None or fingerprint[3]:
+            return False
+        if marker is None:
+            if position in self.confirmed_overview_markers:
+                return False
+            checked_at = self.remembered_overview_attempt(position, fingerprint, now, exact_confirmed=True)
+        else:
+            if marker.fingerprint != fingerprint:
+                return False
+            checked_at = marker.checked_at
+        if checked_at is None or now - checked_at >= OVERVIEW_MARKER_RECHECK_SECONDS:
+            return False
+        hold = interval + self.profile.frame_interval_ms / 1000
+        until = now + hold
+        self.overview_refresh_reservation = position, fingerprint, now, until
+        LOG.info("overview_refresh_slot_reserved reload_in_s=%.2f hold_s=%.2f", max(0, reload_at - now), hold)
+        return True
 
     def background_can_take_city_slot(self, now):
         return (self.background_before_city is not None and self.road_event_batch is not None
@@ -1724,9 +1768,14 @@ class YandexMapsSource:
         # still allow the source to recover if earlier reads cannot confirm it.
         if not self.early_overview_refresh or now - deadline >= ROAD_EVENT_REFRESH_SECONDS:
             return False
-        if self.first_city_read_waiting() or (self.sector_has_priority is not None and self.sector_has_priority(now)):
+        reserved = None
+        if (allow_background and self.stale_generation is None and self.incomplete_recheck_at is None
+                and (self.removal_recheck_at is None or now < self.removal_recheck_at)):
+            reserved = self.reserved_overview_position(now)
+        if (self.first_city_read_waiting(except_position=reserved)
+                or (self.sector_has_priority is not None and self.sector_has_priority(now))):
             return True
-        if allow_background and self.background_can_take_city_slot(now):
+        if allow_background and reserved is None and self.background_can_take_city_slot(now):
             self.background_city_slot = True
             return True
         return False
@@ -2097,7 +2146,7 @@ class YandexMapsSource:
         scale = 2 ** (view.zoom - 15)
         return center_x * scale + x - box["width"] / 2, center_y * scale + y - box["height"] / 2
 
-    def remembered_overview_attempt(self, position, fingerprint, now):
+    def remembered_overview_attempt(self, position, fingerprint, now, *, exact_confirmed=False):
         if not self.overview_recent_attempts or fingerprint is None:
             return None
         x, y = self.overview_attempt_position(self.snapshot, *position)
@@ -2108,7 +2157,10 @@ class YandexMapsSource:
             if zoom != self.snapshot.view.zoom:
                 continue
             offset = math.hypot(x - old_x, y - old_y)
-            if ((confirmed and offset <= GRID_PAN_TOLERANCE_CSS)
+            if exact_confirmed:
+                if confirmed and offset < OVERVIEW_RESERVATION_POSITION_EPSILON_CSS and old_fingerprint == fingerprint:
+                    return then
+            elif ((confirmed and offset <= GRID_PAN_TOLERANCE_CSS)
                     or (offset <= 1 and self.overview_marker_matches(old_fingerprint, fingerprint))):
                 return then
         return None
@@ -2220,12 +2272,27 @@ class YandexMapsSource:
                     self.clear_parked_overview_card()
             else:
                 sector_turn = self.sector_before_city is not None and self.sector_before_city(now)
+                candidate = selected[0] if selected else None
+                required_read = any(hit is candidate for _, hit in required_rechecks)
+                presence_read = force_reobserve and reuse_batch and required_read
+                refresh_turn = False
+                if (ready and not sector_turn and not first_read_waiting and self.park_overview_read
+                        and len(selected) == 1
+                        and not (self.sector_has_priority is not None and self.sector_has_priority(now))):
+                    position = candidate.x, candidate.y
+                    marker = observed.get(position)
+                    mandatory_read = (force_reobserve and not (reuse_batch and marker is not None)
+                                      or required_read
+                                      or any(hit is candidate for _, _, hit in due_for_details))
+                    if not mandatory_read:
+                        refresh_turn = self.reserve_nearby_overview_refresh(position, marker, now, interval)
                 # Recheck the reservation on the new frame. A first read wins even if
                 # a remembered point was only a sorting hint after the last reload.
-                self.background_city_slot = (ready and not sector_turn and not first_read_waiting
+                self.background_city_slot = (ready and not (sector_turn or refresh_turn or presence_read)
+                                             and not first_read_waiting
                                              and (wanted > 0 or self.background_city_slot)
                                              and self.background_can_take_city_slot(now))
-                selected = selected[:1] if ready and not (sector_turn or self.background_city_slot) else []
+                selected = selected[:1] if ready and not (sector_turn or refresh_turn or self.background_city_slot) else []
                 if selected and any(hit is selected[0] for _, _, hit in due_for_details):
                     self.park_overview_read = False
             if selected and last_attempt(selected[0]) <= 0 and wanted > 1:
@@ -2352,6 +2419,7 @@ class YandexMapsSource:
             try:
                 if self.paced_selection:
                     self.last_city_attempt = self.overview_attempt_times[position] = time.monotonic()
+                    self.overview_refresh_reservation = None
                     if fingerprint is not None and overview.camera.get("overview_projection_verified"):
                         anchor = self.overview_attempt_position(overview, x, y)
                 reply = self.timings.measure("card", lambda: self.read_overview(
