@@ -139,6 +139,25 @@ class ParserState(SQLiteState):
     def has_seen(self, identifier):
         return self.database.execute("SELECT 1 FROM seen_events WHERE trfev = ?", (identifier,)).fetchone() is not None
 
+    def active_event(self, identifier):
+        row = self.database.execute("SELECT payload FROM parser_events WHERE trfev = ? AND status = 'ACTIVE'",
+                                    (identifier,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def sector_after_removal(self, identifier, generation):
+        row = self.database.execute("SELECT payload, removed_at FROM parser_events WHERE trfev = ? AND status = 'REMOVED'",
+                                    (identifier,)).fetchone()
+        if row is None:
+            return True
+        removed = json.loads(row[0])
+        try:
+            # The exact-link check can see a newer layer than the initial city frame.
+            threshold = max(datetime.fromisoformat(t) for t in (removed.get("removed_generation"),
+                            removed.get("removal_verified_at") or row[1]) if t)
+            return datetime.fromisoformat(generation) > threshold
+        except (ValueError, TypeError):
+            return False
+
     def update_location(self, identifier, location):
         return self.timings.measure("sqlite", super().update_location, identifier, location)
 
@@ -179,7 +198,7 @@ class ParserState(SQLiteState):
         return None
 
     def queue_detail_preview(self, identifier):
-        """Schedule an already alerted ordinary event without resetting its attempt budget."""
+        """Remember a verified ID. The worker starts the job only after an actual text receipt."""
         with self.database:
             row = self.database.execute("""
                 SELECT e.payload FROM parser_events e
@@ -274,6 +293,16 @@ class ParserState(SQLiteState):
         if event.get("observation_valid") is False and row:
             self.database.execute("UPDATE parser_events SET observations = ? WHERE trfev = ?", (count, identifier))
             return
+        view = event.get("map_observation") or {}
+        if (view and event.get("origin") == "live" and event.get("observation_valid") is True
+                and (event.get("area_id") or "").startswith("overview:")):
+            name = view.get("sector") or ("detail" if view.get("detail_only") else "city")
+            first_by_view = dict(previous.get("first_by_view") or {})
+            if name not in first_by_view:
+                first_by_view[name] = {"frame_at": event["observed_at"],
+                                       "candidate_at": event.get("first_candidate_at"),
+                                       "confirmed_at": event.get("confirmed_at") or now}
+            event["first_by_view"] = first_by_view
         self.absent.pop(identifier, None)
         event.update(first_seen_at=first, last_seen_at=now, processed_at=now)
         previous_card = previous.get("card") or {}
@@ -298,9 +327,21 @@ class ParserState(SQLiteState):
             else:
                 event.pop("confirmed_at")
         latest = previous | event
+        old_view = previous.get("map_observation") or {}
+        if row and (view.get("sector") or old_view.get("sector")):
+            old_frame, new_frame = previous.get("observed_at"), event.get("observed_at")
+            old_layer, new_layer = previous.get("road_event_generation"), event.get("road_event_generation")
+            if ((old_frame and new_frame and datetime.fromisoformat(old_frame) > datetime.fromisoformat(new_frame))
+                    or (old_layer and new_layer and datetime.fromisoformat(old_layer) > datetime.fromisoformat(new_layer))):
+                for key in ("observed_at", "map_observation", "road_event_generation", "area_id",
+                            "overview_point", "verified_window_bounds"):
+                    if key in previous:
+                        latest[key] = previous[key]
         latest.pop("new", None)
         latest.pop("status", None)
         latest.pop("removed_at", None)
+        latest.pop("removed_generation", None)
+        latest.pop("removal_verified_at", None)
         latest["card"] = previous_card | {
             key: value if value is not None else previous_card.get(key)
             for key, value in event["card"].items()
@@ -311,6 +352,7 @@ class ParserState(SQLiteState):
         confirmed_from_overview = (last_view.get("detail_only") is True
                                    and last_view.get("needs_overview_location") is True
                                    and event.get("observation_valid") is True
+                                   and not view.get("needs_overview_location")
                                    and event.get("overview_point") is not None)
         if location is None:
             if not confirmed_from_overview:
@@ -454,6 +496,9 @@ class ParserState(SQLiteState):
                     if not confirm_removal(event, generation):
                         continue
                 event.update(status="REMOVED", removed_at=observed_at)
+                if generation is not None:
+                    event["removed_generation"] = generation.isoformat()
+                    event["removal_verified_at"] = utc_now()
                 with self.database:
                     changed = self.database.execute("""
                         UPDATE parser_events SET status = 'REMOVED', removed_at = ?, payload = ?

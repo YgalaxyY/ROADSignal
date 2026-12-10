@@ -200,6 +200,14 @@ def event_report(events, deliveries, day):
                      f"обычных {normal['sent']}/{assigned_count} · первая{label_suffix} {begin} · "
                      f"последняя{label_suffix} {end} · "
                      f"{delay} · {VERDICTS[verdict]}{api}{note}")
+        views = event.get("first_by_view") or {}
+        if views:
+            for name, label in (("city", "город"), ("north", "север"), ("detail", "крупный план")):
+                reading = views.get(name)
+                if reading:
+                    pixel = format_time(parse_time(reading.get("candidate_at") or reading.get("frame_at")), day)
+                    checked = format_time(parse_time(reading.get("confirmed_at")), day)
+                    lines.append(f"  {label} · первый кадр с отметкой {pixel} · подтверждение ID {checked}")
     return totals, publication_verdicts, api_verdicts, lines
 
 

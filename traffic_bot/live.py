@@ -149,8 +149,10 @@ class LiveDeliveryQueue:
 
 class LiveMonitor:
     def __init__(self, profile, permit, detector, cycle_config, handlers, *, channel=None, headed=False,
-                 quiet_first_pass=False, single_event_pilot=False, resume_live=False, detail_detector=None):
+                 quiet_first_pass=False, single_event_pilot=False, resume_live=False, detail_detector=None,
+                 sector_profile=None):
         self.profile = profile
+        self.sector_profile = sector_profile
         self.permit = permit
         self.detector = detector
         self.detail_detector = detail_detector if detail_detector is not None else detector
@@ -359,6 +361,9 @@ class LiveMonitor:
         def fast_overview_preview(event):
             key = f"live:{event['trfev']}"
             return self.handlers.delivery.early_rejection_reason(key, event) is None
+
+        def sector_needs_location(event):
+            return self.handlers.delivery.early_rejection_reason(f"live:{event['trfev']}", event) == "live_boundary_uncertain"
 
         def report_admin(title, state, detail):
             if not (self.single_event_pilot or self.complete_alerts or self.stop_event.is_set()):
@@ -592,7 +597,8 @@ class LiveMonitor:
                                   retry_pending_details=details_needed if self.complete_alerts else None,
                                   fast_overview_preview=fast_overview_preview if fast_overview_enabled else None,
                                   waiting_detail_ids=waiting_detail_ids if fast_overview_enabled else None,
-                                  photo_location=photo_location if fast_overview_enabled else None)
+                                  photo_location=photo_location if fast_overview_enabled else None,
+                                  sector_profile=self.sector_profile, sector_needs_location=sector_needs_location)
                 finally:
                     if adapter.access_restriction is not None:
                         store.set_live_restriction(adapter.access_restriction)

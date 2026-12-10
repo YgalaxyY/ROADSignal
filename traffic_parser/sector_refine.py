@@ -1,0 +1,164 @@
+"""Recenter a real ambiguous sector accident before its first city notification."""
+
+import logging
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from time import monotonic
+from urllib.parse import urlsplit
+
+from experiments.traffic_canvas.probe import Location, trfev_from_url
+
+from .detail_preview import DetailPreviewStepper
+from .geo import verified_overview_location
+from .history import MAX_DETAIL_ATTEMPTS
+from .live_profile import is_krasnodar_traffic_page
+from .yandex import ROAD_EVENT_MAX_AGE, ROAD_EVENT_REFRESH_SECONDS
+
+
+LOG = logging.getLogger(__name__)
+MAX_QUEUED = 32
+
+
+@dataclass
+class _Job:
+    event: dict
+    expires: float
+    attempts: int = 0
+    ready_at: float = 0.0
+    hint: Location | None = None
+    finished: bool = False
+
+    def target(self):
+        return {**self.event, "location": asdict(self.hint)} if self.hint is not None else self.event
+
+
+class SectorRefinement:
+    def __init__(self, source):
+        self.source = source
+        self.stepper = DetailPreviewStepper(source, location_only=True)
+        self.jobs = {}
+        self.active_id = None
+
+    @property
+    def pending(self):
+        now = monotonic()
+        return any(not job.finished and now < job.expires for job in self.jobs.values())
+
+    @property
+    def due(self):
+        now = monotonic()
+        return self.active_id is not None or any(
+            not job.finished and job.ready_at <= now < job.expires for job in self.jobs.values()
+        )
+
+    def discard(self, identifier):
+        if self.active_id == identifier:
+            self._release()
+        self.jobs.pop(identifier, None)
+
+    def _release(self):
+        self.stepper.close()
+        self.active_id = None
+
+    def close(self):
+        self._release()
+        self.jobs.clear()
+
+    def _expire(self, now):
+        for identifier, job in list(self.jobs.items()):
+            if now >= job.expires:
+                self.discard(identifier)
+
+    def offer(self, event):
+        now = monotonic()
+        self._expire(now)
+        observation = event.get("map_observation") or {}
+        identifier, url = event.get("trfev"), event.get("event_url")
+        if (not identifier or event.get("origin") != "live" or event.get("confirmed") is not True
+                or observation.get("sector") != "north" or observation.get("zoom") != 15
+                or (event.get("event_status") or event.get("status")) == "REMOVED"
+                or not verified_overview_location(event) or not isinstance(url, str)):
+            return False
+        try:
+            if not is_krasnodar_traffic_page(urlsplit(url)) or trfev_from_url(url) != identifier:
+                return False
+            observed = datetime.fromisoformat(event.get("observed_at") or "")
+            version = datetime.fromisoformat(event.get("road_event_generation") or "")
+        except (TypeError, ValueError):
+            return False
+        if (observed.utcoffset() is None or version.utcoffset() is None or version > observed
+                or observed - version > ROAD_EVENT_MAX_AGE):
+            return False
+        age = (datetime.now(timezone.utc) - observed).total_seconds()
+        if not 0 <= age < ROAD_EVENT_MAX_AGE.total_seconds():
+            return False
+        expires = now + ROAD_EVENT_MAX_AGE.total_seconds() - age
+        if identifier in self.jobs:
+            job = self.jobs[identifier]
+            if job.finished:
+                return False
+            job.expires = max(expires, job.expires)
+            job.event = event
+            return True
+        if len(self.jobs) >= MAX_QUEUED:
+            finished = next((key for key, job in self.jobs.items() if job.finished), None)
+            if finished is None:
+                LOG.warning("sector_refinement_queue_full trfev=%s", identifier)
+                return False
+            self.discard(finished)
+        self.jobs[identifier] = _Job(event, expires)
+        return True
+
+    def step(self, *, allow_action, stop_event=None, on_location):
+        if stop_event is not None and stop_event.is_set():
+            self.close()
+            return False
+        now = monotonic()
+        self._expire(now)
+        if self.active_id is None:
+            if not allow_action:
+                return False
+            self.active_id = next((i for i, job in self.jobs.items()
+                                   if not job.finished and job.ready_at <= now), None)
+        if self.active_id is None:
+            return False
+        identifier = self.active_id
+        job = self.jobs[identifier]
+
+        def begin_attempt():
+            if (job.attempts >= MAX_DETAIL_ATTEMPTS or monotonic() >= job.expires
+                    or (stop_event is not None and stop_event.is_set())):
+                return False
+            job.attempts += 1
+            return True
+
+        result = self.stepper.step(job.target(), allow_action=allow_action, begin_attempt=begin_attempt,
+                                   stop_event=stop_event)
+        if result.state == "waiting":
+            return False
+        location = result.location
+        if result.state == "done" and location is not None:
+            if location.method == "map_center":
+                # The actual selected icon is within the normal centering tolerance. Publish before closing the page.
+                try:
+                    accepted = (monotonic() < job.expires and (stop_event is None or not stop_event.is_set())
+                                and on_location(job.event, location))
+                except Exception:
+                    self._release()
+                    raise
+                LOG.info("sector_refinement_centered trfev=%s accuracy_m=%.1f accepted=%s",
+                         identifier, location.accuracy_m, bool(accepted))
+                if accepted or self.stepper.target.camera.zoom >= 17 or job.attempts >= MAX_DETAIL_ATTEMPTS:
+                    job.finished = True
+                    self._release()
+                    return bool(accepted)
+            if job.attempts < MAX_DETAIL_ATTEMPTS:
+                # An off-center pixel proposes the next camera. It never directly authorizes a boundary notification.
+                job.hint = location
+                if self.stepper.recenter_location(job.target()):
+                    LOG.info("sector_refinement_recentering trfev=%s attempt=%d", identifier, job.attempts)
+                    return False
+        self._release()
+        job.finished = job.attempts >= MAX_DETAIL_ATTEMPTS
+        job.ready_at = monotonic() + ROAD_EVENT_REFRESH_SECONDS
+        return False

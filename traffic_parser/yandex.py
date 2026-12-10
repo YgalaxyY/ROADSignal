@@ -251,6 +251,7 @@ class FreshCardReader:
 
 class YandexMapAdapter:
     data_freshness = "unverified"
+    background_slots = ("detail", "sector")
 
     def __init__(self, profile):
         self.profile = profile
@@ -266,6 +267,9 @@ class YandexMapAdapter:
         self.page = None
         self.detail_page = None
         self.detail_road_event_tiles = RoadEventTiles()
+        self.sector_page = None
+        self.sector_road_event_tiles = RoadEventTiles()
+        self._background_owners = {}
         self.last_action = None
         self.target = profile.camera
         self.card_reader = FreshCardReader(profile.close_selector, self.check_access, self.perform_action)
@@ -385,7 +389,7 @@ class YandexMapAdapter:
                 main_document = is_main_document(request)
                 self.guard_navigation(request.url, main_document)
                 if not self.blocked and (main_document is None or (
-                    main_document and request.frame.page not in (self.page, self.detail_page)
+                    main_document and request.frame.page not in (self.page, self.detail_page, self.sector_page)
                 )):
                     self.blocked_request = {**network_location(request.url), "main_document": main_document,
                                             "reason": "unexpected_page"}
@@ -399,12 +403,10 @@ class YandexMapAdapter:
         context.on("request", self.observe_road_event_request)
         context.on("response", self.observe_response)
         context.on("requestfailed", self.observe_request_failed)
-        context.on("response", self.road_event_tiles.response_received)
-        context.on("requestfinished", self.road_event_tiles.request_finished)
-        context.on("requestfailed", self.road_event_tiles.request_failed)
-        context.on("response", self.detail_road_event_tiles.response_received)
-        context.on("requestfinished", self.detail_road_event_tiles.request_finished)
-        context.on("requestfailed", self.detail_road_event_tiles.request_failed)
+        for tiles in (self.road_event_tiles, self.detail_road_event_tiles, self.sector_road_event_tiles):
+            context.on("response", tiles.response_received)
+            context.on("requestfinished", tiles.request_finished)
+            context.on("requestfailed", tiles.request_failed)
 
     def observe_road_event_request(self, request):
         if request.resource_type not in ("document", "image"):
@@ -418,6 +420,8 @@ class YandexMapAdapter:
                 tiles = self.road_event_tiles
             elif page == self.detail_page:
                 tiles = self.detail_road_event_tiles
+            elif page == self.sector_page:
+                tiles = self.sector_road_event_tiles
             else:
                 return
             if request.is_navigation_request():
@@ -443,13 +447,29 @@ class YandexMapAdapter:
             self.guard_document_session(page, page.context.new_cdp_session(page))
         return page.locator(self.profile.map_selector)
 
-    def register_detail_page(self, page, session):
+    def reserve_background_slot(self, slot, owner):
         self.require_event_access()
-        if self.detail_page is not None or page == self.page or page.url != "about:blank":
-            raise ValueError("Для крупного плана нужна отдельная пустая вкладка.")
+        if slot not in self.background_slots:
+            raise ValueError("Неизвестный вид фоновой карты.")
+        if slot in self._background_owners:
+            return False
+        self._background_owners[slot] = owner
+        return True
+
+    def register_background_page(self, slot, owner, page, session):
+        self.require_event_access()
+        if (self._background_owners.get(slot) is not owner or getattr(self, f"{slot}_page") is not None
+                or page in (self.page, self.detail_page, self.sector_page) or page.url != "about:blank"):
+            raise ValueError("Виду фоновой карты нужна отдельная пустая вкладка.")
         self.guard_document_session(page, session)
-        self.detail_road_event_tiles.reset()
-        self.detail_page = page
+        getattr(self, f"{slot}_road_event_tiles").reset()
+        setattr(self, f"{slot}_page", page)
+
+    def release_background_slot(self, slot, owner):
+        if self._background_owners.get(slot) is owner:
+            del self._background_owners[slot]
+            setattr(self, f"{slot}_page", None)
+            getattr(self, f"{slot}_road_event_tiles").reset()
 
     def guard_document_session(self, page, session):
         frame_id = session.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
@@ -959,6 +979,10 @@ class YandexMapsSource:
         self.accept_projected_detail = accept_projected_detail
         self.direct_overview_reads = direct_overview_reads
         self.on_detail_card = None
+        self.sector_has_priority = None
+        self.sector_before_city = None
+        self.last_city_attempt = 0.0
+        self.on_sector_card = None
         self.on_detail_location = None
         self.timings = Measurements()
         self.areas = None
@@ -1385,6 +1409,43 @@ class YandexMapsSource:
         except Exception as error:
             LOG.warning("marker_detail_neighbor_record_failed trfev=%s error=%s", identifier, type(error).__name__)
 
+    def record_sector_card(self, frame, hit, reply, first_candidate_at, *, anchor):
+        snapshot = frame.snapshot
+        camera = snapshot.view
+        if (self.on_sector_card is None or self.profile.overview is None
+                or snapshot.data_freshness != "confirmed" or camera.zoom != 15
+                or not snapshot.camera.get("overview_projection_verified")):
+            return None
+        url = reply.get("event_url") or ""
+        if not is_krasnodar_traffic_page(urlsplit(url)) or trfev_from_url(url) != reply["trfev"]:
+            return None
+        point = self.overview_focus_hint(snapshot, hit.x, hit.y)
+        bounds = Bounds(**snapshot.camera["sector_bounds"])
+        coords = reply["card"].get("coordinates") or asdict(point)
+        if not (bounds.contains(asdict(point)) and self.profile.overview.contains(coords)):
+            return None
+        if distance_m((point.latitude, point.longitude),
+                      (coords["latitude"], coords["longitude"])) > OVERVIEW_CITY_MARGIN_M:
+            return None
+        if self.overview_filter is not None and not self.overview_filter(Coordinates(**coords)):
+            return None
+        box = snapshot.camera["capture_box_css"]
+        offset = math.hypot(hit.x - box["width"] / 2, hit.y - box["height"] / 2)
+        tip_offset = math.hypot(anchor[0] - box["width"] / 2, anchor[1] - box["height"] / 2)
+        location = (self.centered_location(camera, max(offset, tip_offset), None) if offset <= CENTER_TOLERANCE_CSS
+                    else Location(None, point, "map_overview_projection", "approximate", OVERVIEW_CITY_MARGIN_M))
+        reply = {**reply, "first_candidate_at": first_candidate_at, "overview_point": asdict(point),
+                 "verified_window_bounds": None, "map_observation": {
+                     "marker_css": {"x": hit.x, "y": hit.y}, "center": snapshot.camera["center"],
+                     "zoom": camera.zoom, "capture_box_css": box, "detail_only": True, "sector": "north",
+                 }}
+        observation = {"observed_at": snapshot.observed_at, "area_id": self.area_id,
+                       "origin": "live", "data_freshness": snapshot.data_freshness,
+                       "road_event_generation": datetime.strptime(frame.batch[0], "%Y.%m.%d.%H.%M.%S")
+                       .replace(tzinfo=timezone.utc).isoformat()}
+        self.controller.adapter.check_halted()
+        return self.on_sector_card(reply, observation, location)
+
     def refine_marker_location(self, overview, identifier, location, preview, *, refine_location, focus_hint=None,
                                event=None):
         controller = self.controller
@@ -1637,7 +1698,8 @@ class YandexMapsSource:
         # Give a newly seen marker the next click. A continuously changing cluster must
         # still allow the source to recover if earlier reads cannot confirm it.
         return (self.early_overview_refresh and now - deadline < ROAD_EVENT_REFRESH_SECONDS
-                and any(pos not in self.overview_attempt_times for pos in self.unread_overview_positions))
+                and (any(pos not in self.overview_attempt_times for pos in self.unread_overview_positions)
+                     or (self.sector_has_priority is not None and self.sector_has_priority(now))))
 
     def overview_still_stagnant(self):
         if not self.early_overview_refresh or not self.road_event_required:
@@ -2059,7 +2121,8 @@ class YandexMapsSource:
                 if ready and not selected:
                     self.clear_parked_overview_card()
             else:
-                selected = selected[:1] if ready else []
+                sector_turn = self.sector_before_city is not None and self.sector_before_city(now)
+                selected = selected[:1] if ready and not sector_turn else []
                 if selected and any(hit is selected[0] for _, _, hit in due_for_details):
                     self.park_overview_read = False
         for hit in selected:
@@ -2179,7 +2242,7 @@ class YandexMapsSource:
             keep_open = (lambda: self.controller.camera_matches(overview)) if self.park_overview_read else None
             try:
                 if self.paced_selection:
-                    self.overview_attempt_times[position] = time.monotonic()
+                    self.last_city_attempt = self.overview_attempt_times[position] = time.monotonic()
                 reply = self.timings.measure("card", lambda: self.read_overview(
                     overview, x, y, before_close, keep_open=keep_open, previous_reply=previous_reply,
                     defer_failed_close=self.park_overview_read,
@@ -2229,6 +2292,7 @@ class YandexMapsSource:
         yield Frame(self.area_id, self.name, image, read_card, locate, observation={
             "observed_at": self.snapshot.observed_at, "area_id": self.area_id, "origin": "live",
             "data_freshness": self.snapshot.data_freshness,
+            "road_event_generation": self.road_event_generation.isoformat() if self.road_event_generation else None,
         }, lookup_location=lookup if use_lookup else None, capture_map_preview=self.profile.attach_map_preview,
             read_confirmed_card=read_card if self.profile.overview is not None and self.profile.attach_map_preview else None,
             overview_preview=overview_preview if self.profile.overview is not None and self.profile.attach_map_preview else None)

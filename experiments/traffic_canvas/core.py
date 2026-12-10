@@ -233,18 +233,22 @@ class Processor:
             self._publish_confirmed(observed, result, fields)
         return observed
 
-    def record_detail_card(self, response, source, observation, location, preview):
+    def record_detail_card(self, response, source, observation, location, preview, *, after_record=None):
         """Record an independently read card without making it evidence of overview presence."""
         event = self._normalize_card(response, lambda: location, source, observation)
         if event is None or event["location"] is None or event.get("observation_valid") is not True:
             return False
-        if event["location"].get("method") == "map_detail_projection" and not self.fast_overview_preview(event):
+        if (event["location"].get("method") in ("map_overview_projection", "map_detail_projection")
+                and not self.fast_overview_preview(event)):
             event["map_observation"] = {**event["map_observation"], "needs_overview_location": True}
         fields = {"source": source, "frame": observation["area_id"]}
         observed = self._register_observation(response, event, None, fields)
+        if after_record is not None:
+            after_record(observed)
         if observed["new"] is not True:
             return False
-        self._save_map_preview(event["trfev"], preview, fields, kind="detail")
+        if preview is not None:
+            self._save_map_preview(event["trfev"], preview, fields, kind="detail")
         return True
 
     @staticmethod

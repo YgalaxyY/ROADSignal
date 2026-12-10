@@ -100,7 +100,8 @@ def diagnostics(directory, sequence, snapshot, candidates):
 def run(source, detector, cycle_config, state_path, output_directory=None, output=emit, *, bounds=None,
         max_errors=5, diagnostic_limit=40, startup_ms=None, stop_event=None, quiet_first_pass=False,
         on_reobserved=None, retry_pending_details=None, force_reobserve=None, on_confirmed=None,
-        fast_overview_preview=None, waiting_detail_ids=None, photo_location=None):
+        fast_overview_preview=None, waiting_detail_ids=None, photo_location=None, sector_profile=None,
+        sector_needs_location=None):
     if output_directory is not None:
         output_directory.mkdir(parents=True, exist_ok=True)
     timings = source.timings
@@ -152,8 +153,14 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
         covered = state.successful_areas() if quiet_first_pass else None
         detail_jobs = None
         if paced_overview and waiting_detail_ids is not None and photo_location is not None:
-            detail_jobs = CityDetailJobs(source, state, waiting_detail_ids, photo_location, stop_event)
+            detail_jobs = CityDetailJobs(source, state, waiting_detail_ids, photo_location, stop_event,
+                                         sector_profile=sector_profile)
             cleanup.callback(detail_jobs.close)
+            if sector_profile is not None:
+                source.sector_has_priority = detail_jobs.sector_has_priority
+                source.sector_before_city = detail_jobs.sector_before_city
+                cleanup.callback(setattr, source, "sector_has_priority", None)
+                cleanup.callback(setattr, source, "sector_before_city", None)
 
         def coverage_ready():
             return covered is None or bool(source.coverage_ids and source.coverage_ids <= covered)
@@ -207,6 +214,41 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 if ((stop_event is not None and stop_event.is_set()) or not coverage_ready()):
                     return False
                 return processor.publish_refined_location(event, location)
+
+            if sector_profile is not None and detail_jobs is not None:
+                def record_sector_card(reply, observation, location):
+                    identifier = reply["trfev"]
+                    if (not coverage_ready() or (stop_event is not None and stop_event.is_set())
+                            or not state.sector_after_removal(identifier, observation["road_event_generation"])):
+                        return False
+                    prior = state.active_event(identifier)
+
+                    def after_sector_card(event):
+                        active = state.active_event(identifier)
+                        if active is not None and fast_overview_preview(active):
+                            if prior is not None and not fast_overview_preview(prior):
+                                publish_confirmed(active)
+                            state.queue_detail_preview(identifier)
+                        elif sector_needs_location is not None and sector_needs_location(event):
+                            detail_jobs.request_location(event)
+
+                    return processor.record_detail_card(reply, source.name, observation, location, None,
+                                                        after_record=after_sector_card)
+
+                def accept_sector_location(event, location):
+                    active = state.active_event(event["trfev"])
+                    if active is None:
+                        return False
+                    if fast_overview_preview(active):
+                        publish_confirmed(active)
+                    elif not publish_refined_location(active, location):
+                        return False
+                    state.queue_detail_preview(active["trfev"])
+                    return True
+
+                source.on_sector_card = record_sector_card
+                detail_jobs.on_sector_location = accept_sector_location
+                cleanup.callback(setattr, source, "on_sector_card", None)
 
             source.on_detail_card = record_detail_card
             source.on_detail_location = publish_refined_location
@@ -284,7 +326,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                         controls = [{"x": x, "y": y} for x, y in evidence]
                         all_read = len(proof_ids) == len(evidence) == candidate_count - outside_candidates
                         if (any(count >= source.profile.removal_observations - 1 for count in state.absent.values())
-                                and not source.controller.adapter.action_ready(time.monotonic())):
+                                and (not source.controller.adapter.action_ready(time.monotonic())
+                                     or (source.sector_has_priority and source.sector_has_priority(time.monotonic())))):
                             all_read = False
                     if complete_read and all_read and source.road_event_batch_unchanged():
                         last_removal_attempt = source.area_id, generation

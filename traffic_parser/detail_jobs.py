@@ -1,4 +1,4 @@
-"""Fit optional close-ups between primary city observations after a real text receipt."""
+"""Coordinate the fixed sector and optional close-ups between city frames."""
 
 import logging
 import sqlite3
@@ -9,26 +9,54 @@ from playwright.sync_api import Error as PlaywrightError
 from experiments.traffic_canvas.core import SourceHalted
 from .detail_neighbor import DetailNeighborRead
 from .detail_preview import DetailPreviewStepper
+from .sector_card import SectorCardReader
+from .sector_refine import SectorRefinement
+from .sector_watch import SectorWatch
 
 
 LOG = logging.getLogger(__name__)
 
 
 class CityDetailJobs:
-    def __init__(self, source, state, waiting_ids, photo_location, stop_event):
+    def __init__(self, source, state, waiting_ids, photo_location, stop_event, *, sector_profile=None):
         self.source = source
         self.state = state
         self.waiting_ids = waiting_ids
         self.photo_location = photo_location
         self.stop_event = stop_event
         self.stepper = DetailPreviewStepper(source, neighbor_reader=DetailNeighborRead(source))
+        self.sector = SectorWatch(source, sector_profile) if sector_profile is not None else None
+        self.reader = SectorCardReader(source) if self.sector is not None else None
+        self.refinement = SectorRefinement(source) if self.sector is not None else None
+        self.on_sector_location = None
+        self.sector_priority_until = 0.0
+        self.last_sector_attempt = 0.0
         self.event = None
         self.assigned = set()
         self.next_queue_check = 0.0
 
     def close(self):
+        if self.sector is not None:
+            self.reader.reset()
+            self.refinement.close()
+            self.sector.close()
+            self.sector_priority_until = 0.0
+        self.close_photo()
+
+    def close_photo(self):
         self.event = None
         self.stepper.close()
+
+    def sector_has_priority(self, now):
+        return bool(self.reader and (self.reader.awaiting_click or self.refinement.due)
+                    and now < self.sector_priority_until)
+
+    def request_location(self, event):
+        if self.refinement.offer(event):
+            self.sector_priority_until = monotonic() + 2 * self.source.profile.min_interval_ms / 1000
+
+    def sector_before_city(self, now):
+        return self.sector_has_priority(now) and self.source.last_city_attempt > self.last_sector_attempt
 
     def tick(self, *, full, observed_ids, removed_ids):
         if self.stop_event is not None and self.stop_event.is_set():
@@ -51,14 +79,14 @@ class CityDetailJobs:
             deadline is not None and deadline <= now
             for deadline in (source.overview_recheck_at(), source.removal_recheck_at)
         )
-        allow_action = (full and not source.unread_overview_positions and not source.deferred_candidates
-                        and not source.parked_overview_card and not maintenance_due
-                        and not source.controller.reload_required)
+        city_clear = (full and not source.unread_overview_positions and not source.deferred_candidates
+                      and not source.parked_overview_card and not source.controller.reload_required)
+        allow_action = city_clear and not maintenance_due
         confirmed = set(observed_ids) if full else set()
         if full:
             confirmed.update(marker.identifier for marker in source.confirmed_overview_markers.values()
                              if source.marker_checked_on_current_layer(marker))
-        if not (confirmed or self.event or self.stepper.neighbor_pending or now >= self.next_queue_check):
+        if not (self.sector or confirmed or self.event or self.stepper.neighbor_pending or now >= self.next_queue_check):
             return False
         self.next_queue_check = now + source.profile.min_interval_ms / 1000
         waiting = self.waiting_ids()
@@ -71,9 +99,46 @@ class CityDetailJobs:
             self.state.queue_detail_preview(identifier)
             self.assigned.add(identifier)
         if self.event and self.event["trfev"] not in waiting:
-            self.close()
-        if self.event is None and allow_action and source.controller.adapter.action_ready(now):
+            self.close_photo()
+        if self.refinement is not None:
+            for identifier in removed_ids:
+                self.refinement.discard(identifier)
+            if self.refinement.due and self.stepper.navigated_at is None:
+                self.close_photo()
+        if (self.event is None and allow_action and source.controller.adapter.action_ready(now)
+                and not (self.refinement and self.refinement.due)):
             self.event = self.state.next_detail_preview(source.area_id, waiting)
+        if self.sector is not None:
+            if not self.reader.busy:
+                # The warm sector can capture pixels even while the city or a photo owns the next action.
+                frame = self.sector.tick(allow_action=allow_action and self.event is None and not self.refinement.due,
+                                         allow_frame=True, stop_event=self.stop_event)
+                if frame is not None and self.reader.offer(frame, self.sector.frame_is_current):
+                    self.sector_priority_until = monotonic() + 2 * source.profile.min_interval_ms / 1000
+            sector_turn = (full and not source.parked_overview_card and not source.controller.reload_required
+                           and self.sector_before_city(now))
+            initial_action = allow_action or sector_turn or (city_clear and self.sector_has_priority(now))
+            if self.refinement.due and self.event is None:
+                if self.stepper.neighbor_pending:
+                    self.close_photo()
+                before = source.controller.adapter.last_action
+                self.refinement.step(allow_action=initial_action, stop_event=self.stop_event,
+                                     on_location=self.on_sector_location)
+                if source.controller.adapter.last_action != before:
+                    self.last_sector_attempt = source.controller.adapter.last_action
+                    initial_action = allow_action = False
+            if self.reader.busy:
+                before = source.controller.adapter.last_action
+                clicking = self.reader.awaiting_click
+                result = self.reader.step(allow_action=initial_action and (clicking or not self.refinement.due),
+                                          stop_event=self.stop_event)
+                if clicking and source.controller.adapter.last_action != before:
+                    self.last_sector_attempt = source.controller.adapter.last_action
+                if result == "failed":
+                    self.reader.reset()
+                    self.sector.close()
+                if self.reader.busy and self.stepper.navigated_at is None:
+                    allow_action = False
         if self.event is None:
             if self.stepper.neighbor_pending:
                 self.stepper.step_neighbor(allow_action=allow_action, stop_event=self.stop_event)
@@ -96,15 +161,15 @@ class CityDetailJobs:
         if result.state != "done" or identifier not in (self.waiting_ids() or ()):
             if result.state == "failed":
                 self.state.defer_detail_preview(identifier)
-            self.close()
+            self.close_photo()
             return False
         location = self.photo_location(event, result.location)
         if location is None:
-            self.close()
+            self.close_photo()
             return False
         saved = self.state.complete_detail_preview(identifier, result.preview, location=location)
         if saved:
             LOG.info("detail_preview_stored trfev=%s", identifier)
         else:
-            self.close()
+            self.close_photo()
         return saved
