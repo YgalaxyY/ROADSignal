@@ -41,6 +41,7 @@ class SectorRefinement:
         self.jobs = {}
         self.active_id = None
         self.delivery_waiting = False
+        self.navigation_ready_at = None
 
     @property
     def pending(self):
@@ -73,6 +74,7 @@ class SectorRefinement:
         self.stepper.close()
         self.active_id = None
         self.delivery_waiting = False
+        self.navigation_ready_at = None
 
     def close(self):
         self._release()
@@ -185,6 +187,7 @@ class SectorRefinement:
                     or (self.first_delivery_pending is not None and self.first_delivery_pending(identifier) is not True)):
                 return False
             job.attempts += 1
+            self.navigation_ready_at = None
             LOG.info("sector_refinement_action_slot trfev=%s attempt=%d queued_s=%.2f",
                      identifier, job.attempts, monotonic() - job.queued_at)
             return True
@@ -192,6 +195,10 @@ class SectorRefinement:
         result = self.stepper.step(job.target(), allow_action=allow_action, allow_setup=True, allow_capture=True,
                                    begin_attempt=begin_attempt, stop_event=stop_event)
         if result.state == "waiting":
+            if self.awaiting_navigation and self.navigation_ready_at is None:
+                self.navigation_ready_at = monotonic()
+                LOG.info("sector_refinement_navigation_ready trfev=%s queued_s=%.2f",
+                         identifier, self.navigation_ready_at - job.queued_at)
             return False
         location = result.location
         if result.state == "done" and location is not None:

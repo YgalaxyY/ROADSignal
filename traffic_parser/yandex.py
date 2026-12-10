@@ -1655,25 +1655,21 @@ class YandexMapsSource:
             controller.adapter.check_halted()
             controller.reload_required = True
 
+    def recently_read_for_refresh(self, position, now):
+        fingerprint = self.overview_fingerprints.get(position)
+        if fingerprint is None or fingerprint[3]:
+            return False
+        last_read = self.remembered_overview_attempt(position, fingerprint, now, exact_confirmed=True)
+        return last_read is not None and now - last_read < OVERVIEW_MARKER_RECHECK_SECONDS
+
     def refresh_from_parked_overview(self, now):
         controller = self.controller
         card = self.parked_overview_card
         if (card is None or not self.early_overview_refresh or not self.overview_reload_ready(now)
-                or controller.reload_required or self.first_city_read_waiting()
+                or controller.reload_required
                 or self.overview_card_box is None
                 or controller.page is not card["page"] or controller.page.is_closed()):
             return False
-        clean_overview = card["clean_overview"]
-        batch = self.road_event_batch
-        if batch is not None and batch != clean_overview["batch"]:
-            # A complete batch can bring new pixels even when its version is unchanged.
-            return False
-        sightings = self.overview_candidate_sightings | clean_overview["unread_sightings"]
-        for position, (fingerprint, _, seen_batch) in sightings.items():
-            if (position != card["position"] and position not in self.overview_attempt_times
-                    and seen_batch is not None and seen_batch[0] == self.road_event_required
-                    and self.overview_card_covers(position, radius=max(fingerprint[:2]) / 2 + 5)):
-                return False
         recheck_at = self.overview_recheck_at()
         layer_due = (recheck_at is not None and now >= recheck_at
                      and (self.incomplete_recheck_at is not None or self.stale_generation is not None
@@ -1682,6 +1678,25 @@ class YandexMapsSource:
                        and now >= self.removal_recheck_at)
         if not (layer_due or removal_due):
             return False
+        # This decision spends one action either way. A recent exact confirmed
+        # click may yield to a due refresh; keep untried or changed pixels on screen.
+        for position in self.unread_overview_positions - self.overview_attempt_times.keys():
+            if not self.recently_read_for_refresh(position, now):
+                LOG.info("overview_card_refresh_deferred reason=unread_position")
+                return False
+        clean_overview = card["clean_overview"]
+        batch = self.road_event_batch
+        if batch is not None and batch != clean_overview["batch"]:
+            # A complete batch can bring new pixels even when its version is unchanged.
+            LOG.info("overview_card_refresh_deferred reason=new_tile_batch")
+            return False
+        sightings = self.overview_candidate_sightings | clean_overview["unread_sightings"]
+        for position, (fingerprint, _, seen_batch) in sightings.items():
+            if (position != card["position"] and position not in self.overview_attempt_times
+                    and seen_batch is not None and seen_batch[0] == self.road_event_required
+                    and self.overview_card_covers(position, radius=max(fingerprint[:2]) / 2 + 5)):
+                LOG.info("overview_card_refresh_deferred reason=occluded_position")
+                return False
         overview_url = clean_overview["url"]
         target = urlsplit(overview_url)
         page = controller.page
@@ -1827,10 +1842,16 @@ class YandexMapsSource:
                 and (self.removal_recheck_at is None or now < self.removal_recheck_at)
                 and not self.first_city_read_waiting() and self.background_before_city(now))
 
-    def first_delivery_ready_to_navigate(self, now):
-        return (self.first_delivery_before_city is not None and self.road_event_batch is not None
-                and not self.controller.reload_required and self.incomplete_recheck_at is None
-                and self.stale_generation is None and self.first_delivery_before_city(now))
+    def first_delivery_navigation_priority(self, now):
+        if (self.first_delivery_before_city is None or self.road_event_batch is None
+                or self.controller.reload_required or self.incomplete_recheck_at is not None
+                or self.stale_generation is not None):
+            return None
+        deadline = self.overview_recheck_at()
+        # A first delivery may use a healthy city turn only if the next turn can still refresh the layer.
+        if deadline is not None and now + self.profile.min_interval_ms / 1000 >= deadline + ROAD_EVENT_REFRESH_SECONDS:
+            return None
+        return self.first_delivery_before_city(now)
 
     def unread_candidate_has_priority(self, now, deadline, *, allow_background=False):
         # Give a newly seen marker the next click. A continuously changing cluster must
@@ -1839,7 +1860,7 @@ class YandexMapsSource:
             return False
         # A prepared boundary check may borrow a turn only inside the same
         # grace period as a new city marker. A due source refresh must still run.
-        if self.first_delivery_ready_to_navigate(now):
+        if self.first_delivery_navigation_priority(now):
             return True
         reserved = None
         if (allow_background and self.stale_generation is None and self.incomplete_recheck_at is None
@@ -2367,18 +2388,23 @@ class YandexMapsSource:
 
             selected.sort(key=read_order)
             ready = self.controller.adapter.action_ready(now)
-            first_delivery_waiting = ready and self.first_delivery_ready_to_navigate(now)
+            first_delivery_priority = self.first_delivery_navigation_priority(now) if ready else None
             self.park_overview_read = self.direct_overview_reads and self.road_event_batch is not None
             if partial:
                 # Return to a full frame after a direct switch so occluded markers and maintenance get a turn.
                 refresh_due = any(deadline is not None and deadline <= now
                                   and not self.unread_candidate_has_priority(now, deadline)
                                   for deadline in (self.overview_recheck_at(), self.removal_recheck_at))
-                can_switch = self.parked_overview_card["switches"] == 0 and not refresh_due
+                can_switch = (self.parked_overview_card["switches"] == 0 and not refresh_due
+                              and first_delivery_priority != "due")
                 switch_to = []
                 if ready and self.park_overview_read and can_switch:
+                    refresh_available = (self.early_overview_refresh and self.overview_recheck_due(now)
+                                         and self.overview_reload_ready(now))
                     for hit in selected:
-                        if first_delivery_waiting and not needs_first_read(hit):
+                        if first_delivery_priority and not needs_first_read(hit):
+                            continue
+                        if refresh_available and self.recently_read_for_refresh((hit.x, hit.y), now):
                             continue
                         marker = observed.get((hit.x, hit.y))
                         if marker is not None and (marker.identifier == self.parked_overview_card["trfev"]
@@ -2389,10 +2415,12 @@ class YandexMapsSource:
                             break
                 selected = switch_to
                 if ready and not selected:
-                    if not (refresh_due and self.refresh_from_parked_overview(now)):
+                    if not self.refresh_from_parked_overview(now):
                         self.clear_parked_overview_card()
             else:
-                self.first_delivery_city_slot = first_delivery_waiting and not any(map(needs_first_read, selected))
+                self.first_delivery_city_slot = (first_delivery_priority == "due" or (
+                    first_delivery_priority == "waiting" and not any(map(needs_first_read, selected))
+                ))
                 sector_turn = self.sector_before_city is not None and self.sector_before_city(now)
                 candidate = selected[0] if selected else None
                 required_read = any(hit is candidate for _, hit in required_rechecks)

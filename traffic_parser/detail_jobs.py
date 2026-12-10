@@ -79,9 +79,12 @@ class CityDetailJobs:
 
     def first_delivery_before_city(self, now):
         interval = self.source.profile.min_interval_ms / 1000
-        return (self.refinement is not None and self.refinement.awaiting_navigation and self.event is None
-                and (self.source.last_city_attempt > self.last_refinement_attempt
-                     or now - self.last_refinement_attempt >= 2 * interval))
+        if (self.refinement is None or not self.refinement.awaiting_navigation or self.event is not None
+                or not (self.source.last_city_attempt > self.last_refinement_attempt
+                        or now - self.last_refinement_attempt >= 2 * interval)):
+            return None
+        prepared_at = self.refinement.navigation_ready_at
+        return "waiting" if prepared_at is None or now - prepared_at < interval else "due"
 
     def photo_before_city(self, now):
         """Reserve at most one aged photo slot after first reads and sector priority."""
