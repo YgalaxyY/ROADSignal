@@ -180,8 +180,9 @@ class LiveMonitor:
             if not self.resume_live:
                 self.managed_exit = ManagedLiveExit.RESTRICTED
                 self.handlers.set_monitor_status("failed")
-                LOG.error("Мониторинг остановлен · %s · %s. После штатного восстановления используйте --resume-live.",
-                          restriction["reason"], restriction["observed_at"])
+                LOG.info("LIVE · сохранённая пауза · %s · время исходного отказа %s. "
+                         "После восстановления используйте --resume-live.",
+                         restriction["reason"], restriction["observed_at"])
                 return
             LOG.info("LIVE · ожидается первое успешное чтение карты для снятия сохранённой паузы")
         background_delivery = (self.complete_alerts and self.profile.overview is not None

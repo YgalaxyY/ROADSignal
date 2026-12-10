@@ -110,6 +110,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                "consecutive_failed_cycles": 0, "startup_ms": startup_ms}
     measurements = defaultdict(lambda: deque(maxlen=256))
     last_removal_attempt = None
+    first_empty_frame = None
     pending_presence_check = True
     paced_overview = fast_overview_preview is not None and isinstance(source, YandexMapsSource)
     city_archive = None
@@ -378,6 +379,17 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 # absence checks through the unfiltered source.candidates in absence_visible().
                 empty_overview = (source.profile.overview is not None and status == "empty"
                                   and candidate_count == outside_candidates)
+                if (paced_overview and full_frame and complete_read and empty_overview
+                        and source.road_event_batch is not None):
+                    # The first full tile batch can still show the basemap while Chrome paints the icons.
+                    batch = source.area_id, generation, source.road_event_batch
+                    if first_empty_frame is None or first_empty_frame[0] != batch:
+                        first_empty_frame = batch, snapshot.captured_monotonic
+                        LOG.info("overview_empty_awaiting_next_frame generation=%s", generation.isoformat())
+                    if snapshot.captured_monotonic - first_empty_frame[1] < source.profile.frame_interval_ms / 1000:
+                        pending_presence_check = False
+                else:
+                    first_empty_frame = None
                 if (not partial_overview and not resting_overview
                         and (not complete_read or (generation is None and snapshot.data_freshness != "loading"))):
                     state.absent.clear()
