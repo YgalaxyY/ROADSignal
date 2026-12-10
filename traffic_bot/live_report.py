@@ -17,7 +17,7 @@ from .ui import KRASNODAR_TIME, parse_time
 
 
 VERDICTS = {
-    "within": "≤ 60 с",
+    "within": "в пределах 60 с",
     "over": "более 60 с",
     "indeterminate": "порог пересекает диапазон",
     "unknown": "нет данных для сравнения",
@@ -192,6 +192,8 @@ def coverage_lines(db, start, end):
         return ["Нет истории полного обзора за выбранную дату."]
     lines = [f"Областей {len(grouped)} · циклов {totals['cycles']} · полных кадров {totals['full']} · "
              f"отложено {totals['deferred']} · ошибок {totals['errors']}"]
+    start_minute = int(start.timestamp()) // 60
+    end_minute = min(int(end.timestamp()) // 60, int(datetime.now(timezone.utc).timestamp()) // 60)
     for area, measured in sorted(grouped.items()):
         first, last = min(measured), max(measured)
         zero = {minute for minute, full in measured.items() if not full}
@@ -199,6 +201,12 @@ def coverage_lines(db, start, end):
         lines.append(f"{area} · замеры {minute_label(first)}–{minute_label(last)} · полных кадров {sum(measured.values())}")
         lines.append(f"  Без полного кадра {len(zero)} · {minute_ranges(zero)}")
         lines.append(f"  Нет записи между замерами {len(missing)} · {minute_ranges(missing)}")
+        # Report only completed minutes. Before coverage recording was introduced,
+        # missing records describe the evidence available, not an actual outage.
+        if first > start_minute:
+            lines.append(f"  До первого замера нет данных за {first - start_minute} мин")
+        if end_minute > last + 1:
+            lines.append(f"  После последнего замера нет данных за {end_minute - last - 1} мин")
     return lines
 
 
@@ -207,9 +215,11 @@ def main(argv=None):
     parser.add_argument("--db", type=Path, required=True, help="существующая база Telegram")
     parser.add_argument("--date", type=date.fromisoformat, default=datetime.now(KRASNODAR_TIME).date(),
                         metavar="YYYY-MM-DD")
+    parser.add_argument("--since", type=lambda value: datetime.strptime(value, "%H:%M").time(),
+                        default=time.min, metavar="HH:MM", help="начало интервала в выбранную дату по МСК")
     args = parser.parse_args(argv)
-    start = datetime.combine(args.date, time.min, tzinfo=KRASNODAR_TIME)
-    end = start + timedelta(days=1)
+    start = datetime.combine(args.date, args.since, tzinfo=KRASNODAR_TIME)
+    end = datetime.combine(args.date + timedelta(days=1), time.min, tzinfo=KRASNODAR_TIME)
     history_path = args.db.with_name(f"{args.db.stem}-live-parser.db")
     try:
         with open_read_only(history_path) as db:
@@ -222,10 +232,10 @@ def main(argv=None):
         parser.exit(2, "Не удалось прочитать существующие базы Telegram и парсера.\n")
     except ValueError as error:
         parser.exit(2, f"Не удалось сформировать отчёт. {error}\n")
-    print(f"ROADSignal · {args.date:%d.%m.%Y} МСК")
+    print(f"ROADSignal · {args.date:%d.%m.%Y} с {start:%H:%M} МСК")
     print(f"Новых ДТП {len(events)} · доставлено хотя бы раз {totals['sent']} · "
           f"без подтверждённой обычной доставки {totals['unfinished']} · без обычного задания {totals['no_task']}")
-    print("Минута в карточке → первая обычная доставка")
+    print("От минуты в карточке до первой обычной доставки")
     print(" · ".join(f"{label} {verdicts[name]}" for name, label in VERDICTS.items()))
     if lines:
         print("\n".join(lines))

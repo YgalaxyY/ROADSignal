@@ -5,6 +5,7 @@ import sqlite3
 import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -13,6 +14,7 @@ from traffic_parser.history import utc_now
 
 
 MAX_PUBLICATION_SEND_ATTEMPTS = 8
+PRE_SEND_PAUSE_SECONDS = 5
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,17 @@ RECIPIENT_FIELDS = """
     chat_id, CASE WHEN active = 1 THEN 'active' ELSE COALESCE(request_status, 'disabled') END AS status,
     display_name, requested_at, request_notified_at
 """
+
+
+def _observation_cutoff(value: str) -> str | None:
+    # Match the UTC ISO format of utc_now(). SQLite julianday rounds timestamps to milliseconds.
+    try:
+        moment = datetime.fromisoformat(value)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.astimezone(timezone.utc).isoformat()
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def is_live_alert(event_key: str, event: dict) -> bool:
@@ -276,6 +289,22 @@ class TelegramStore:
                 SELECT sending_enabled AND coalesce(flood_not_before, 0) <= ? FROM telegram_settings WHERE slot = 1
             """, (time.time(),)).fetchone()[0])
 
+    def next_live_retry_at(self, after: float, recipient_id: int | None) -> float | None:
+        """Find a persisted wake-up the queue has not already handled."""
+        with self.connection() as db:
+            row = db.execute("""
+                SELECT s.flood_not_before, (
+                    SELECT min(d.retry_not_before) FROM telegram_deliveries d
+                    JOIN telegram_recipients r USING (chat_id)
+                    WHERE d.status = 'pending' AND d.event_key GLOB 'live:*' AND d.retry_not_before > ?
+                        AND r.active = 1 AND (? IS NULL OR d.chat_id = ?)
+                ) FROM telegram_settings s WHERE s.slot = 1 AND s.sending_enabled = 1 AND s.live_restriction IS NULL
+            """, (after, recipient_id, recipient_id)).fetchone()
+        if row is None:
+            return None
+        shared_pause, delivery_due = row
+        return shared_pause if shared_pause is not None and shared_pause > after else delivery_due
+
     def set_sending(self, enabled: bool):
         with self.connection() as db:
             db.execute("UPDATE telegram_settings SET sending_enabled = ? WHERE slot = 1", (enabled,))
@@ -428,6 +457,7 @@ class TelegramStore:
         identifiers = tuple(identifiers)
         if not identifiers or not self.has_pending_observed_catchup(exclude_recipient_id=exclude_recipient_id):
             return 0
+        cutoff = _observation_cutoff(observed_at)
         events = self._live_events(f"live:{identifier}" for identifier in identifiers)
         inserted = 0
         with self.connection() as db:
@@ -441,21 +471,23 @@ class TelegramStore:
                 inserted += db.execute("""
                     INSERT INTO telegram_deliveries (event_key, chat_id, status, observed_only)
                     SELECT ?, chat_id, 'pending', 1 FROM telegram_recipients
-                    WHERE active = 1 AND julianday(catchup_requested_at) <= julianday(?)
+                    WHERE active = 1 AND catchup_requested_at <= ?
                         AND (? IS NULL OR chat_id <> ?)
                     ON CONFLICT (event_key, chat_id) DO UPDATE SET status = 'pending', observed_only = 1
-                    WHERE telegram_deliveries.status = 'cancelled'
-                        AND telegram_deliveries.attempts = 0 AND telegram_deliveries.last_error IS NULL
-                """, (event_key, observed_at, exclude_recipient_id, exclude_recipient_id)).rowcount
+                    WHERE telegram_deliveries.status = 'cancelled' AND (
+                        (telegram_deliveries.attempts = 0 AND telegram_deliveries.last_error IS NULL)
+                        OR (telegram_deliveries.retry_not_before IS NOT NULL AND telegram_deliveries.last_error IS NOT 'delivery_unconfirmed')
+                    )
+                """, (event_key, cutoff, exclude_recipient_id, exclude_recipient_id)).rowcount
         return inserted
 
     def finish_observed_catchup(self, observed_at: str, *, exclude_recipient_id: int | None = None):
         with self.connection() as db:
             db.execute("""
                 UPDATE telegram_recipients SET catchup_requested_at = NULL
-                WHERE active = 1 AND julianday(catchup_requested_at) <= julianday(?)
+                WHERE active = 1 AND catchup_requested_at <= ?
                     AND (? IS NULL OR chat_id <> ?)
-            """, (observed_at, exclude_recipient_id, exclude_recipient_id))
+            """, (_observation_cutoff(observed_at), exclude_recipient_id, exclude_recipient_id))
 
     def outstanding(self, include_failed: bool, *, observed_ids=(), only_event_key: str | None = None,
                     initial_text_only=False, allow_observed_initial=False):
@@ -543,24 +575,32 @@ class TelegramStore:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             now = time.time()
-            if retry_after is not None:
+            if not manual_only:
+                shared_pause = retry_after if retry_after is not None else PRE_SEND_PAUSE_SECONDS
                 db.execute("""
                     UPDATE telegram_settings SET flood_not_before = max(coalesce(flood_not_before, 0), ?) WHERE slot = 1
-                """, (now + retry_after,))
+                """, (now + shared_pause,))
             if event_key is None:
-                return None  # An edit can receive a bot-wide flood wait too.
+                return None  # Edits use the same Bot API connection and cooldown.
             row = db.execute("""
-                SELECT attempts FROM telegram_deliveries WHERE event_key = ? AND chat_id = ?
-                AND status = 'failed' AND last_error = 'delivery_unconfirmed'
+                SELECT attempts, status FROM telegram_deliveries WHERE event_key = ? AND chat_id = ?
+                AND status IN ('failed', 'cancelled') AND last_error = 'delivery_unconfirmed'
             """, (event_key, chat_id)).fetchone()
             if row is None:
-                return None  # The recipient may have been disabled while the request was in flight.
-            attempts, = row
+                return None
+            attempts, previous_status = row
             if manual_only:
                 status, delay = "failed", 0
             else:
-                delay = retry_after if retry_after is not None else min(120, 5 * 2 ** min(attempts - 1, 5))
+                delay = retry_after if retry_after is not None else min(120, PRE_SEND_PAUSE_SECONDS * 2 ** min(attempts - 1, 5))
                 status = "pending" if event_key.startswith("live:") or attempts < MAX_PUBLICATION_SEND_ATTEMPTS else "failed"
+            if previous_status == "cancelled":
+                status = "cancelled"
+                # If the user already subscribed again, require a new observation before any catch-up.
+                db.execute("""
+                    UPDATE telegram_recipients SET catchup_requested_at = ?
+                    WHERE chat_id = ? AND active = 1
+                """, (utc_now(), chat_id))
             db.execute("""
                 UPDATE telegram_deliveries SET status = ?, last_error = ?, retry_not_before = ?
                 WHERE event_key = ? AND chat_id = ?

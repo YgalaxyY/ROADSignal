@@ -79,6 +79,7 @@ class ConfirmedOverviewMarker:
     identifier: str
     checked_at: float
     batch: tuple | None = None
+    generation: datetime | None = None
 
 
 def is_main_document(request):
@@ -1535,7 +1536,7 @@ class YandexMapsSource:
             self.overview_card_box = overlay
             self.overview_card_marker = card["position"]
             return replace(reference, camera={**reference.camera, "url": page.url}, png=png,
-                           observed_at=observed, captured_monotonic=captured)
+                           observed_at=observed, captured_monotonic=captured, data_freshness="unverified")
         return None
 
     def clear_parked_overview_card(self):
@@ -1754,7 +1755,8 @@ class YandexMapsSource:
         try:
             generation = datetime.strptime(coverage.version, "%Y.%m.%d.%H.%M.%S").replace(tzinfo=timezone.utc)
         except ValueError:
-            return overview
+            self.road_event_layer["state"] = "unknown_version"
+            return replace(overview, data_freshness="unverified")
         if self.early_overview_refresh and self.overview_refresh_generation and generation < self.overview_refresh_generation:
             self.road_event_layer["state"] = "regressed"
             return replace(overview, data_freshness="unverified")
@@ -1912,11 +1914,22 @@ class YandexMapsSource:
                  len(required), coverage.version if coverage is not None else None)
         return confirmed, reason
 
+    def needs_identity_check(self, marker):
+        # A new accident can replace an old one at the same pixel without changing the icon.
+        return (self.direct_overview_reads and self.road_event_generation is not None
+                and marker.generation != self.road_event_generation)
+
+    def marker_checked_on_current_layer(self, marker):
+        return (self.road_event_generation is not None and marker.generation == self.road_event_generation
+                and self.road_event_batch is not None and marker.batch == self.road_event_batch)
+
     def cached_overview_ids(self, hits, image):
         confirmed = set()
         for hit in hits:
             marker = self.confirmed_overview_markers.get((hit.x, hit.y))
-            if marker is not None and (fingerprint := self.overview_fingerprint(hit, hits, image, allow_close=True)) is not None:
+            if marker is None or (self.direct_overview_reads and not self.marker_checked_on_current_layer(marker)):
+                continue
+            if (fingerprint := self.overview_fingerprint(hit, hits, image, allow_close=True)) is not None:
                 if self.overview_marker_matches(marker.fingerprint, fingerprint):
                     confirmed.add(marker.identifier)
         return confirmed
@@ -1956,7 +1969,7 @@ class YandexMapsSource:
                         continue
                     if needs_details:
                         due_for_details.append((marker.checked_at, position, hit))
-                    elif now - marker.checked_at >= OVERVIEW_MARKER_RECHECK_SECONDS:
+                    elif self.needs_identity_check(marker) or now - marker.checked_at >= OVERVIEW_MARKER_RECHECK_SECONDS:
                         due_for_recheck.append((marker.checked_at, position, hit))
                     continue
             selected.append(hit)
@@ -1976,9 +1989,8 @@ class YandexMapsSource:
                                            if pos in positions or self.overview_card_covers(pos)}
             selected.sort(key=lambda hit: self.overview_attempt_times.get((hit.x, hit.y), 0))
             required_rechecks.sort(key=lambda item: item[0])
-        new_candidates = len(selected)
         selected.extend(hit for _, hit in required_rechecks)
-        due = due_for_details or (due_for_recheck if not selected else [])
+        due = due_for_details + (due_for_recheck if not selected else [])
         if due:
             _, position, hit = min(due, key=lambda entry: entry[0])
             selected.append(hit)
@@ -1992,9 +2004,17 @@ class YandexMapsSource:
                                   and not self.unread_candidate_has_priority(now, deadline)
                                   for deadline in (self.overview_recheck_at(), self.removal_recheck_at))
                 can_switch = self.parked_overview_card["switches"] == 0 and not refresh_due
-                selected = ([hit for hit in selected[:new_candidates]
-                             if self.can_switch_overview_card(self.snapshot, hit.x, hit.y)][:1]
-                            if ready and self.park_overview_read and can_switch else [])
+                switch_to = []
+                if ready and self.park_overview_read and can_switch:
+                    for hit in selected:
+                        marker = observed.get((hit.x, hit.y))
+                        if marker is not None and (marker.identifier == self.parked_overview_card["trfev"]
+                                                   or not self.needs_identity_check(marker)):
+                            continue
+                        if self.can_switch_overview_card(self.snapshot, hit.x, hit.y):
+                            switch_to.append(hit)
+                            break
+                selected = switch_to
                 if ready and not selected:
                     self.clear_parked_overview_card()
             else:
@@ -2003,7 +2023,10 @@ class YandexMapsSource:
                     self.park_overview_read = False
         for hit in selected:
             position = hit.x, hit.y
-            observed.pop(position, None)
+            previous = observed.pop(position, None)
+            if previous is not None and self.needs_identity_check(previous):
+                LOG.info("overview_marker_recheck_generation previous_id=%s version=%s", previous.identifier,
+                         self.road_event_generation.isoformat())
         self.cached_candidates = len(observed)
         if partial:
             batch = self.road_event_batch
@@ -2137,9 +2160,10 @@ class YandexMapsSource:
                 fingerprint = self.overview_fingerprints.get(position)
                 if (fingerprint is not None and reply["status"] == "ok" and reply["trfev"]
                         and not reply.get("view_invalidated") and not reply.get("halt_after_record")):
+                    batch = self.road_event_batch if self.road_event_batch_unchanged() else None
                     self.confirmed_overview_markers[position] = ConfirmedOverviewMarker(
-                        fingerprint, reply["trfev"], time.monotonic(),
-                        self.road_event_batch if self.road_event_batch_unchanged() else None,
+                        fingerprint, reply["trfev"], time.monotonic(), batch,
+                        self.road_event_generation if batch is not None else None,
                     )
                 return reply
             except PlaywrightError:

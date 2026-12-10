@@ -7,7 +7,7 @@ from collections import Counter
 from contextlib import suppress
 from enum import IntEnum
 from threading import Event
-from time import monotonic
+from time import monotonic, time
 
 from playwright.sync_api import Error as PlaywrightError
 from telegram.constants import ParseMode
@@ -48,6 +48,8 @@ class LiveDeliveryQueue:
         self.stop_event = stop_event
         self.fast_overview = fast_overview
         self.ready = asyncio.Event()
+        self.delivery.wake_retry_queue = self.ready.set
+        self.retry_checked_through = 0.0
         self.initial_waiting = False
         self.cycle_waiting = False
         self.edits_waiting = False
@@ -84,10 +86,36 @@ class LiveDeliveryQueue:
     def record_counts(self, counts):
         self.counts = (self.counts[0] + counts[0], self.counts[1] + counts[1])
 
+    async def wait_for_work(self):
+        while not self.stop_event.is_set():
+            try:
+                deadline = self.delivery.store.next_live_retry_at(self.retry_checked_through, self.delivery.recipient_id)
+            except (OSError, sqlite3.Error) as error:
+                LOG.warning("telegram_live_retry_clock_failed error=%s", type(error).__name__)
+                deadline = None
+            now = time()
+            if deadline is not None and deadline <= now and not self.paused():
+                # Once per elapsed deadline. A row still waiting for a usable card wakes again on a map observation.
+                self.retry_checked_through = now
+                self.cycle_waiting = True
+                self.edits_waiting = True
+                LOG.info("telegram_live_retry_due overdue_ms=%d", round((now - deadline) * 1000))
+                return
+            if self.ready.is_set():
+                return
+            # The stop flag and map access can change on the parser thread without a new observation.
+            delay = 5.0
+            if deadline is not None:
+                delay = min(delay, deadline - now) if deadline > now else 1.0
+            try:
+                await asyncio.wait_for(self.ready.wait(), timeout=delay)
+            except TimeoutError:
+                pass
+
     async def run(self, bot):
         LOG.info("telegram_live_queue_started")
         while not self.stop_event.is_set():
-            await self.ready.wait()
+            await self.wait_for_work()
             self.ready.clear()
             if self.paused():
                 continue
@@ -142,7 +170,7 @@ class LiveMonitor:
         self.managed = False
         self.managed_exit = ManagedLiveExit.STOPPED
 
-    async def start(self, application):
+    async def start(self, application, *, stop_file=None):
         restriction = self.handlers.store.live_restriction()
         if restriction is not None:
             if not self.resume_live:
@@ -164,7 +192,7 @@ class LiveMonitor:
         loop = asyncio.get_running_loop()
         browser_started = loop.create_future() if self.cycle_config.cycles is None else None
         self.task = asyncio.create_task(asyncio.to_thread(self.scan, application.bot, loop, browser_started,
-                                                        resuming=restriction))
+                                                        resuming=restriction, stop_file=stop_file))
         if browser_started is not None:
             await asyncio.wait((browser_started, self.task), return_when=asyncio.FIRST_COMPLETED)
             if self.task.done() and self.task.result() and not self.stop_event.is_set():
@@ -194,24 +222,29 @@ class LiveMonitor:
             application.stop_running()
             return
         self.managed = True
-        await self.start(application)
+        self.stop_watcher = asyncio.create_task(self.watch_managed(application, stop_file))
+        await self.start(application, stop_file=stop_file)
         if self.task is None:
             if self.managed_exit != ManagedLiveExit.RESTRICTED:
                 application.stop_running()
                 return
             LOG.info("Telegram работает, источник LIVE на паузе")
-        self.stop_watcher = asyncio.create_task(self.watch_managed(application, stop_file))
 
     async def watch_managed(self, application, stop_file):
         while not self.stop_event.is_set():
-            # The polling application finishes starting after post_init returns.
-            if application.running:
-                if stop_file.exists():
-                    LOG.info("LIVE · получена команда штатной остановки")
-                    self.stop_event.set()
-                    self.managed_exit = ManagedLiveExit.STOPPED
+            if stop_file.exists():
+                LOG.info("LIVE · получена команда штатной остановки")
+                self.managed_exit = ManagedLiveExit.STOPPED
+                self.stop_event.set()
+                if not application.running:
                     application.stop_running()
-                    return
+                    # PTB can already be starting its updater after post_init.
+                    # Shutdown cancels this watcher if the early stop was honored.
+                    while not application.running:
+                        await asyncio.sleep(0.25)
+                application.stop_running()
+                return
+            if application.running:
                 if self.task is not None and self.task.done():
                     try:
                         self.task.result()
@@ -258,9 +291,9 @@ class LiveMonitor:
         except TelegramError as error:
             LOG.warning("admin_diagnostic_failed error=%s", type(error).__name__)
 
-    def scan(self, bot, loop, browser_started=None, *, resuming=None):
+    def scan(self, bot, loop, browser_started=None, *, resuming=None, stop_file=None):
         """Return True if a continuous run failed locally before opening its browser context."""
-        if self.stop_event.is_set():
+        if self.stop_event.is_set() or (stop_file is not None and stop_file.exists()):
             return
         store = self.handlers.store
         source_issue = False
@@ -400,11 +433,10 @@ class LiveMonitor:
                                 or record["invalidated_reads"] or record["unknown"]):
                             store.finish_observed_catchup(**catchup_options)
                     if self.delivery_queue is not None and record["data_freshness"] == "confirmed":
-                        # The adapter retains only current, matching marker fingerprints.
-                        # Actual card reads above still gate adding new catch-up rows.
+                        # The old ID can have been replaced under an identical icon on a new traffic layer.
                         observed_ids = tuple(sorted(set(observed_ids) | {
                             marker.identifier for position, marker in source.confirmed_overview_markers.items()
-                            if not source.overview_card_covers(position)
+                            if not source.overview_card_covers(position) and source.marker_checked_on_current_layer(marker)
                         }))
                         if fast_overview_enabled:
                             verified_overview_ids = observed_ids
@@ -516,6 +548,9 @@ class LiveMonitor:
                 browser_ready = True
                 if browser_started is not None:
                     loop.call_soon_threadsafe(browser_started.set_result, None)
+                if self.stop_event.is_set() or (stop_file is not None and stop_file.exists()):
+                    stop_reason = "остановка"
+                    return
                 use_detail = (self.profile.lookup_marker_location or self.profile.attach_map_preview
                               or self.profile.center_marker_location)
                 source = YandexMapsSource(ctl, self.profile,

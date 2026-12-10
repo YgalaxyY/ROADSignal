@@ -276,6 +276,12 @@ def flood_wait_seconds(error: RetryAfter) -> int:
     return max(1, math.ceil(seconds))
 
 
+def pre_send_failure(error: TelegramError) -> str | None:
+    # PTB preserves the httpx cause. These failures precede transmission of the request.
+    cause = error.__cause__
+    return type(cause).__name__ if isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)) else None
+
+
 class Delivery:
     def __init__(self, store: TelegramStore, live_bounds: Bounds | None = None, *, live_enabled=True,
                  recipient_id: int | None = None, publications_enabled=False, attach_map_preview=False,
@@ -289,6 +295,13 @@ class Delivery:
         self.attach_map_preview = live_enabled and attach_map_preview
         self.require_complete_live_alerts = require_complete_live_alerts
         self.lock = asyncio.Lock()
+        self.wake_retry_queue = None
+
+    def defer(self, reason, **options):
+        retry = self.store.defer_delivery(reason, **options)
+        if self.wake_retry_queue is not None:
+            self.wake_retry_queue()
+        return retry
 
     def rejection_reason(self, event_key: str, event: dict) -> str | None:
         if not is_live_alert(event_key, event):
@@ -438,28 +451,26 @@ class Delivery:
                                                           map_preview=map_preview)
                 except RetryAfter as error:
                     seconds = flood_wait_seconds(error)
-                    retry = self.store.defer_delivery("RetryAfter", event_key=event_key, chat_id=chat_id, retry_after=seconds)
+                    retry = self.defer("RetryAfter", event_key=event_key, chat_id=chat_id, retry_after=seconds)
                     LOG.warning("telegram_flood_wait event_key=%s wait_s=%d delivery=%s", event_key, seconds,
                                 retry[0] if retry else "cancelled")
                     failed += 1
                     break
                 except TelegramError as error:
                     kind = type(error).__name__
-                    # PTB preserves the httpx cause. Only connection establishment and pool acquisition precede the send.
-                    cause = error.__cause__
-                    if isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
-                        reason = type(cause).__name__
-                        retry = self.store.defer_delivery(reason, event_key=event_key, chat_id=chat_id)
+                    if reason := pre_send_failure(error):
+                        retry = self.defer(reason, event_key=event_key, chat_id=chat_id)
                         if retry:
                             LOG.warning("telegram_pre_send_failure event_key=%s error=%s delivery=%s wait_s=%d",
                                         event_key, reason, *retry)
-                    else:
-                        if isinstance(error, (Forbidden, BadRequest, InvalidToken, ChatMigrated, Conflict)):
-                            if single_attempt:
-                                self.store.defer_delivery(kind, event_key=event_key, chat_id=chat_id, manual_only=True)
-                            else:
-                                self.store.finish_attempt(event_key, chat_id, kind)
-                        LOG.warning("telegram_delivery_failed error=%s", kind)
+                        failed += 1
+                        break
+                    if isinstance(error, (Forbidden, BadRequest, InvalidToken, ChatMigrated, Conflict)):
+                        if single_attempt:
+                            self.store.defer_delivery(kind, event_key=event_key, chat_id=chat_id, manual_only=True)
+                        else:
+                            self.store.finish_attempt(event_key, chat_id, kind)
+                    LOG.warning("telegram_delivery_failed error=%s", kind)
                     failed += 1
                 else:
                     message_id = getattr(message, "message_id", None)
@@ -544,7 +555,7 @@ class Delivery:
                                                     link_preview_options=LinkPreviewOptions(is_disabled=True))
                 except RetryAfter as error:
                     seconds = flood_wait_seconds(error)
-                    self.store.defer_delivery("RetryAfter", retry_after=seconds)
+                    self.defer("RetryAfter", retry_after=seconds)
                     LOG.warning("telegram_edit_flood_wait wait_s=%d", seconds)
                     break
                 except BadRequest as error:
@@ -560,6 +571,10 @@ class Delivery:
                     LOG.warning("telegram_live_edit_failed error=Forbidden")
                     continue
                 except TelegramError as error:
+                    if reason := pre_send_failure(error):
+                        self.defer(reason)
+                        LOG.warning("telegram_edit_pre_send_failure error=%s", reason)
+                        break
                     LOG.warning("telegram_live_edit_failed error=%s", type(error).__name__)
                     continue
                 if not self.store.finish_message_edit(edit, details_completed=photo is not None):

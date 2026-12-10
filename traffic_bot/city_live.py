@@ -8,6 +8,7 @@ import subprocess
 import sys
 from contextlib import closing
 from dataclasses import dataclass
+from hashlib import sha256
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from time import monotonic, sleep
@@ -21,8 +22,6 @@ CAPTURES = Path("captures")
 DATABASE = CAPTURES / "telegram-live-owner-test.db"
 STOP_FILE = CAPTURES / "city-live.stop"
 INSTANCE = "city-live-supervisor"
-OWNER_PILOT_STOP_FILE = CAPTURES / "owner-pilot-live.stop"
-OWNER_PILOT_INSTANCE = "owner-pilot-live-supervisor"
 CITY_PROFILES = {11: "traffic_parser/yandex-live.krasnodar.toml", 12: "traffic_parser/yandex-live.krasnodar-z12.toml"}
 START_DELAY = 5
 MAX_DELAY = 120
@@ -35,6 +34,17 @@ class Supervisor:
     database: Path
     stop_file: Path
     instance: str
+
+    @property
+    def log_file(self):
+        return self.stop_file.with_name(f"{self.stop_file.stem}-supervisor.log")
+
+
+def pilot_supervisor(database):
+    # The worker separately locks the Telegram token, including across different databases.
+    identity = sha256(os.fsencode(os.path.normcase(database))).hexdigest()
+    stop_file = database.with_name(f"{database.name}.owner-pilot.stop")
+    return Supervisor(database, stop_file, f"owner-pilot-live-{identity}")
 
 
 CITY = Supervisor(DATABASE, STOP_FILE, INSTANCE)
@@ -127,7 +137,7 @@ def main():
         database = args.owner_pilot_db.resolve()
         if database == DATABASE.resolve():
             parser.error("Для --owner-pilot-db укажите отдельную базу пилота.")
-        supervisor = Supervisor(database, OWNER_PILOT_STOP_FILE, OWNER_PILOT_INSTANCE)
+        supervisor = pilot_supervisor(database)
     os.environ.update(TELEGRAM_DB_PATH=str(supervisor.database), TELEGRAM_LIVE_BOUNDS="38.76,44.96,39.16,45.19")
     if args.owner_pilot_db is not None and not args.stop:
         try:
@@ -140,7 +150,7 @@ def main():
                                 "--check-config"])
 
     CAPTURES.mkdir(exist_ok=True)
-    log = RotatingFileHandler(CAPTURES / f"{supervisor.instance}.log", maxBytes=512 * 1024, backupCount=1,
+    log = RotatingFileHandler(supervisor.log_file, maxBytes=512 * 1024, backupCount=1,
                               encoding="utf-8")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[logging.StreamHandler(), log])
