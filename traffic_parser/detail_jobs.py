@@ -31,7 +31,7 @@ class CityDetailJobs:
         self.stepper = DetailPreviewStepper(source, neighbor_reader=DetailNeighborRead(source))
         self.sector = SectorGroup(source, sector_profile, reference_path) if sector_profile is not None else None
         self.reader = SectorCardReader(source) if self.sector is not None else None
-        self.refinement = (SectorRefinement(source, first_delivery_pending)
+        self.refinement = (SectorRefinement(source, first_delivery_pending, state=state)
                            if enable_refinement or self.sector is not None else None)
         self.on_sector_location = None
         self.sector_priority_until = 0.0
@@ -69,7 +69,8 @@ class CityDetailJobs:
         self.stepper.close()
 
     def sector_click_ready(self, now):
-        return bool(self.reader is not None and self.reader.awaiting_click and now < self.sector_priority_until)
+        return bool(self.reader is not None and self.reader.awaiting_click
+                    and (self.reader.unread or now < self.sector_priority_until))
 
     def sector_has_priority(self, now):
         return self.source.first_delivery_city_slot or self.sector_click_ready(now)
@@ -84,6 +85,26 @@ class CityDetailJobs:
             return True
         return self.sector_click_ready(now) and self.source.last_city_attempt > self.last_sector_attempt
 
+    def _offer_sector_frames(self):
+        now = monotonic()
+        if self.reader.offer_pending(self.sector.frame_is_current,
+                                     first_only=self.sector.navigation_wait_since(now) is not None):
+            self.sector_priority_until = now + 2 * self.source.profile.min_interval_ms / 1000
+
+    def _advance_reader(self, allow_action):
+        adapter = self.source.controller.adapter
+        before = adapter.last_action
+        clicking = self.reader.awaiting_click
+        active = self.sector.views[self.reader.frame.snapshot.camera["sector_name"]]
+        result = self.reader.step(allow_action=allow_action, stop_event=self.stop_event)
+        if clicking and adapter.last_action != before:
+            self.last_sector_attempt = adapter.last_action
+        if result == "failed":
+            active.close()
+        if not self.reader.busy:
+            self._offer_sector_frames()
+        return adapter.last_action != before
+
     def service_before_capture(self, *, first_read_waiting=False):
         source = self.source
         sector = self.sector
@@ -92,6 +113,24 @@ class CityDetailJobs:
         if (source.controller.reload_required or not adapter.action_ready(now)
                 or (self.stop_event is not None and self.stop_event.is_set())):
             return
+        # A first read on a verified sector must not expire behind a routine
+        # city reload or a second/third boundary attempt. Alternate on contention.
+        if (self.reader is not None and self.reader.unread
+                and (not first_read_waiting or source.last_city_attempt > self.last_sector_attempt)
+                and (source.last_city_attempt > self.last_sector_attempt
+                     or now - self.last_sector_attempt >= 2 * source.profile.min_interval_ms / 1000)):
+            try:
+                page = source.controller.page
+                if page is not None and not page.is_closed():
+                    adapter.check_access(page)
+                    if self._advance_reader(True):
+                        return
+            except (PlaywrightError, sqlite3.Error) as error:
+                adapter.check_halted()
+                LOG.warning("sector_pre_capture_deferred reason=%s", type(error).__name__)
+                return
+        if sector is not None and self.reader.clean_page and not self.reader.unread:
+            self._offer_sector_frames()
         sector_free = sector is not None and not self.reader.busy
         warmup = (sector_free and sector.navigated_at is None and sector.started_at is not None
                   and source.overview_refresh_generation is not None and (source.last_city_attempt or source.overview_reloaded_at))
@@ -117,7 +156,7 @@ class CityDetailJobs:
         previous = adapter.last_action
         yield_sector = requested is not None and requested != self.last_sector_yield_request
         if ((first_ready and (requested is None or yield_sector)) or
-                (yield_sector and not first_read_waiting and self.on_sector_location is not None
+                (yield_sector and not warmup and not first_read_waiting and self.on_sector_location is not None
                  and self.first_delivery_before_city(now) == "due")):
             prepared = self.refinement.navigation_ready_at
             try:
@@ -126,7 +165,7 @@ class CityDetailJobs:
                 adapter.check_halted()
                 LOG.warning("boundary_navigation_deferred reason=%s", type(error).__name__)
             if previous != adapter.last_action:
-                self.last_refinement_attempt = self.last_sector_attempt = adapter.last_action
+                self.last_refinement_attempt = adapter.last_action
                 if requested is not None:
                     self.last_sector_yield_request = requested
                     LOG.info("sector_yield_first_delivery waited_s=%.2f", adapter.last_action - requested)
@@ -238,8 +277,8 @@ class CityDetailJobs:
             return since
         if self.refinement is not None and self.refinement.awaiting_navigation:
             return (self.source.reserved_overview_position(now) is None and not self.source.first_city_read_waiting()
-                    and (self.source.last_city_attempt > self.last_sector_attempt
-                         or now - self.last_sector_attempt >= 2 * self.source.profile.min_interval_ms / 1000))
+                    and (self.source.last_city_attempt > self.last_refinement_attempt
+                         or now - self.last_refinement_attempt >= 2 * self.source.profile.min_interval_ms / 1000))
         return self.photo_before_city(now) or self.sector_navigation_before_photo(now)
 
     def save_reference(self, frame):
@@ -401,16 +440,17 @@ class CityDetailJobs:
                         photo_reserved = False
                         allow_action = False
                 if frame is not None:
-                    if self.reader.offer(frame, self.sector.frame_is_current):
-                        self.sector_priority_until = monotonic() + 2 * source.profile.min_interval_ms / 1000
-                    elif full and not frame.hits and not source.candidates:
+                    self.reader.observe(frame)
+                    self._offer_sector_frames()
+                    if full and not frame.hits and not source.candidates:
                         self.save_reference(frame)
-            elif len(self.sector.views) > 1 and not source.controller.adapter.action_ready(monotonic()):
+            elif not source.controller.adapter.action_ready(monotonic()):
                 # Other views can still record arrivals during a card's click cooldown.
                 frame = self.sector.tick(allow_action=False, allow_frame=True, stop_event=self.stop_event,
-                                         except_page=self.reader.frame.page)
+                                         except_page=None if self.reader.clean_page else self.reader.frame.page)
                 if frame is not None:
                     self.reader.observe(frame)
+                    self._offer_sector_frames()
         sector_turn = (full and not source.parked_overview_card and not source.controller.reload_required
                        and self.sector_before_city(now))
         initial_action = allow_action or sector_turn or (city_clear and self.sector_has_priority(now))
@@ -420,25 +460,17 @@ class CityDetailJobs:
             before = source.controller.adapter.last_action
             ordinary_refine_slot = ((allow_action or background_slot) and not source.first_city_read_waiting()
                                     and source.reserved_overview_position(monotonic()) is None)
-            refine_action = first_delivery_slot or ordinary_refine_slot
+            unread = self.reader is not None and self.reader.unread
+            refine_action = (first_delivery_slot or ordinary_refine_slot) and (
+                not unread or self.refinement.first_navigation_ready)
             self.refinement.step(allow_action=refine_action, stop_event=self.stop_event,
                                  on_location=self.on_sector_location)
             if source.controller.adapter.last_action != before:
-                self.last_sector_attempt = source.controller.adapter.last_action
-                self.last_refinement_attempt = self.last_sector_attempt
+                self.last_refinement_attempt = source.controller.adapter.last_action
                 initial_action = allow_action = False
         if self.reader is not None:
             if self.reader.busy:
-                before = source.controller.adapter.last_action
-                clicking = self.reader.awaiting_click
-                active = self.sector.views[self.reader.frame.snapshot.camera["sector_name"]]
-                result = self.reader.step(allow_action=initial_action and (clicking or not refinement_due),
-                                          stop_event=self.stop_event)
-                if clicking and source.controller.adapter.last_action != before:
-                    self.last_sector_attempt = source.controller.adapter.last_action
-                if result == "failed":
-                    self.reader.reset()
-                    active.close()
+                self._advance_reader(initial_action)
                 if self.reader.busy and self.stepper.navigated_at is None:
                     allow_action = False
         if self.event is None:

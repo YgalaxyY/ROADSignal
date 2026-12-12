@@ -64,6 +64,7 @@ class SectorFrame:
     snapshot: ViewSnapshot
     batch: tuple
     hits: tuple
+    detector: object
 
 
 class SectorWatch:
@@ -361,7 +362,7 @@ class SectorWatch:
             self.archive.observe(snapshot, self.name, generation, layer, hits, ())
         age = (datetime.fromisoformat(observed_at) - generation).total_seconds()
         self._record_frame(captured_at, batch, len(hits), age)
-        return SectorFrame(page, region, snapshot, batch, hits)
+        return SectorFrame(page, region, snapshot, batch, hits, self.detector)
 
     def _record_frame(self, captured_at, batch, count, age):
         gap = None if self.last_frame_at is None else captured_at - self.last_frame_at

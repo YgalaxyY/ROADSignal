@@ -1434,6 +1434,13 @@ class YandexMapsSource:
             LOG.warning("marker_detail_neighbor_record_failed trfev=%s error=%s", identifier, type(error).__name__)
 
     def record_sector_card(self, frame, hit, reply, first_candidate_at, *, anchor):
+        # A sector read can finish while frames() has reset area_id to "pilot".
+        # Only the verified city area owns these observations and their photo jobs.
+        if len(self.coverage_ids) != 1:
+            return None
+        city_area, = self.coverage_ids
+        if not city_area.startswith("overview:"):
+            return None
         snapshot = frame.snapshot
         camera = snapshot.view
         name = snapshot.camera.get("sector_name", "north")
@@ -1467,7 +1474,7 @@ class YandexMapsSource:
                      "marker_css": {"x": hit.x, "y": hit.y}, "center": snapshot.camera["center"],
                      "zoom": camera.zoom, "capture_box_css": box, "detail_only": True, "sector": name,
                  }}
-        observation = {"observed_at": snapshot.observed_at, "area_id": self.area_id,
+        observation = {"observed_at": snapshot.observed_at, "area_id": city_area,
                        "origin": "live", "data_freshness": snapshot.data_freshness,
                        "road_event_generation": datetime.strptime(frame.batch[0], "%Y.%m.%d.%H.%M.%S")
                        .replace(tzinfo=timezone.utc).isoformat()}

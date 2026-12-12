@@ -12,7 +12,7 @@ from experiments.traffic_canvas.probe import BALLOON, decode_image, parse_card_f
 
 from .browser import click_point
 from .detail_preview import ANCHOR_MATCH_CSS, _remaining_ms, read_card_geometry
-from .yandex import DIRECT_CARD_SWITCH_TIMEOUT_MS, OVERVIEW_MARKER_RECHECK_SECONDS
+from .yandex import OVERVIEW_MARKER_RECHECK_SECONDS
 
 
 LOG = logging.getLogger(__name__)
@@ -33,6 +33,7 @@ class SectorCardReader:
         self.adapter = source.controller.adapter
         self.sightings = {}
         self.views = {}
+        self.pending = {}
         self.confirmed_id = None
         self.frame = self.current = self.hit = self.previous_card = self.previous_root = None
         self.nearby = ()
@@ -51,6 +52,10 @@ class SectorCardReader:
     def unread(self):
         return self.awaiting_click and self.sightings[(self.hit.x, self.hit.y)].attempted_at == -math.inf
 
+    @property
+    def clean_page(self):
+        return self.awaiting_click and self.previous_card is None
+
     def _release(self):
         if self.previous_root is not None:
             with suppress(PlaywrightError):
@@ -62,17 +67,23 @@ class SectorCardReader:
     def reset(self):
         self._release()
         self.confirmed_id = None
+        self.pending.clear()
 
     def observe(self, frame):
         """Track first pixels per fixed camera even while another view is reading a card."""
         camera = frame.snapshot.camera
         name = camera["sector_name"]
+        if self.clean_page and self.frame.page is frame.page:
+            # The camera is still free while we wait for a click. A newer
+            # frame supersedes the queued one, including when a mark is gone.
+            self._release()
         layout = (frame.snapshot.view, camera["capture_box_css"], camera["device_pixel_ratio"])
         old_layout, previous = self.views.get(name, (None, {}))
         if old_layout != layout:
             previous = {}
         sightings = {}
         self.views[name] = layout, sightings
+        self.pending.pop(name, None)
         if not frame.hits:
             return sightings
         image = decode_image(frame.snapshot.png)
@@ -89,19 +100,38 @@ class SectorCardReader:
                 # Never attribute a prior layer's ID to these pixels. Retain the click
                 # cooldown for ordering only, not for presence or publication.
                 saved = _Sighting(fingerprint, frame.batch[0], frame.snapshot.observed_at,
-                                  checked=saved.checked, attempted_at=saved.attempted_at)
+                                  attempted_at=saved.attempted_at)
             sightings[position] = saved
+        # Bound the waiting list to the newest frame from each camera. Never
+        # reuse a pending frame after a click or across a layer change.
+        if sightings:
+            self.pending[name] = frame
         return sightings
 
-    def offer(self, frame, frame_is_current):
-        if (self.busy or frame.snapshot.data_freshness != "confirmed"
-                or self.source.on_sector_card is None or self.source.detail_detector is None):
+    def offer_pending(self, frame_is_current, *, first_only=False):
+        if self.source.on_sector_card is None or self.source.detail_detector is None:
             return False
-        self.sightings = self.observe(frame)
-        self.frame, self.current = frame, frame_is_current
-        if self._select():
-            return True
-        self._release()
+
+        def priority(name):
+            sightings = self.views[name][1].values()
+            return min((s.attempted_at, s.first_at) for s in sightings)
+
+        if self.busy:
+            # Only a repeat on an untouched page can be displaced by a new mark.
+            if (not self.clean_page or self.unread
+                    or not (first_only or any(priority(name)[0] == -math.inf for name in self.pending))):
+                return False
+            self._release()
+        for name in sorted(self.pending, key=priority):
+            frame = self.pending.pop(name)
+            if (frame.snapshot.data_freshness != "confirmed"
+                    or (first_only and priority(name)[0] != -math.inf)):
+                continue
+            self.sightings = self.views[name][1]
+            self.frame, self.current = frame, frame_is_current
+            if self._select() and frame_is_current(frame):
+                return True
+            self._release()
         return False
 
     def _select(self, previous=None):
@@ -114,6 +144,8 @@ class SectorCardReader:
             if sighting is None or now - sighting.attempted_at < cooldown:
                 continue
             if previous is not None:
+                if sighting.attempted_at != -math.inf:
+                    continue
                 geo = previous
                 radius = max(hit.width or 18, hit.height or 18) / 2 + 3
                 left, top = geo["cardLeft"], geo["cardTop"]
@@ -126,7 +158,9 @@ class SectorCardReader:
         # A balloon opens above its marker. Reading the upper neighbour first keeps the lower one clickable.
         self.hit = min(candidates, key=lambda item: (item[0], item[1].y, -item[1].score))[1]
         self.phase, self.previous_card = "click", previous
-        self.expires = now + interval + DIRECT_CARD_SWITCH_TIMEOUT_MS / 1000
+        # Waiting for the shared action slot does not consume the card read
+        # timeout. step() checks the full batch and _click() rechecks pixels.
+        self.expires = math.inf
         return True
 
     def step(self, *, allow_action, budget_ms=450, stop_event=None):
@@ -140,7 +174,10 @@ class SectorCardReader:
         name = frame.snapshot.camera["sector_name"]
         slot = "sector" if name == "north" else name
         if ((stop_event is not None and stop_event.is_set()) or frame.page is not getattr(self.adapter, f"{slot}_page")
-                or frame.page.is_closed() or not self.current(frame) or time.monotonic() >= self.expires):
+                or frame.page.is_closed() or time.monotonic() >= self.expires
+                or (self.phase not in ("close", "closing") and not self.current(frame))):
+            LOG.info("sector_%s_read_invalidated phase=%s position=%d:%d batch=%s",
+                     name, self.phase, self.hit.x, self.hit.y, frame.batch[0])
             self._release()
             return "rescan" if clean_before_click else "failed"
         deadline = min(self.expires, time.monotonic() + budget_ms / 1000)
@@ -162,6 +199,9 @@ class SectorCardReader:
                 and not trfev_from_url(frame.page.url) and not frame.page.locator(BALLOON).count()):
             result = "rescan"
         if result != "waiting":
+            if result != "done":
+                LOG.info("sector_%s_read_%s phase=%s position=%d:%d batch=%s",
+                         name, result, self.phase, self.hit.x, self.hit.y, frame.batch[0])
             self._release()
         return result
 
@@ -191,7 +231,7 @@ class SectorCardReader:
                 "width": min(box["width"], hit.x + radius + 1) - left,
                 "height": min(box["height"], hit.y + radius + 1) - top}
         png = page.screenshot(clip=clip, scale="css", timeout=_remaining_ms(deadline))
-        hits = [(p.x + left, p.y + top) for p in self.source.detail_detector(decode_image(png))]
+        hits = [(p.x + left, p.y + top) for p in frame.detector(decode_image(png))]
         same = [xy for xy in hits if math.hypot(xy[0] - hit.x, xy[1] - hit.y) <= 2]
         if len(same) != 1 or not self.current(frame) or not self.adapter.map_canvas_at(frame.region, point):
             return "failed"
@@ -201,7 +241,10 @@ class SectorCardReader:
                 or (self.previous_card is not None and page.url != self.previous_card["href"])
                 or time.monotonic() >= deadline or (stop_event is not None and stop_event.is_set())):
             return "failed"
-        self.sightings[(hit.x, hit.y)].attempted_at = time.monotonic()
+        sighting = self.sightings[(hit.x, hit.y)]
+        sighting.attempted_at = time.monotonic()
+        LOG.info("sector_%s_click position=%d:%d first_candidate_at=%s batch=%s",
+                 frame.snapshot.camera["sector_name"], hit.x, hit.y, sighting.first_at, frame.batch[0])
         self.phase = "read"
         self.adapter.perform_action(page, page.mouse.click, *point)
         self.expires = time.monotonic() + self.source.card_timeout_ms / 1000
@@ -236,7 +279,7 @@ class SectorCardReader:
         reply = {"status": "ok", "trfev": identifier, "card": asdict(card), "event_url": geo["href"]}
         registered = self.source.record_sector_card(frame, hit, reply, first.first_at,
                                                     anchor=(geo["anchorX"], geo["anchorY"]))
-        first.checked = True
+        first.checked = registered is not None
         self.confirmed_id = identifier
         LOG.info("sector_%s_card_confirmed trfev=%s registered=%s first_candidate_at=%s batch=%s position=%d:%d",
                  frame.snapshot.camera["sector_name"], identifier, registered, first.first_at, frame.batch[0], hit.x, hit.y)
@@ -245,7 +288,7 @@ class SectorCardReader:
             self.previous_root = None
         if not self._select(previous=geo):
             self.phase = "close"
-            self.expires = time.monotonic() + (self.source.profile.min_interval_ms + DIRECT_CARD_SWITCH_TIMEOUT_MS) / 1000
+            self.expires = math.inf
         return "waiting"
 
     def _close_card(self, deadline, stop_event):

@@ -151,6 +151,13 @@ class ParserState(SQLiteState):
             for name in ("last_result", "finished_at"):
                 if name not in columns:
                     database.execute(f"ALTER TABLE parser_detail_jobs ADD COLUMN {name} TEXT")
+            database.execute("""
+                CREATE TABLE IF NOT EXISTS parser_refinement_cooldowns (
+                    trfev TEXT PRIMARY KEY NOT NULL, retry_at REAL NOT NULL,
+                    observed_at TEXT NOT NULL, generation TEXT NOT NULL,
+                    zoom REAL NOT NULL, latitude REAL NOT NULL, longitude REAL NOT NULL
+                )
+            """)
 
     def register(self, event):
         return self.timings.measure("sqlite", super().register, event)
@@ -162,6 +169,37 @@ class ParserState(SQLiteState):
         row = self.database.execute("SELECT payload FROM parser_events WHERE trfev = ? AND status = 'ACTIVE'",
                                     (identifier,)).fetchone()
         return json.loads(row[0]) if row else None
+
+    def save_refinement_cooldown(self, event, seconds):
+        # parser_events can move on to a newer observation during the cooldown.
+        point = event["overview_point"]
+        now = time()
+        with self.database:
+            self.database.execute("DELETE FROM parser_refinement_cooldowns WHERE retry_at <= ?", (now,))
+            self.database.execute("""
+                INSERT OR REPLACE INTO parser_refinement_cooldowns
+                    (trfev, retry_at, observed_at, generation, zoom, latitude, longitude)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (event["trfev"], now + seconds, event["observed_at"], event["road_event_generation"],
+                  event["map_observation"]["zoom"], point["latitude"], point["longitude"]))
+
+    def refinement_cooldown(self, identifier):
+        now = time()
+        row = self.database.execute("""
+            SELECT retry_at, observed_at, generation, zoom, latitude, longitude
+            FROM parser_refinement_cooldowns WHERE trfev = ? AND retry_at > ?
+        """, (identifier, now)).fetchone()
+        if row is None:
+            return None
+        retry_at, observed, generation, zoom, latitude, longitude = row
+        return retry_at - now, {
+            "observed_at": observed, "road_event_generation": generation, "map_observation": {"zoom": zoom},
+            "overview_point": {"latitude": latitude, "longitude": longitude},
+        }
+
+    def clear_refinement_cooldown(self, identifier):
+        with self.database:
+            self.database.execute("DELETE FROM parser_refinement_cooldowns WHERE trfev = ?", (identifier,))
 
     def recent_overview_batches(self, area_id, frame_at, max_age, limit):
         """One indexed batch per resume. Registration may finish just after the source frame."""
@@ -605,6 +643,8 @@ class ParserState(SQLiteState):
                         UPDATE parser_events SET status = 'REMOVED', removed_at = ?, payload = ?
                         WHERE trfev = ? AND status = 'ACTIVE' AND payload = ?
                     """, (observed_at, json.dumps(event, ensure_ascii=False), identifier, payload)).rowcount
+                    if changed:
+                        self.database.execute("DELETE FROM parser_refinement_cooldowns WHERE trfev = ?", (identifier,))
                 if changed:
                     removed.append(identifier)
         finally:

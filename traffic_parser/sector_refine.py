@@ -37,9 +37,10 @@ class _Job:
 
 
 class SectorRefinement:
-    def __init__(self, source, first_delivery_pending=None):
+    def __init__(self, source, first_delivery_pending=None, *, state=None):
         self.source = source
         self.first_delivery_pending = first_delivery_pending
+        self.state = state
         self.stepper = DetailPreviewStepper(source, location_only=True)
         self.jobs = {}
         self.active_id = None
@@ -143,8 +144,18 @@ class SectorRefinement:
         if not 0 <= age < ROAD_EVENT_MAX_AGE.total_seconds():
             return False
         expires = now + ROAD_EVENT_MAX_AGE.total_seconds() - age
-        if identifier in self.jobs:
-            job = self.jobs[identifier]
+        job = self.jobs.get(identifier)
+        if job is None and self.state is not None:
+            # A restart or eviction must not grant three more attempts at the same target.
+            saved = self.state.refinement_cooldown(identifier)
+            if saved is not None:
+                remaining, previous = saved
+                remaining = min(remaining, ROAD_EVENT_MAX_AGE.total_seconds())
+                job = _Job(previous, now + remaining, now, attempts=MAX_DETAIL_ATTEMPTS, finished=True)
+                if len(self.jobs) < MAX_QUEUED:
+                    self.jobs[identifier] = job
+                LOG.info("sector_refinement_cooldown_restored trfev=%s remaining_s=%.2f", identifier, remaining)
+        if job is not None:
             # The sector can see a newer layer before the city. Keep that lower bound for the close-up.
             previous_version = datetime.fromisoformat(job.event["road_event_generation"])
             if version < previous_version or (
@@ -169,6 +180,8 @@ class SectorRefinement:
                 LOG.warning("sector_refinement_queue_full trfev=%s", identifier)
                 return False
             self.discard(finished)
+        if job is not None and self.state is not None:
+            self.state.clear_refinement_cooldown(identifier)
         self.jobs[identifier] = _Job(event, expires, now)
         LOG.info("live_boundary_refinement_queued trfev=%s zoom=%s", identifier, event["map_observation"]["zoom"])
         return True
@@ -243,6 +256,8 @@ class SectorRefinement:
         if job.finished and result.reason == "timeout:selected_marker_unverified":
             # Keep only a suppression record. A new attempt still requires a fresh observation.
             job.expires = monotonic() + ROAD_EVENT_MAX_AGE.total_seconds()
+            if self.state is not None:
+                self.state.save_refinement_cooldown(job.event, ROAD_EVENT_MAX_AGE.total_seconds())
             LOG.info("sector_refinement_exhausted trfev=%s retry_after_s=%d", identifier, ROAD_EVENT_MAX_AGE.total_seconds())
         job.ready_at = monotonic() + ROAD_EVENT_REFRESH_SECONDS
         return False
