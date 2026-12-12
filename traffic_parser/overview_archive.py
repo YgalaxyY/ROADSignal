@@ -80,6 +80,13 @@ class CityOverviewArchive:
                 changes.append("candidates")
             if frame.data["selected_candidates_css"] != previous.data["selected_candidates_css"]:
                 changes.append("selection")
+        if (previous is None or "geometry" in changes or "candidates" in changes or selected):
+            # The bounded PNG archive rotates quickly on busy days. Retain the
+            # observed pixel changes in the normal log, without inferring identity.
+            LOG.info("city_marker_positions frame=%s layer=%s zoom=%s visible=%s selected=%s",
+                     snapshot.observed_at, generation.isoformat(), camera["zoom"],
+                     ",".join(f"{x}:{y}" for x, y in frame.positions) or "-",
+                     ",".join(f"{hit.x}:{hit.y}" for hit in selected) or "-")
         if changes:
             batch = ((previous, ["before_change"]), (frame, changes))
         elif self.last_queued_at is None:

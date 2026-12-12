@@ -1828,9 +1828,8 @@ class YandexMapsSource:
         since = max(self.sector_lead_since, self.overview_reloaded_at or 0)
         return self.last_city_attempt >= since or now - since >= ROAD_EVENT_REFRESH_SECONDS
 
-    def first_city_read_waiting(self, *, except_position=None):
-        return any(pos != except_position and pos not in self.overview_attempt_times
-                   for pos in self.unread_overview_positions)
+    def first_city_read_waiting(self):
+        return any(pos not in self.overview_attempt_times for pos in self.unread_overview_positions)
 
     def reserved_overview_position(self, now):
         if self.overview_refresh_reservation is None:
@@ -1917,8 +1916,11 @@ class YandexMapsSource:
         if (allow_background and self.stale_generation is None and self.incomplete_recheck_at is None
                 and (self.removal_recheck_at is None or now < self.removal_recheck_at)):
             reserved = self.reserved_overview_position(now)
-        if (self.first_city_read_waiting(except_position=reserved)
-                or (self.sector_has_priority is not None and self.sector_has_priority(now))):
+        # A reload clears the current click list. Do not spend the refresh
+        # grace period re-reading the same recent, unambiguous pixels.
+        unread = any(pos != reserved and not self.recently_read_for_refresh(pos, now)
+                     for pos in self.unread_overview_positions - self.overview_attempt_times.keys())
+        if unread or (self.sector_has_priority is not None and self.sector_has_priority(now)):
             return True
         if allow_background and reserved is None and self.background_can_take_city_slot(now):
             self.background_city_slot = True
@@ -2317,7 +2319,10 @@ class YandexMapsSource:
         )
 
     def remembered_overview_attempt(self, position, fingerprint, now, *, exact_confirmed=False):
-        if not self.overview_recent_attempts or fingerprint is None:
+        # While an open card is being cleared, the preceding snapshot can be
+        # unavailable even though its queue survives. It has no camera to project.
+        if (not self.overview_recent_attempts or fingerprint is None or self.snapshot is None
+                or not self.snapshot.available or not self.snapshot.camera or self.snapshot.view is None):
             return None
         x, y = self.overview_attempt_position(self.snapshot, *position)
         oldest = now - ROAD_EVENT_MAX_AGE.total_seconds()

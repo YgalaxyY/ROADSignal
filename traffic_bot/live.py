@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import sqlite3
+import traceback
 from collections import Counter
 from contextlib import suppress
 from dataclasses import asdict
@@ -255,7 +256,10 @@ class LiveMonitor:
                         self.task.result()
                     except Exception as error:
                         self.managed_exit = ManagedLiveExit.RETRY
-                        LOG.error("LIVE · непредвиденное завершение · %s", type(error).__name__)
+                        # Keep the failing code path, never request URLs, locals or exception text.
+                        frames = traceback.extract_tb(error.__traceback__, limit=-6)
+                        LOG.error("LIVE · непредвиденное завершение · %s · %s", type(error).__name__,
+                                  " > ".join(f"{frame.name}:{frame.lineno}" for frame in frames))
                     if self.managed_exit != ManagedLiveExit.RESTRICTED:
                         application.stop_running()
                         return
