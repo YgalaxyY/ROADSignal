@@ -9,10 +9,12 @@ from urllib.parse import urlsplit
 from experiments.traffic_canvas.probe import Location, trfev_from_url
 
 from .detail_preview import DetailPreviewStepper
-from .geo import verified_overview_location
+from .geo import distance_m, verified_overview_location
 from .history import MAX_DETAIL_ATTEMPTS, same_covered_area
 from .live_profile import Camera, is_krasnodar_traffic_page
-from .yandex import ROAD_EVENT_MAX_AGE, ROAD_EVENT_REFRESH_SECONDS, camera_from_url, matches_camera
+from .yandex import (
+    DETAIL_PROJECTION_MARGIN_M, ROAD_EVENT_MAX_AGE, ROAD_EVENT_REFRESH_SECONDS, camera_from_url, matches_camera,
+)
 
 
 LOG = logging.getLogger(__name__)
@@ -141,16 +143,24 @@ class SectorRefinement:
         expires = now + ROAD_EVENT_MAX_AGE.total_seconds() - age
         if identifier in self.jobs:
             job = self.jobs[identifier]
-            if job.finished:
-                return False
             # The sector can see a newer layer before the city. Keep that lower bound for the close-up.
             previous_version = datetime.fromisoformat(job.event["road_event_generation"])
             if version < previous_version or (
                     version == previous_version and observed <= datetime.fromisoformat(job.event["observed_at"])):
                 return False
-            job.expires = expires
-            job.event = event
-            return True
+            if not job.finished:
+                job.expires = expires
+                job.event = event
+                return True
+            # A newer, tighter view can justify retrying an exhausted target.
+            # Do not let a one-pixel shift or an older layer reset the attempt budget.
+            old, new = job.event["overview_point"], event["overview_point"]
+            closer = event["map_observation"]["zoom"] > job.event["map_observation"]["zoom"]
+            if job.attempts < MAX_DETAIL_ATTEMPTS or (not closer and distance_m(
+                    (old["latitude"], old["longitude"]), (new["latitude"], new["longitude"])
+            ) <= DETAIL_PROJECTION_MARGIN_M):
+                return False
+            self.discard(identifier)
         if len(self.jobs) >= MAX_QUEUED:
             finished = next((key for key, job in self.jobs.items() if job.finished), None)
             if finished is None:
@@ -228,5 +238,9 @@ class SectorRefinement:
                     return False
         self._release()
         job.finished = job.attempts >= MAX_DETAIL_ATTEMPTS
+        if job.finished and result.reason == "timeout:selected_marker_unverified":
+            # Keep only a suppression record. A new attempt still requires a fresh observation.
+            job.expires = monotonic() + ROAD_EVENT_MAX_AGE.total_seconds()
+            LOG.info("sector_refinement_exhausted trfev=%s retry_after_s=%d", identifier, ROAD_EVENT_MAX_AGE.total_seconds())
         job.ready_at = monotonic() + ROAD_EVENT_REFRESH_SECONDS
         return False

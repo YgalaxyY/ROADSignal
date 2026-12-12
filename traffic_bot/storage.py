@@ -18,6 +18,7 @@ from .ui import local_place_hint, message_place_key
 
 MAX_PUBLICATION_SEND_ATTEMPTS = 8
 PRE_SEND_PAUSE_SECONDS = 5
+LIVE_CONNECT_RETRY_SECONDS = 1
 
 
 @dataclass(frozen=True)
@@ -617,8 +618,12 @@ class TelegramStore:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             now = time.time()
+            # Only a failure before transmission can safely retry an initial alert.
+            live_connect_failure = (event_key is not None and event_key.startswith("live:")
+                                    and reason in ("ConnectError", "ConnectTimeout", "PoolTimeout"))
+            base_delay = LIVE_CONNECT_RETRY_SECONDS if live_connect_failure else PRE_SEND_PAUSE_SECONDS
             if not manual_only:
-                shared_pause = retry_after if retry_after is not None else PRE_SEND_PAUSE_SECONDS
+                shared_pause = retry_after if retry_after is not None else base_delay
                 db.execute("""
                     UPDATE telegram_settings SET flood_not_before = max(coalesce(flood_not_before, 0), ?) WHERE slot = 1
                 """, (now + shared_pause,))
@@ -634,7 +639,7 @@ class TelegramStore:
             if manual_only:
                 status, delay = "failed", 0
             else:
-                delay = retry_after if retry_after is not None else min(120, PRE_SEND_PAUSE_SECONDS * 2 ** min(attempts - 1, 5))
+                delay = retry_after if retry_after is not None else min(120, base_delay * 2 ** min(attempts - 1, 7))
                 status = "pending" if event_key.startswith("live:") or attempts < MAX_PUBLICATION_SEND_ATTEMPTS else "failed"
             if previous_status == "cancelled":
                 status = "cancelled"

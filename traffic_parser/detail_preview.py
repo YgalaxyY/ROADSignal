@@ -58,7 +58,7 @@ class _Target:
     card_read_at: str | None
 
 
-def _target(event):
+def _target(event, *, recenter=False):
     identifier = event["trfev"]
     source_url = event.get("event_url")
     if not identifier or not isinstance(source_url, str):
@@ -80,7 +80,7 @@ def _target(event):
     point = location.coordinates
     coarse = (location.method == "map_overview_projection" or location.accuracy == "unknown"
               or (location.accuracy_m is not None and location.accuracy_m > 100))
-    zoom = 16 if coarse else 17
+    zoom = 17 if not coarse or (recenter and location.method == "public_card_footprint") else 16
     camera = Camera(point.latitude, point.longitude, zoom)
     url = parts._replace(query=urlencode({"ll": f"{point.longitude:.8f},{point.latitude:.8f}",
                                          "z": zoom, "trfev": identifier}), fragment="").geturl()
@@ -333,6 +333,7 @@ class DetailPreviewStepper(BackgroundMapPage):
         self.projection = None
         self.confirmed_location = None
         self.location_sampled = False
+        self.pending_anchor = None
         self.passive_steps = 0
         self.last_wait = None
         self.probe = {}
@@ -445,8 +446,8 @@ class DetailPreviewStepper(BackgroundMapPage):
         return replace(hits[0], x=hits[0].x + left, y=hits[0].y + top) if len(hits) == 1 else None
 
     def _pin_location(self, geometry, camera, hit):
-        # A selected public balloon can cover its icon. Use its footprint as a
-        # landmark only for an already delivered event, never to qualify an initial alert.
+        # A footprint may guide a second camera or label an existing alert.
+        # Only a verified centered icon qualifies a boundary notification.
         px, py = (hit.x, hit.y) if hit is not None else (geometry["anchorX"], geometry["anchorY"])
         offset = math.hypot(px - geometry["width"] / 2, py - geometry["height"] / 2)
         if hit is not None and offset <= CENTER_TOLERANCE_CSS:
@@ -535,11 +536,20 @@ class DetailPreviewStepper(BackgroundMapPage):
             return DetailStep("failed", reason="stopped")
         hit = self._matched_hit(png, geometry, clip) if target.coarse or self.location_only else None
         location = None
-        if projection and (hit is not None or (target.coarse and not self.location_only)):
+        if projection and (hit is not None or target.coarse):
             location = self._pin_location(geometry, camera, hit)
         if self.location_only:
             if location is None:
                 return self._wait("selected_marker_unverified")
+            if location.method == "public_card_footprint":
+                # The balloon can hide the selected icon. Require a second stable
+                # observation of this ID on the same tiles before aiming at its tip.
+                anchor = (revision, camera, geometry["anchorX"], geometry["anchorY"])
+                if self.pending_anchor != anchor:
+                    self.pending_anchor = anchor
+                    return self._wait("confirming_card_anchor")
+                if camera.zoom >= 17:
+                    return self._wait("selected_marker_unverified")
             self.adapter.check_access(self.page)
             if self._fresh_tiles(geometry, camera) != revision or (stop_event is not None and stop_event.is_set()):
                 return self._wait("location_changed_during_capture")
@@ -707,11 +717,12 @@ class DetailPreviewStepper(BackgroundMapPage):
         return result
 
     def recenter_location(self, event):
-        target = _target(event)
+        target = _target(event, recenter=True)
         if not (self.location_only and self.target and target and target.identifier == self.target.identifier
                 and self.page is not None and not self.page.is_closed()):
             return False
         self.target, self.started_at, self.navigated_at = target, time.monotonic(), None
+        self.pending_anchor = None
         return True
 
     def _expired(self):

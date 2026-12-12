@@ -1006,6 +1006,7 @@ class YandexMapsSource:
         self.overview_repaint_order = None
         self.overview_recent_attempts = deque(maxlen=OVERVIEW_ATTEMPT_MEMORY_SIZE)
         self.overview_candidate_sightings: dict[tuple[int, int], tuple] = {}
+        self.overview_pending_order = {}
         self.unread_overview_positions = set()
         self.parked_overview_card = None
         self.overview_card_box = None
@@ -2330,8 +2331,10 @@ class YandexMapsSource:
                 if offset < OVERVIEW_RESERVATION_POSITION_EPSILON_CSS:
                     # The latest attempt can invalidate an older confirmation at this position.
                     return then if identifier and old_fingerprint == fingerprint else None
-            elif ((identifier and offset <= GRID_PAN_TOLERANCE_CSS)
-                    or (offset <= 1 and self.overview_marker_matches(old_fingerprint, fingerprint))):
+            elif offset < OVERVIEW_RESERVATION_POSITION_EPSILON_CSS:
+                # Missing or invalidated IDs must not inherit an older successful read.
+                return then if identifier and self.overview_marker_matches(old_fingerprint, fingerprint) else None
+            elif identifier and offset <= 1 and self.overview_marker_matches(old_fingerprint, fingerprint):
                 return then
         return None
 
@@ -2379,9 +2382,13 @@ class YandexMapsSource:
         changed_positions = set()
         priority_hints = {}
         now = time.monotonic()
-        frame_at = datetime.fromisoformat(self.snapshot.observed_at) if paced and self.snapshot.observed_at else None
         interval = self.profile.min_interval_ms / 1000
         partial = self.overview_card_box is not None
+        if paced:
+            self.overview_pending_order = {
+                pos: item for pos, item in self.overview_pending_order.items()
+                if now - item[2] <= OVERVIEW_MARKER_RECHECK_SECONDS and item[3] == self.overview_layout
+            }
         for hit in hits:
             if (self.overview_filter is not None
                     and not self.overview_filter(self.overview_focus_hint(self.snapshot, hit.x, hit.y))):
@@ -2394,6 +2401,7 @@ class YandexMapsSource:
                 self.overview_fingerprints[position] = fingerprint
                 if marker is not None and self.overview_marker_matches(marker.fingerprint, fingerprint):
                     observed[position] = marker
+                    self.overview_pending_order.pop(position, None)
                     if force_reobserve and not (reuse_batch and marker.batch == self.road_event_batch):
                         required_rechecks.append((marker.checked_at, hit))
                         continue
@@ -2411,7 +2419,7 @@ class YandexMapsSource:
                 # This known position needs its first read with the newly visible fingerprint.
                 self.overview_attempt_times.pop(position, None)
                 changed_positions.add(position)
-            if paced and fingerprint is not None and frame_at is not None:
+            if paced and fingerprint is not None and self.snapshot.observed_at:
                 previous = self.overview_candidate_sightings.get(position)
                 same_sighting = previous and self.overview_marker_matches(previous[0], fingerprint)
                 if previous and not same_sighting:
@@ -2420,14 +2428,21 @@ class YandexMapsSource:
                 since = previous[1] if same_sighting else self.snapshot.observed_at
                 sightings[position] = fingerprint, since, self.road_event_batch
                 if position not in self.overview_attempt_times:
-                    age = (frame_at - datetime.fromisoformat(since)).total_seconds() if same_sighting else 0
-                    if age >= interval:
-                        # A continuously visible untried marker takes precedence over newer arrivals.
-                        priority_hints[position] = -age
-                    elif marker is None and (attempted := self.remembered_overview_attempt(
-                            position, fingerprint, now)) is not None:
-                        # A prior click orders reads only and does not change observation or retry state.
+                    # A reload can leave an old, previously clicked icon on screen
+                    # longer than a genuine arrival. Keep its click in the ordering
+                    # history even after one action interval, without reusing its ID.
+                    attempted = self.remembered_overview_attempt(position, fingerprint, now)
+                    if attempted is not None and position not in changed_positions:
                         priority_hints[position] = attempted
+                    else:
+                        # Recover queue order at the same pixel after an obscured or
+                        # missing frame. Only uninterrupted sightings date an ID.
+                        pending = self.overview_pending_order.get(position)
+                        first = now
+                        if pending and self.overview_marker_matches(pending[0], fingerprint):
+                            first = pending[1]
+                        self.overview_pending_order[position] = fingerprint, first, now, self.overview_layout
+                        priority_hints[position] = first - now
         if paced:
             repainted = self.overview_repaint_order_hints(hits, partial)
             self.unread_overview_positions = {(hit.x, hit.y) for hit in selected}
@@ -2456,8 +2471,8 @@ class YandexMapsSource:
                 return position not in repainted and position not in observed and position not in self.overview_attempt_times
 
             def read_order(hit):
-                return (bool(repainted and not needs_first_read(hit)), last_attempt(hit),
-                        (hit.x, hit.y) in startup_positions)
+                return (bool(repainted and not needs_first_read(hit)), (hit.x, hit.y) in startup_positions,
+                        last_attempt(hit))
 
             selected.sort(key=read_order)
             hidden = self.parked_unread_positions(now) if partial else set()
@@ -2702,6 +2717,7 @@ class YandexMapsSource:
             try:
                 if self.paced_selection:
                     self.last_city_attempt = self.overview_attempt_times[position] = time.monotonic()
+                    self.overview_pending_order.pop(position, None)
                     self.overview_refresh_reservation = None
                     if fingerprint is not None and overview.camera.get("overview_projection_verified"):
                         anchor = self.overview_attempt_position(overview, x, y)
