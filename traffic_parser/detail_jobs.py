@@ -105,7 +105,7 @@ class CityDetailJobs:
             self._offer_sector_frames()
         return adapter.last_action != before
 
-    def service_before_capture(self, *, first_read_waiting=False):
+    def service_before_capture(self, *, first_read_waiting=False, known_startup=False):
         source = self.source
         sector = self.sector
         adapter = source.controller.adapter
@@ -115,10 +115,15 @@ class CityDetailJobs:
             return
         # A first read on a verified sector must not expire behind a routine
         # city reload or a second/third boundary attempt. Alternate on contention.
-        if (self.reader is not None and self.reader.unread
-                and (not first_read_waiting or source.last_city_attempt > self.last_sector_attempt)
-                and (source.last_city_attempt > self.last_sector_attempt
-                     or now - self.last_sector_attempt >= 2 * source.profile.min_interval_ms / 1000)):
+        interval = source.profile.min_interval_ms / 1000
+        city_had_turn = source.last_city_attempt > self.last_sector_attempt
+        first_sector = (self.reader is not None and self.reader.unread
+                        and (city_had_turn or (not first_read_waiting and now - self.last_sector_attempt >= 2 * interval)))
+        # A parked sector card hides part of that camera and locks the shared reader.
+        # Give new city marks one turn, then free the reader before routine work.
+        close_due = (self.reader is not None and self.reader.phase == "close"
+                     and (not first_read_waiting or now - self.last_sector_attempt >= 2 * interval))
+        if first_sector or close_due:
             try:
                 page = source.controller.page
                 if page is not None and not page.is_closed():
@@ -133,7 +138,8 @@ class CityDetailJobs:
             self._offer_sector_frames()
         sector_free = sector is not None and not self.reader.busy
         warmup = (sector_free and sector.navigated_at is None and sector.started_at is not None
-                  and source.overview_refresh_generation is not None and (source.last_city_attempt or source.overview_reloaded_at))
+                  and source.overview_refresh_generation is not None
+                  and (known_startup or source.last_city_attempt or source.overview_reloaded_at))
         turns_alternate = (adapter.last_action != self.last_refinement_attempt
                            or now - self.last_refinement_attempt >= 2 * source.profile.min_interval_ms / 1000)
         first_ready = (self.refinement is not None and self.on_sector_location is not None and self.event is None

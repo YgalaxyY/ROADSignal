@@ -34,6 +34,7 @@ class SectorCardReader:
         self.sightings = {}
         self.views = {}
         self.pending = {}
+        self.outside = {}
         self.confirmed_id = None
         self.frame = self.current = self.hit = self.previous_card = self.previous_root = None
         self.nearby = ()
@@ -68,6 +69,7 @@ class SectorCardReader:
         self._release()
         self.confirmed_id = None
         self.pending.clear()
+        self.outside.clear()
 
     def observe(self, frame):
         """Track first pixels per fixed camera even while another view is reading a card."""
@@ -85,10 +87,18 @@ class SectorCardReader:
         self.views[name] = layout, sightings
         self.pending.pop(name, None)
         if not frame.hits:
+            self.outside.pop(name, None)
             return sightings
         image = decode_image(frame.snapshot.png)
+        outside = set()
         for hit in frame.hits:
             position = hit.x, hit.y
+            # Use the same conservative guard as the city overview. Keep
+            # uncertain points for ID checks and subsequent boundary refinement.
+            if self.source.overview_filter is not None and not self.source.overview_filter(
+                    self.source.overview_focus_hint(frame.snapshot, hit.x, hit.y)):
+                outside.add(position)
+                continue
             fingerprint = self.source.overview_fingerprint(hit, frame.hits, image, allow_close=True)
             if fingerprint is None:
                 continue
@@ -102,6 +112,10 @@ class SectorCardReader:
                 saved = _Sighting(fingerprint, frame.batch[0], frame.snapshot.observed_at,
                                   attempted_at=saved.attempted_at)
             sightings[position] = saved
+        if outside and self.outside.get(name) != (frame.batch[0], outside):
+            LOG.info("sector_%s_skip_outside_city batch=%s positions=%s", name, frame.batch[0],
+                     ",".join(f"{x}:{y}" for x, y in sorted(outside)))
+        self.outside[name] = frame.batch[0], outside
         # Bound the waiting list to the newest frame from each camera. Never
         # reuse a pending frame after a click or across a layer change.
         if sightings:
@@ -301,6 +315,10 @@ class SectorCardReader:
             return "failed"
         self.adapter.perform_action(page, close.click, timeout=_remaining_ms(deadline))
         self.adapter.check_access(page)
+        LOG.info("sector_%s_close trfev=%s since_click_s=%.2f", self.frame.snapshot.camera["sector_name"],
+                 self.confirmed_id, time.monotonic() - self.sightings[(self.hit.x, self.hit.y)].attempted_at)
+        if not trfev_from_url(page.url) and not page.locator(BALLOON).count():
+            return "done"
         self.phase = "closing"
         self.expires = time.monotonic() + self.source.card_timeout_ms / 1000
         return "waiting"

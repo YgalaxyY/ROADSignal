@@ -1463,6 +1463,7 @@ class YandexMapsSource:
                       (coords["latitude"], coords["longitude"])) > OVERVIEW_CITY_MARGIN_M:
             return None
         if self.overview_filter is not None and not self.overview_filter(Coordinates(**coords)):
+            LOG.info("sector_%s_card_outside_city trfev=%s", name, reply["trfev"])
             return None
         box = snapshot.camera["capture_box_css"]
         offset = math.hypot(hit.x - box["width"] / 2, hit.y - box["height"] / 2)
@@ -2508,7 +2509,12 @@ class YandexMapsSource:
             )
             # A shared action can become ready while capturing or detecting pixels.
             if self.service_before_capture is not None:
-                self.service_before_capture(first_read_waiting=unread_candidate)
+                # Only change the order. The city still has to read every ID,
+                # including a new card that happens to be at an old pixel.
+                known_startup = bool(startup_positions and selected and not hidden and not changed_positions
+                                     and all((hit.x, hit.y) in startup_positions for hit in selected))
+                self.service_before_capture(first_read_waiting=unread_candidate and not known_startup,
+                                            known_startup=known_startup)
             now = time.monotonic()
             ready = self.controller.adapter.action_ready(now)
             first_delivery_priority = self.first_delivery_navigation_priority(now) if ready else None
