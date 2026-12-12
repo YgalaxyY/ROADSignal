@@ -143,6 +143,30 @@ def format_delay(timing):
     return f"{timing['card_delay_min_s']}–{timing['card_delay_max_s']} с"
 
 
+def view_lines(event, day):
+    """Compare only observations attributed to this ID, never nearby pixels."""
+    views = event.get("first_by_view") or {}
+    city = parse_time((views.get("city") or {}).get("candidate_at"))
+    for name, label in (("city", "город"), ("center", "центр"), ("west", "запад"),
+                        ("east", "восток"), ("north", "север"), ("detail", "крупный план")):
+        reading = views.get(name)
+        if not reading:
+            continue
+        candidate = parse_time(reading.get("candidate_at"))
+        frame = candidate or parse_time(reading.get("frame_at"))
+        checked = parse_time(reading.get("confirmed_at"))
+        kind = "первый кадр с отметкой" if candidate else "кадр чтения"
+        line = f"  {label} · {kind} {format_time(frame, day)} · подтверждение ID {format_time(checked, day)}"
+        if checked and frame and checked >= frame:
+            line += f" · до подтверждения {(checked - frame).total_seconds():.2f} с"
+        if name not in ("city", "detail") and candidate and city:
+            difference = (candidate - city).total_seconds()
+            direction = "раньше" if difference < 0 else "позже"
+            line += (f" · кадр на {abs(difference):.2f} с {direction} города"
+                     if abs(difference) >= 0.005 else " · кадр одновременно с городом")
+        yield line
+
+
 def event_report(events, deliveries, day):
     totals = Counter()
     publication_verdicts, api_verdicts = Counter(), Counter()
@@ -208,15 +232,7 @@ def event_report(events, deliveries, day):
                      f"обычных {normal['sent']}/{assigned_count} · первая{label_suffix} {begin} · "
                      f"последняя{label_suffix} {end} · "
                      f"{delay} · пороги для первой публикации · {thresholds}{api}{note}")
-        views = event.get("first_by_view") or {}
-        if views:
-            for name, label in (("city", "город"), ("center", "центр"), ("west", "запад"),
-                                ("east", "восток"), ("north", "север"), ("detail", "крупный план")):
-                reading = views.get(name)
-                if reading:
-                    pixel = format_time(parse_time(reading.get("candidate_at") or reading.get("frame_at")), day)
-                    checked = format_time(parse_time(reading.get("confirmed_at")), day)
-                    lines.append(f"  {label} · первый кадр с отметкой {pixel} · подтверждение ID {checked}")
+        lines.extend(view_lines(event, day))
     return totals, publication_verdicts, api_verdicts, lines
 
 
@@ -319,6 +335,7 @@ def main(argv=None):
     print("От минуты карточки до локального ответа Bot API по обычным сообщениям")
     print_deadlines(api_verdicts)
     if lines:
+        print("Разница между кадрами сравнима по скорости только при одновременной работе обоих окон.")
         print("\n".join(lines))
     print("\nПолный обзор карты")
     print("\n".join(coverage))
