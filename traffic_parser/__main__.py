@@ -189,6 +189,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                                          reference_path=state_path if save_sector_reference else None,
                                          first_delivery_pending=first_delivery_pending)
             cleanup.callback(detail_jobs.close)
+            if detail_jobs.sector is not None:
+                cleanup.callback(detail_jobs.sector.close_archives)
             source.background_before_city = detail_jobs.background_before_city
             cleanup.callback(setattr, source, "background_before_city", None)
             if sector_profile is not None or sector_needs_location is not None:
@@ -332,7 +334,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                     def after_sector_card(event):
                         active = state.active_event(identifier)
                         if active is not None and fast_overview_preview(active):
-                            if prior is not None and not fast_overview_preview(prior):
+                            if prior is not None and (not fast_overview_preview(prior) or (
+                                    first_delivery_pending is not None and first_delivery_pending(identifier) is True)):
                                 publish_confirmed(active)
                             state.queue_detail_preview(identifier)
                         elif sector_needs_location is not None and sector_needs_location(event):

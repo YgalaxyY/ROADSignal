@@ -210,7 +210,8 @@ def event_report(events, deliveries, day):
                      f"{delay} · пороги для первой публикации · {thresholds}{api}{note}")
         views = event.get("first_by_view") or {}
         if views:
-            for name, label in (("city", "город"), ("north", "север"), ("detail", "крупный план")):
+            for name, label in (("city", "город"), ("center", "центр"), ("west", "запад"),
+                                ("east", "восток"), ("north", "север"), ("detail", "крупный план")):
                 reading = views.get(name)
                 if reading:
                     pixel = format_time(parse_time(reading.get("candidate_at") or reading.get("frame_at")), day)

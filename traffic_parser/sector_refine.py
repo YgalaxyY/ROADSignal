@@ -13,7 +13,8 @@ from .geo import distance_m, verified_overview_location
 from .history import MAX_DETAIL_ATTEMPTS, same_covered_area
 from .live_profile import Camera, is_krasnodar_traffic_page
 from .yandex import (
-    DETAIL_PROJECTION_MARGIN_M, ROAD_EVENT_MAX_AGE, ROAD_EVENT_REFRESH_SECONDS, camera_from_url, matches_camera,
+    DETAIL_PROJECTION_MARGIN_M, ROAD_EVENT_MAX_AGE, ROAD_EVENT_REFRESH_SECONDS, SECTOR_ZOOMS,
+    camera_from_url, matches_camera,
 )
 
 
@@ -94,7 +95,8 @@ class SectorRefinement:
     def _supported_view(self, event, *, restoring=False):
         observation = event.get("map_observation") or {}
         if observation.get("sector") is not None or observation.get("detail_only"):
-            return observation.get("sector") == "north" and observation.get("zoom") == 15
+            zoom = SECTOR_ZOOMS.get(observation.get("sector"))
+            return zoom is not None and observation.get("zoom") == zoom
         area = event.get("area_id")
         area_now = getattr(self.source, "area_id", None)
         if self.source.profile.overview is None or not area or not same_covered_area(area, area_now):

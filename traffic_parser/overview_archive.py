@@ -1,4 +1,4 @@
-"""Keep a bounded local record of full LIVE city frames for visual comparisons."""
+"""Keep a bounded local record of full LIVE city or sector frames for comparisons."""
 
 import json
 import logging
@@ -17,6 +17,7 @@ LOG = logging.getLogger(__name__)
 CONTROL_INTERVAL_SECONDS = 60
 MAX_FILES = 512
 MAX_BYTES = 256 * 1024 * 1024
+MAX_SECTOR_BYTES = 64 * 1024 * 1024
 MAX_PNG_BYTES = 8 * 1024 * 1024
 
 
@@ -28,9 +29,17 @@ class CityFrame:
 
 
 class CityOverviewArchive:
-    def __init__(self, parser_path):
+    def __init__(self, parser_path, sector=None):
+        if sector is not None and sector not in ("center", "west", "east", "north"):
+            raise ValueError("Неизвестный участок для архива кадров.")
         parser_path = Path(parser_path)
         self.directory = parser_path.with_name(f"{parser_path.stem}-overview-frames")
+        if sector is not None:
+            self.directory /= sector
+        self.max_bytes = MAX_SECTOR_BYTES if sector else MAX_BYTES
+        self.zooms = (13, 15) if sector else (11, 12)
+        self.marker_log = f"sector_marker_positions sector={sector}" if sector else "city_marker_positions"
+        self.log_context = f" sector={sector}" if sector else ""
         self.previous = None
         self.last_queued_at = None
         self.skipped_enqueues = 0
@@ -39,7 +48,7 @@ class CityOverviewArchive:
         self.stopping = Event()
         self.files = None
         self.total_bytes = 0
-        self.writer = Thread(target=self._write_loop, name="city-overview-archive", daemon=True)
+        self.writer = Thread(target=self._write_loop, name=f"{sector or 'city'}-overview-archive", daemon=True)
         self.writer.start()
 
     def observe(self, snapshot, area_id, generation, layer, candidates, selected):
@@ -47,7 +56,7 @@ class CityOverviewArchive:
         if (not snapshot.png or not snapshot.observed_at or snapshot.captured_monotonic is None
                 or not snapshot.application_ready or snapshot.data_freshness != "confirmed"
                 or generation is None or not layer or layer.get("state") != "complete"
-                or camera.get("zoom") not in (11, 12) or not camera.get("overview_projection_verified")
+                or camera.get("zoom") not in self.zooms or not camera.get("overview_projection_verified")
                 or trfev_from_url(camera.get("url", ""))):
             return
         if len(snapshot.png) > MAX_PNG_BYTES:
@@ -83,8 +92,8 @@ class CityOverviewArchive:
         if (previous is None or "geometry" in changes or "candidates" in changes or selected):
             # The bounded PNG archive rotates quickly on busy days. Retain the
             # observed pixel changes in the normal log, without inferring identity.
-            LOG.info("city_marker_positions frame=%s layer=%s zoom=%s visible=%s selected=%s",
-                     snapshot.observed_at, generation.isoformat(), camera["zoom"],
+            LOG.info("%s frame=%s layer=%s zoom=%s visible=%s selected=%s",
+                     self.marker_log, snapshot.observed_at, generation.isoformat(), camera["zoom"],
                      ",".join(f"{x}:{y}" for x, y in frame.positions) or "-",
                      ",".join(f"{hit.x}:{hit.y}" for hit in selected) or "-")
         if changes:
@@ -109,10 +118,10 @@ class CityOverviewArchive:
         self.stopping.set()
         self.writer.join(timeout=2)
         if self.writer.is_alive():
-            LOG.warning("city_frame_archive_shutdown_pending queued_batches=%d", self.queue.qsize())
+            LOG.warning("city_frame_archive_shutdown_pending%s queued_batches=%d", self.log_context, self.queue.qsize())
         if self.skipped_enqueues or self.oversized_frames:
-            LOG.warning("city_frame_archive_skipped queue_full=%d oversized=%d",
-                        self.skipped_enqueues, self.oversized_frames)
+            LOG.warning("city_frame_archive_skipped%s queue_full=%d oversized=%d",
+                        self.log_context, self.skipped_enqueues, self.oversized_frames)
 
     def _write_loop(self):
         write_errors = skipped_enqueues = oversized_frames = 0
@@ -124,7 +133,8 @@ class CityOverviewArchive:
             skipped_enqueues += skipped
             oversized_frames += oversized
             if skipped or oversized:
-                LOG.warning("city_frame_archive_skipped queue_full=%d oversized=%d", skipped, oversized)
+                LOG.warning("city_frame_archive_skipped%s queue_full=%d oversized=%d",
+                            self.log_context, skipped, oversized)
             for frame, reasons in batch:
                 try:
                     saved = self._save(frame, reasons, {
@@ -135,7 +145,7 @@ class CityOverviewArchive:
                 except (OSError, ValueError, TypeError) as error:
                     self.files = None
                     write_errors += 1
-                    LOG.warning("city_frame_archive_write_failed error=%s", type(error).__name__)
+                    LOG.warning("city_frame_archive_write_failed%s error=%s", self.log_context, type(error).__name__)
                 else:
                     if saved:
                         write_errors = skipped_enqueues = oversized_frames = 0
@@ -156,9 +166,9 @@ class CityOverviewArchive:
                 archive.writestr("frame.json", json.dumps({**frame.data, "saved_for": reasons, **counters},
                                                           ensure_ascii=False))
             size = partial.stat().st_size
-            if size > MAX_BYTES:
+            if size > self.max_bytes:
                 raise ValueError("Frame archive exceeds the storage limit.")
-            while self.files and (len(self.files) >= MAX_FILES or self.total_bytes + size > MAX_BYTES):
+            while self.files and (len(self.files) >= MAX_FILES or self.total_bytes + size > self.max_bytes):
                 oldest, old_size = self.files[0]
                 oldest.unlink(missing_ok=True)
                 self.files.popleft()

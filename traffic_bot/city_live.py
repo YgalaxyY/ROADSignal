@@ -61,7 +61,7 @@ def saved_restriction(database=DATABASE):
         return row is not None and row[0] is not None
 
 
-def worker_command(*, owner_only=False, overview_zoom=11, north_sector=False, stop_file=STOP_FILE):
+def worker_command(*, owner_only=False, overview_zoom=11, north_sector=False, sectors=None, stop_file=STOP_FILE):
     command = [
         sys.executable, "-m", "traffic_bot", "--quiet-first-pass",
         "--require-complete-live-alerts", "--live-profile", CITY_PROFILES[overview_zoom],
@@ -72,6 +72,8 @@ def worker_command(*, owner_only=False, overview_zoom=11, north_sector=False, st
         command.append("--owner-only")
     if north_sector:
         command.append("--north-sector")
+    if sectors:
+        command.extend(("--sectors", sectors))
     return command
 
 
@@ -92,12 +94,12 @@ def run_worker(command, stop_file=STOP_FILE):
                 stop_monitor(stop_file)
 
 
-def supervise(resume_live, *, owner_only=False, overview_zoom=11, north_sector=False, supervisor=CITY):
+def supervise(resume_live, *, owner_only=False, overview_zoom=11, north_sector=False, sectors=None, supervisor=CITY):
     stop_file = supervisor.stop_file
     stop_file.unlink(missing_ok=True)
     delay = START_DELAY
     command = worker_command(owner_only=owner_only, overview_zoom=overview_zoom, north_sector=north_sector,
-                             stop_file=stop_file)
+                             sectors=sectors, stop_file=stop_file)
     while not stop_file.exists():
         if not resume_live and saved_restriction(supervisor.database):
             LOG.info("Запуск Telegram при сохранённой паузе источника LIVE")
@@ -126,15 +128,19 @@ def main():
     mode.add_argument("--stop", action="store_true")
     parser.add_argument("--overview-zoom", type=int, choices=tuple(CITY_PROFILES), default=11,
                         help="масштаб городского обзора карты")
-    parser.add_argument("--north-sector", action="store_true",
-                        help="Одновременно наблюдать северный участок на z15 в том же браузере.")
+    views = parser.add_mutually_exclusive_group()
+    views.add_argument("--north-sector", action="store_true", help="Отдельный северный участок на z15.")
+    views.add_argument("--sectors", choices=("center", "districts"),
+                       help="С обзором z12 наблюдать центр z15 или центр и обе половины города z13.")
     audience = parser.add_mutually_exclusive_group()
     audience.add_argument("--owner-pilot-db", type=Path, metavar="PATH",
                           help="Использовать существующую отдельную базу пилота владельца.")
     audience.add_argument("--owner-only", action="store_true", help="Открыть бот только в чате владельца.")
     audience.add_argument("--subscribers", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.stop and (args.owner_only or args.subscribers or args.overview_zoom != 11 or args.north_sector):
+    if args.sectors and args.overview_zoom != 12:
+        parser.error("Для --sectors укажите --overview-zoom 12.")
+    if args.stop and (args.owner_only or args.subscribers or args.overview_zoom != 11 or args.north_sector or args.sectors):
         parser.error("Для остановки используйте --stop, а для отдельного пилота добавьте --owner-pilot-db PATH.")
     supervisor = CITY
     owner_only = args.owner_only or args.owner_pilot_db is not None
@@ -151,7 +157,7 @@ def main():
             parser.error("Для --owner-pilot-db нужна существующая база с единственным активным получателем-владельцем.")
     if args.check_config:
         return subprocess.call([*worker_command(owner_only=owner_only, overview_zoom=args.overview_zoom,
-                                                north_sector=args.north_sector,
+                                                north_sector=args.north_sector, sectors=args.sectors,
                                                 stop_file=supervisor.stop_file),
                                 "--check-config"])
 
@@ -167,7 +173,7 @@ def main():
         with polling_lock(supervisor.instance):
             LOG.info("Аудитория LIVE · %s", "чат владельца" if owner_only else "активные получатели")
             return supervise(args.resume_live, owner_only=owner_only, overview_zoom=args.overview_zoom,
-                             north_sector=args.north_sector, supervisor=supervisor)
+                             north_sector=args.north_sector, sectors=args.sectors, supervisor=supervisor)
     except PollingInUse:
         LOG.info("Этот экземпляр монитора LIVE уже запущен")
         return ManagedLiveExit.IN_USE

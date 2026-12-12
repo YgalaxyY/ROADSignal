@@ -32,7 +32,7 @@ class SectorCardReader:
         self.source = source
         self.adapter = source.controller.adapter
         self.sightings = {}
-        self.layout = None
+        self.views = {}
         self.confirmed_id = None
         self.frame = self.current = self.hit = self.previous_card = self.previous_root = None
         self.nearby = ()
@@ -47,6 +47,10 @@ class SectorCardReader:
     def awaiting_click(self):
         return self.phase == "click"
 
+    @property
+    def unread(self):
+        return self.awaiting_click and self.sightings[(self.hit.x, self.hit.y)].attempted_at == -math.inf
+
     def _release(self):
         if self.previous_root is not None:
             with suppress(PlaywrightError):
@@ -59,18 +63,18 @@ class SectorCardReader:
         self._release()
         self.confirmed_id = None
 
-    def offer(self, frame, frame_is_current):
-        if (self.busy or frame.snapshot.data_freshness != "confirmed"
-                or self.source.on_sector_card is None or self.source.detail_detector is None):
-            return False
+    def observe(self, frame):
+        """Track first pixels per fixed camera even while another view is reading a card."""
         camera = frame.snapshot.camera
+        name = camera["sector_name"]
         layout = (frame.snapshot.view, camera["capture_box_css"], camera["device_pixel_ratio"])
-        if self.layout != layout:
-            self.sightings.clear()
-            self.layout = layout
-        previous, self.sightings = self.sightings, {}
+        old_layout, previous = self.views.get(name, (None, {}))
+        if old_layout != layout:
+            previous = {}
+        sightings = {}
+        self.views[name] = layout, sightings
         if not frame.hits:
-            return False
+            return sightings
         image = decode_image(frame.snapshot.png)
         for hit in frame.hits:
             position = hit.x, hit.y
@@ -79,11 +83,21 @@ class SectorCardReader:
                 continue
             saved = previous.get(position)
             same = saved is not None and self.source.overview_marker_matches(saved.fingerprint, fingerprint)
-            if not same or saved.version != frame.batch[0]:
-                # The same symbol can acquire a different ID when the map publishes a new layer.
+            if not same:
+                saved = _Sighting(fingerprint, frame.batch[0], frame.snapshot.observed_at)
+            elif saved.version != frame.batch[0]:
+                # Never attribute a prior layer's ID to these pixels. Retain the click
+                # cooldown for ordering only, not for presence or publication.
                 saved = _Sighting(fingerprint, frame.batch[0], frame.snapshot.observed_at,
-                                  attempted_at=saved.attempted_at if saved else -math.inf)
-            self.sightings[position] = saved
+                                  checked=saved.checked, attempted_at=saved.attempted_at)
+            sightings[position] = saved
+        return sightings
+
+    def offer(self, frame, frame_is_current):
+        if (self.busy or frame.snapshot.data_freshness != "confirmed"
+                or self.source.on_sector_card is None or self.source.detail_detector is None):
+            return False
+        self.sightings = self.observe(frame)
         self.frame, self.current = frame, frame_is_current
         if self._select():
             return True
@@ -123,7 +137,9 @@ class SectorCardReader:
         if budget_ms <= 0:
             return "waiting"
         clean_before_click = self.awaiting_click and self.previous_card is None and not frame.page.is_closed()
-        if ((stop_event is not None and stop_event.is_set()) or frame.page is not self.adapter.sector_page
+        name = frame.snapshot.camera["sector_name"]
+        slot = "sector" if name == "north" else name
+        if ((stop_event is not None and stop_event.is_set()) or frame.page is not getattr(self.adapter, f"{slot}_page")
                 or frame.page.is_closed() or not self.current(frame) or time.monotonic() >= self.expires):
             self._release()
             return "rescan" if clean_before_click else "failed"
@@ -222,8 +238,8 @@ class SectorCardReader:
                                                     anchor=(geo["anchorX"], geo["anchorY"]))
         first.checked = True
         self.confirmed_id = identifier
-        LOG.info("sector_north_card_confirmed trfev=%s registered=%s first_candidate_at=%s batch=%s",
-                 identifier, registered, first.first_at, frame.batch[0])
+        LOG.info("sector_%s_card_confirmed trfev=%s registered=%s first_candidate_at=%s batch=%s position=%d:%d",
+                 frame.snapshot.camera["sector_name"], identifier, registered, first.first_at, frame.batch[0], hit.x, hit.y)
         if self.previous_root is not None:
             self.previous_root.dispose()
             self.previous_root = None

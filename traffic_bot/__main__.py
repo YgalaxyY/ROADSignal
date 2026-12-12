@@ -104,7 +104,9 @@ def main():
     mode.add_argument("--check-config", action="store_true", help="Проверить локальные настройки без подключения к Telegram.")
     parser.add_argument("--live-profile", type=Path, help="Запустить мониторинг Яндекс Карт вместе с ботом.")
     parser.add_argument("--live-boundary", type=Path, help="Ограничить отправку ДТП полигоном города GeoJSON.")
-    parser.add_argument("--north-sector", action="store_true", help="Добавить проверенный северный вид z15.")
+    views = parser.add_mutually_exclusive_group()
+    views.add_argument("--north-sector", action="store_true", help="Добавить проверенный северный вид z15.")
+    views.add_argument("--sectors", choices=("center", "districts"), help="Центр или центр и два сектора города.")
     parser.add_argument("--resume-live", action="store_true", help="Возобновить чтение после сохранённой паузы.")
     parser.add_argument("--channel", choices=("chrome", "msedge", "chromium"))
     parser.add_argument("--headed", action="store_true", help="Запустить браузер LIVE с видимым окном.")
@@ -125,9 +127,9 @@ def main():
         parser.error("Укажите --publication-config для однократного чтения RSS.")
     if args.live_profile and args.identify:
         parser.error("--identify предназначен для настройки Telegram.")
-    if args.north_sector and not (args.managed_stop_file and args.live_profile and args.live_boundary
-                                  and args.require_complete_live_alerts):
-        parser.error("--north-sector требует управляемого городского запуска с границей Краснодара.")
+    if (args.north_sector or args.sectors) and not (args.managed_stop_file and args.live_profile
+                                                  and args.live_boundary and args.require_complete_live_alerts):
+        parser.error("Участки требуют управляемого городского запуска с границей Краснодара.")
     if args.managed_stop_file is not None and (not args.live_profile or args.single_event_pilot or args.cycles is not None):
         parser.error("Управляемый запуск предназначен для непрерывного LIVE-мониторинга.")
     if args.single_event_pilot:
@@ -189,6 +191,9 @@ def main():
                     raise ValueError("Укажите подготовленную базу LIVE в TELEGRAM_DB_PATH.")
                 check_owner_database(db_path, admin_id, allow_other_recipients=managed_live)
             profile = LiveProfile.load(args.live_profile)
+            if args.sectors:
+                from traffic_parser.sector_plan import sector_profiles
+                sector_profile = sector_profiles(profile, args.sectors)
             if args.north_sector:
                 sector_profile = LiveProfile.load(Path("traffic_parser/yandex-live.krasnodar-north.toml"))
                 city, sector = profile.overview, sector_profile.overview
@@ -232,7 +237,10 @@ def main():
         except sqlite3.Error:
             parser.error("Не удалось прочитать существующую базу получателей LIVE.")
     if args.check_config:
-        if sector_profile is not None:
+        if args.sectors:
+            for name, view in sector_profile.items():
+                print(f"{name} · z{view.camera.zoom} · {view.overview} · {view.overview_viewport}")
+        elif sector_profile is not None:
             print("Включён дополнительный обзор у 3-й Трудовой, масштаб 15.")
         if publications is not None:
             print(f"Дополнительные источники: RSS {len(feeds)}, Telegram {len(channels)}. Сетевых запросов не было.")

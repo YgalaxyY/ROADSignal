@@ -1,4 +1,4 @@
-"""Keep the verified northern Krasnodar view warm in the shared map browser."""
+"""Observe fixed Krasnodar sectors in the shared map browser."""
 
 import logging
 import math
@@ -18,15 +18,15 @@ from experiments.traffic_canvas.probe import decode_image, trfev_from_url
 from .browser import ViewSnapshot
 from .detail_preview import BackgroundMapPage, matches_css_box, matches_dpr
 from .live_profile import REGIONAL_MAP_HOST, is_krasnodar_traffic_page
+from .overview_archive import CityOverviewArchive
 from .road_event_tiles import tiles_covering
+from .sector_plan import LOCAL_VIEWPORT, SIDEBAR_WIDTH_CSS
 from .yandex import (GRID_EDGE_X_CSS, GRID_EDGE_Y_CSS, ROAD_EVENT_MAX_AGE,
-                     ROAD_EVENT_REFRESH_SECONDS, ROAD_EVENT_RENDER_SETTLE_SECONDS, camera_from_url, matches_camera)
+                     ROAD_EVENT_REFRESH_SECONDS, ROAD_EVENT_RENDER_SETTLE_SECONDS, SECTOR_ZOOMS,
+                     camera_from_url, matches_camera)
 
 
 LOG = logging.getLogger(__name__)
-VIEWPORT = {"width": 1280, "height": 900}
-MAP_SIZE = (860, 900)
-MAP_BOX = {"x": VIEWPORT["width"] - MAP_SIZE[0], "y": 0, "width": MAP_SIZE[0], "height": MAP_SIZE[1]}
 VERIFIED_CENTER = (45.1345, 39.0)
 DETECTION_PAD_CSS = 32
 READY_SECONDS = 35
@@ -67,18 +67,25 @@ class SectorFrame:
 
 
 class SectorWatch:
-    def __init__(self, source, profile):
-        if (profile.camera.zoom != 15 or profile.overview is None
-                or (profile.camera.latitude, profile.camera.longitude) != VERIFIED_CENTER
+    def __init__(self, source, profile, name="north", reference_path=None):
+        if (profile.camera.zoom != SECTOR_ZOOMS.get(name) or profile.overview is None
+                or (name == "north" and (profile.camera.latitude, profile.camera.longitude) != VERIFIED_CENTER)
                 or urlsplit(profile.url).hostname != REGIONAL_MAP_HOST
-                or profile.map_selector != source.profile.map_selector):
-            raise ValueError("Северный сектор требует проверенный профиль карты z15.")
+                or profile.map_selector != source.profile.map_selector or profile.url != source.profile.url
+                or profile.min_interval_ms != source.profile.min_interval_ms):
+            raise ValueError("Нужен проверенный профиль участка карты.")
         self.source = source
         self.profile = profile
-        self.background = BackgroundMapPage(source.controller, slot="sector")
+        self.name = name
+        self.slot = "sector" if name == "north" else name
+        self.background = BackgroundMapPage(source.controller, slot=self.slot, separate_window=True)
         self.adapter = self.background.adapter
+        width, height = profile.overview_viewport or LOCAL_VIEWPORT
+        self.viewport = {"width": width, "height": height}
+        self.box = {"x": SIDEBAR_WIDTH_CSS, "y": 0, "width": width - SIDEBAR_WIDTH_CSS, "height": height}
         self.detector = profile.overview_detector_config.detector([decode_image(profile.template.read_bytes())])
-        self.required = tiles_covering(profile.overview, 15)
+        self.required = tiles_covering(profile.overview, int(profile.camera.zoom))
+        self.scale = 2 ** (profile.camera.zoom - 15)
         self.center = project(profile.camera.longitude, profile.camera.latitude)
         bounds = profile.overview
         left, top = project(bounds.west, bounds.north)
@@ -99,6 +106,7 @@ class SectorWatch:
         self.longest_gap = 0.0
         self.last_wait_log = None
         self.window_issue = None
+        self.archive = CityOverviewArchive(reference_path, sector=name) if reference_path else None
 
     def close(self):
         self.background.close()
@@ -121,7 +129,7 @@ class SectorWatch:
         return None
 
     def _retry(self, reason):
-        LOG.info("sector_north_unavailable reason=%s retry_s=%d", reason, self.retry_seconds)
+        LOG.info("sector_%s_unavailable reason=%s retry_s=%d", self.name, reason, self.retry_seconds)
         self.close()
         self.next_at = monotonic() + self.retry_seconds
         self.retry_seconds = min(self.retry_seconds * 2, MAX_RETRY_SECONDS)
@@ -192,7 +200,7 @@ class SectorWatch:
             reason = reason if geometry is not None else self.window_issue
             if self.last_wait_log is None or now - self.last_wait_log >= HEARTBEAT_SECONDS:
                 age = (datetime.now(timezone.utc) - generation).total_seconds() if generation else None
-                LOG.info("sector_north_wait reason=%s version=%s age_s=%s", reason, self.version, age)
+                LOG.info("sector_%s_wait reason=%s version=%s age_s=%s", self.name, reason, self.version, age)
                 self.last_wait_log = now
             if reason == "stale_version":
                 self._request_refresh(page, generation, reason, now, allow_action, stop_event)
@@ -214,8 +222,8 @@ class SectorWatch:
     def _request_refresh(self, page, generation, reason, now, allow_action, stop_event):
         if self.refresh_requested_at is None:
             self.refresh_requested_at = now
-            LOG.info("sector_north_refresh_requested reason=%s version=%s city_version=%s",
-                     reason, generation, self.latest_city_generation)
+            LOG.info("sector_%s_refresh_requested reason=%s version=%s city_version=%s",
+                     self.name, reason, generation, self.latest_city_generation)
         if not (allow_action and self.navigation_wait_since(now) is not None
                 and self.adapter.action_ready(monotonic())):
             return False
@@ -224,8 +232,8 @@ class SectorWatch:
         else:
             self.refresh_delay = ROAD_EVENT_REFRESH_SECONDS
         self.refresh_version = generation
-        LOG.info("sector_north_refresh reason=%s version=%s city_version=%s retry_not_before_s=%d",
-                 reason, generation, self.latest_city_generation, self.refresh_delay)
+        LOG.info("sector_%s_refresh reason=%s version=%s city_version=%s retry_not_before_s=%d",
+                 self.name, reason, generation, self.latest_city_generation, self.refresh_delay)
         self.unavailable_since = None
         self.refresh_requested_at = None
         self._navigate(page, stop_event, reload=True)
@@ -234,13 +242,13 @@ class SectorWatch:
     def _navigate(self, page, stop_event, *, reload=False):
         camera = self.profile.camera
         query = urlencode({"ll": f"{camera.longitude:.8f},{camera.latitude:.8f}", "z": int(camera.zoom)})
-        if page.viewport_size != VIEWPORT:
-            page.set_viewport_size(VIEWPORT)
+        if page.viewport_size != self.viewport:
+            page.set_viewport_size(self.viewport)
         if stop_event is not None and stop_event.is_set():
             self.close()
             return
         self.navigated_at = monotonic()
-        LOG.info("sector_north_navigate zoom=%s reload=%s", camera.zoom, reload)
+        LOG.info("sector_%s_navigate zoom=%s reload=%s", self.name, camera.zoom, reload)
         try:
             operation, args = (page.reload, ()) if reload else (page.goto, (f"{self.profile.url}?{query}",))
             response = self.adapter.perform_action(page, operation, *args,
@@ -278,28 +286,28 @@ class SectorWatch:
         if geometry is None or "issue" in geometry:
             self.window_issue = geometry["issue"] if geometry else "map_dom_missing"
             return None
-        if geometry["viewport"] != VIEWPORT or not matches_dpr(geometry["dpr"], 1):
+        if geometry["viewport"] != self.viewport or not matches_dpr(geometry["dpr"], 1):
             viewport = geometry["viewport"]
             self.window_issue = f"viewport_{viewport['width']}x{viewport['height']}_dpr_{geometry['dpr']}"
             return None
         box = geometry["box"]
-        if not matches_css_box(box, MAP_BOX):
+        if not matches_css_box(box, self.box):
             self.window_issue = f"map_{box['x']}_{box['y']}_{box['width']}x{box['height']}"
             return None
         # Chromium may report CSS pixel 1 as 1.000000015; capture the verified integral rectangle.
-        geometry["box"] = box = MAP_BOX.copy()
+        geometry["box"] = box = self.box.copy()
         geometry["dpr"] = 1
         cx, cy = self.center
         left, top, right, bottom = self.projected_bounds
-        if (max(cx - left, right - cx) > box["width"] / 2 - GRID_EDGE_X_CSS
-                or max(cy - top, bottom - cy) > box["height"] / 2 - GRID_EDGE_Y_CSS):
+        if (max(cx - left, right - cx) * self.scale > box["width"] / 2 - GRID_EDGE_X_CSS
+                or max(cy - top, bottom - cy) * self.scale > box["height"] / 2 - GRID_EDGE_Y_CSS):
             self.window_issue = "sector_outside_frame"
             return None
         self.window_issue = None
         return geometry
 
     def _batch(self):
-        coverage = self.adapter.sector_road_event_tiles.inspect(self.required)
+        coverage = getattr(self.adapter, f"{self.slot}_road_event_tiles").inspect(self.required)
         if (coverage.state != "complete" or coverage.version is None or coverage.revision is None
                 or coverage.finished_at is None):
             return None, None, coverage.state
@@ -317,23 +325,24 @@ class SectorWatch:
             return None
         captured_at = monotonic()
         observed_at = datetime.now(timezone.utc).isoformat()
-        png = page.screenshot(clip=geometry["box"], scale="css", timeout=IO_BUDGET_MS)
+        png = page.screenshot(clip=geometry["box"], scale="css", timeout=1200 if self.scale < 1 else IO_BUDGET_MS)
         if self._geometry() != geometry or self._batch()[0] != batch or trfev_from_url(page.url):
             return None
         if stop_event is not None and stop_event.is_set():
             return None
         image = decode_image(png)
-        width, height = MAP_SIZE
+        width, height = self.box["width"], self.box["height"]
         if image.shape != (height, width):
-            raise ValueError("Размер кадра северного сектора отличается от проверенного окна.")
-        origin_x, origin_y = self.center[0] - width / 2, self.center[1] - height / 2
-        area_left, area_top, area_right, area_bottom = self.projected_bounds
+            raise ValueError("Размер кадра участка отличается от проверенного окна.")
+        origin_x, origin_y = self.center[0] * self.scale - width / 2, self.center[1] * self.scale - height / 2
+        area_left, area_top, area_right, area_bottom = (v * self.scale for v in self.projected_bounds)
         left = max(0, math.floor(area_left - origin_x) - DETECTION_PAD_CSS)
         top = max(0, math.floor(area_top - origin_y) - DETECTION_PAD_CSS)
         right = min(width, math.ceil(area_right - origin_x) + DETECTION_PAD_CSS)
         bottom = min(height, math.ceil(area_bottom - origin_y) + DETECTION_PAD_CSS)
         hits = tuple(replace(hit, x=hit.x + left, y=hit.y + top) for hit in self.detector(image[top:bottom, left:right])
-                     if self.profile.overview.contains(unproject(origin_x + hit.x + left, origin_y + hit.y + top)))
+                     if self.profile.overview.contains(unproject((origin_x + hit.x + left) / self.scale,
+                                                                 (origin_y + hit.y + top) / self.scale)))
         self.adapter.check_halted()
         if stop_event is not None and stop_event.is_set():
             return None
@@ -342,10 +351,14 @@ class SectorWatch:
                  "zoom": camera.zoom, "capture_box_css": geometry["box"], "viewport": geometry["viewport"],
                  "device_pixel_ratio": geometry["dpr"], "flat": geometry["flat"], "layer_enabled": True,
                  "application_ready": True, "overview_projection_verified": True,
-                 "sector_bounds": asdict(self.profile.overview)}
+                 "sector_bounds": asdict(self.profile.overview), "sector_name": self.name}
         snapshot = ViewSnapshot(True, state, camera, png, observed_at=observed_at, source_state="ready",
                                 application_ready=True, data_freshness="confirmed", captured_monotonic=captured_at)
-        self.source.note_sector_generation(generation)
+        self.source.note_sector_generation(generation, self.name)
+        if self.archive:
+            layer = {"state": "complete", "version": batch[0], "transport_revision": max(batch[1]),
+                     "loaded": len(self.required), "required": len(self.required), "pending": 0, "failed": 0}
+            self.archive.observe(snapshot, self.name, generation, layer, hits, ())
         age = (datetime.fromisoformat(observed_at) - generation).total_seconds()
         self._record_frame(captured_at, batch, len(hits), age)
         return SectorFrame(page, region, snapshot, batch, hits)
@@ -360,8 +373,9 @@ class SectorWatch:
         if (self.last_log_at is not None and batch == self.last_log_batch
                 and captured_at - self.last_log_at < HEARTBEAT_SECONDS):
             return
-        LOG.info("sector_north_frame frames=%d delta_frames=%d zoom=15 tiles=%d version=%s revision=%d "
-                 "candidates=%d age_s=%.3f gap_s=%s max_gap_s=%.3f", self.frames, self.frames - self.last_log_frames,
+        LOG.info("sector_%s_frame frames=%d delta_frames=%d zoom=%g tiles=%d version=%s revision=%d "
+                 "candidates=%d age_s=%.3f gap_s=%s max_gap_s=%.3f",
+                 self.name, self.frames, self.frames - self.last_log_frames, self.profile.camera.zoom,
                  len(self.required), batch[0], max(batch[1]), count,
                  age, f"{gap:.3f}" if gap is not None else "first", self.longest_gap)
         self.last_log_at, self.last_log_batch, self.last_log_frames = captured_at, batch, self.frames
@@ -377,3 +391,92 @@ class SectorWatch:
         except (PlaywrightError, ValueError):
             self.adapter.check_halted()
             return False
+
+
+class SectorGroup:
+    """Share one navigation turn across persistent windows and rotate passive captures."""
+
+    def __init__(self, source, profiles, reference_path):
+        if not isinstance(profiles, dict):
+            profiles = {"north": profiles}
+        self.views = {name: SectorWatch(source, profile, name, reference_path)
+                      for name, profile in profiles.items()}
+        self.source = source
+        self.next_navigation = 0.0
+
+    def _eligible(self):
+        # Expand only after a real, complete center frame has passed all checks.
+        center = self.views.get("center")
+        return (center,) if center and not center.frames else self.views.values()
+
+    def _target(self, now):
+        if now < self.next_navigation:
+            return None
+        pending = []
+        for view in self._eligible():
+            if view.started_at is None and now >= view.next_at:
+                view.started_at = now
+            since = view.navigation_wait_since(now)
+            if since is not None:
+                pending.append((view.navigated_at is not None, since, view))
+        return min(pending, key=lambda item: item[:2])[2] if pending else None
+
+    @property
+    def started_at(self):
+        target = self._target(monotonic())
+        return target.started_at if target else None
+
+    @property
+    def navigated_at(self):
+        target = self._target(monotonic())
+        return target.navigated_at if target else None
+
+    @property
+    def refresh_requested_at(self):
+        target = self._target(monotonic())
+        return target.refresh_requested_at if target else None
+
+    @property
+    def behind_city(self):
+        target = self._target(monotonic())
+        return bool(target and target.behind_city)
+
+    def navigation_wait_since(self, now):
+        target = self._target(now)
+        return target.navigation_wait_since(now) if target else None
+
+    def tick(self, *, allow_action, allow_frame, stop_event, refresh_only=False, except_page=None):
+        now = monotonic()
+        target = self._target(now) if allow_action else None
+        adapter = self.source.controller.adapter
+        if target and adapter.action_ready(now):
+            before = adapter.last_action
+            frame = target.tick(allow_action=True, allow_frame=allow_frame,
+                                stop_event=stop_event, refresh_only=refresh_only)
+            if adapter.last_action != before:
+                if len(self.views) > 1:
+                    # Preserve at least one turn for city work between sector loads.
+                    self.next_navigation = adapter.last_action + 2 * self.source.profile.min_interval_ms / 1000
+                return frame
+            if frame is not None:
+                return frame
+        if not allow_frame:
+            return None
+        due = [view for view in self._eligible() if view.background.page is not None
+               and view.background.page is not except_page and now >= view.next_at]
+        if not due:
+            return None
+        view = min(due, key=lambda item: item.next_at)
+        return view.tick(allow_action=False, allow_frame=True, stop_event=stop_event)
+
+    def frame_is_current(self, frame):
+        return self.views[frame.snapshot.camera["sector_name"]].frame_is_current(frame)
+
+    def close(self):
+        for view in self.views.values():
+            view.close()
+
+    def close_archives(self):
+        for view in self.views.values():
+            if view.archive:
+                view.archive.close()
