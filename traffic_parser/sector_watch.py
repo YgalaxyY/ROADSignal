@@ -21,7 +21,7 @@ from .live_profile import REGIONAL_MAP_HOST, is_krasnodar_traffic_page
 from .overview_archive import CityOverviewArchive
 from .road_event_tiles import tiles_covering
 from .sector_plan import LOCAL_VIEWPORT, SIDEBAR_WIDTH_CSS
-from .yandex import (GRID_EDGE_X_CSS, GRID_EDGE_Y_CSS, ROAD_EVENT_MAX_AGE,
+from .yandex import (GRID_EDGE_X_CSS, GRID_EDGE_Y_CSS, ROAD_EVENT_INCOMPLETE_GRACE_SECONDS, ROAD_EVENT_MAX_AGE,
                      ROAD_EVENT_REFRESH_SECONDS, ROAD_EVENT_RENDER_SETTLE_SECONDS, SECTOR_ZOOMS,
                      camera_from_url, matches_camera)
 
@@ -96,6 +96,7 @@ class SectorWatch:
         self.next_at = 0.0
         self.started_at = self.navigated_at = self.last_frame_at = None
         self.version = self.unavailable_since = None
+        self.partial_since = None
         self.latest_city_generation = None
         self.refresh_version = None
         self.refresh_delay = ROAD_EVENT_REFRESH_SECONDS
@@ -112,6 +113,7 @@ class SectorWatch:
     def close(self):
         self.background.close()
         self.started_at = self.navigated_at = self.unavailable_since = None
+        self.partial_since = None
         self.refresh_version = None
         self.refresh_delay = ROAD_EVENT_REFRESH_SECONDS
         self.refresh_requested_at = None
@@ -129,10 +131,12 @@ class SectorWatch:
             return self.refresh_requested_at
         return None
 
-    def _retry(self, reason):
-        LOG.info("sector_%s_unavailable reason=%s retry_s=%d", self.name, reason, self.retry_seconds)
+    def _retry(self, reason, *, waited=0.0):
+        delay = max(0.0, self.retry_seconds - waited)
+        LOG.info("sector_%s_unavailable reason=%s retry_s=%.2f backoff_s=%d",
+                 self.name, reason, delay, self.retry_seconds)
         self.close()
-        self.next_at = monotonic() + self.retry_seconds
+        self.next_at = monotonic() + delay
         self.retry_seconds = min(self.retry_seconds * 2, MAX_RETRY_SECONDS)
 
     @property
@@ -196,15 +200,27 @@ class SectorWatch:
         self.next_at = now + self.interval
         geometry = self._geometry()
         batch, generation, reason = self._batch()
+        if geometry is None or reason != "partial":
+            self.partial_since = None
         if geometry is None or batch is None:
             self.unavailable_since = self.unavailable_since or now
             reason = reason if geometry is not None else self.window_issue
             if self.last_wait_log is None or now - self.last_wait_log >= HEARTBEAT_SECONDS:
                 age = (datetime.now(timezone.utc) - generation).total_seconds() if generation else None
-                LOG.info("sector_%s_wait reason=%s version=%s age_s=%s", self.name, reason, self.version, age)
+                coverage = getattr(self.adapter, f"{self.slot}_road_event_tiles").inspect(self.required)
+                LOG.info("sector_%s_wait reason=%s version=%s age_s=%s tiles=%d/%d pending=%d failed=%d",
+                         self.name, reason, self.version, age, coverage.loaded, coverage.required,
+                         coverage.pending, coverage.failed)
                 self.last_wait_log = now
             if reason == "stale_version":
                 self._request_refresh(page, generation, reason, now, allow_action, stop_event)
+            elif reason == "partial":
+                # Count the incomplete-layer grace toward the retry delay. A
+                # healthy page can still finish painting while we wait. The
+                # group and adapter enforce their normal navigation intervals.
+                self.partial_since = self.partial_since or now
+                if now - self.partial_since >= ROAD_EVENT_INCOMPLETE_GRACE_SECONDS:
+                    self._retry(reason, waited=now - self.navigated_at)
             elif now - self.unavailable_since >= READY_SECONDS:
                 self._retry(reason)
             return None
@@ -249,6 +265,8 @@ class SectorWatch:
             self.close()
             return
         self.navigated_at = monotonic()
+        self.partial_since = None
+        self.last_wait_log = None
         LOG.info("sector_%s_navigate zoom=%s reload=%s", self.name, camera.zoom, reload)
         try:
             operation, args = (page.reload, ()) if reload else (page.goto, (f"{self.profile.url}?{query}",))
