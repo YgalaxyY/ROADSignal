@@ -35,6 +35,7 @@ class _Job:
     resolved: bool = False
     prepared_view: dict | None = None
     attempted_view: dict | None = None
+    retry_z16: bool = False
 
     def target(self):
         if self.hint is not None:
@@ -291,7 +292,7 @@ class SectorRefinement:
             return job.attempts
 
         result = self.stepper.step(job.target(), allow_action=allow_action, allow_setup=True, allow_capture=True,
-                                   begin_attempt=begin_attempt, stop_event=stop_event)
+                                   begin_attempt=begin_attempt, stop_event=stop_event, retry_z16=job.retry_z16)
         if result.state == "waiting":
             if result.reason == "location_window_setup":
                 self._finish(job, result.reason)
@@ -310,6 +311,10 @@ class SectorRefinement:
             # A stale queue must not overwrite the result of a newer attempt.
             self.discard(identifier)
             return False
+        if result.reason in ("selected_marker_unverified_z17", "timeout:selected_marker_unverified") and job.hint:
+            # Use a remaining slot for a different scale around the confirmed
+            # card. This is only an aiming hint, never a delivery location.
+            job.retry_z16 = True
         location = result.location
         if result.state == "done" and location is not None:
             if location.method in ("map_center", "map_detail_vector"):
@@ -322,7 +327,12 @@ class SectorRefinement:
                     raise
                 LOG.info("sector_refinement_verified trfev=%s method=%s accuracy_m=%.1f accepted=%s",
                          identifier, location.method, location.accuracy_m, bool(accepted))
-                if accepted or self.stepper.target.camera.zoom >= 17 or job.attempts >= job.attempt_limit:
+                last_view = self.stepper.target.camera.zoom >= 17 or job.attempts >= job.attempt_limit
+                if not accepted and last_view and location.method == "map_detail_vector":
+                    # The 100 m circle may straddle the border. The stepper
+                    # can still check for a centered icon on the same page.
+                    return False
+                if accepted or last_view:
                     self._finish(job, "accepted" if accepted else "center_rejected",
                                  resolved=bool(accepted), terminal=True)
                     return bool(accepted)

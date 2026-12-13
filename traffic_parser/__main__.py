@@ -304,7 +304,15 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 if event.get("new") is True:
                     request_city_location(event)
 
+        def background_refinement():
+            return (sector_needs_location is not None and detail_jobs is not None
+                    and detail_jobs.refinement is not None and detail_jobs.on_sector_location is not None)
+
         def retry_details(identifier):
+            if background_refinement():
+                budget = state.refinement_budget(identifier)
+                if budget is not None and budget.status == "exhausted":
+                    return False
             return (state.can_retry_details(identifier, overview_sufficient=fast_overview_preview is not None)
                     and retry_pending_details(identifier))
 
@@ -321,6 +329,18 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             else:
                 sleep(delay)
 
+        def defer_enrichment():
+            if not paced_overview:
+                return False
+            # The dedicated window owns every attempt, including cooldown,
+            # exhaustion and recovery. A quiet queue must not let the old
+            # blocking zoom navigate the city page away from the next incident.
+            if background_refinement():
+                return True
+            return (source.deferred_candidates > 0 or source.overview_recheck_due(time.monotonic())
+                    or source.parked_overview_card is not None
+                    or (detail_jobs and detail_jobs.refinement and detail_jobs.refinement.due))
+
         processor = Processor(detect, state, publish, bounds, measure=timings.measure,
                               enrich_new=coverage_ready if retry_pending_details is not None else None,
                               retry_details=retry_details if retry_pending_details is not None else None,
@@ -328,10 +348,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                               on_confirmed=publish_confirmed if on_confirmed is not None else None,
                               enrichment_limit=1 if on_confirmed is not None else None,
                               fast_overview_preview=fast_overview_preview,
-                              defer_enrichment=lambda: (source.deferred_candidates > 0 or source.overview_recheck_due(time.monotonic())
-                                                        or source.parked_overview_card is not None
-                                                        or (detail_jobs and detail_jobs.refinement and detail_jobs.refinement.due))
-                              if paced_overview else False)
+                              defer_enrichment=defer_enrichment)
         if paced_overview and on_confirmed is not None:
             if (vector_alerts and source.tile_detection is not None and detail_jobs is not None
                     and source.overview_filter is not None and fast_overview_preview is not None):

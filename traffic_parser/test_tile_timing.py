@@ -59,6 +59,35 @@ class TileTimingTests(unittest.TestCase):
         tracker.reset()
         self.assertIsNone(proof(hit))
 
+    def test_close_up_checks_pixels_after_offering_same_vector_once_per_revision(self):
+        source = Mock()
+        stepper = DetailPreviewStepper(source, location_only=True)
+        camera = Camera(45.1, 38.98, 17)
+        stepper.target = SimpleNamespace(identifier="selected", card={}, coarse=False)
+        stepper._actual_camera = Mock(return_value=camera)
+        stepper._projection_matches = Mock(return_value=True)
+        stepper._fresh_tiles = Mock(return_value=1)
+        stepper.layer_probe = ("complete", 1, 1, "current")
+        proof = (Mock(), Mock(), Mock(), 1)
+        stepper._detail_vector = Mock(return_value=proof)
+        geometry = dict(width=1200, height=800, left=0, top=0, anchorX=600, anchorY=400,
+                        card={"address": None, "shown_time": None})
+        with (patch("traffic_parser.detail_preview.read_card_geometry", return_value=geometry),
+              patch("traffic_parser.detail_preview.capture_card_png", return_value=b"x") as ordinary,
+              patch("traffic_parser.detail_preview._capture_marker_clip", return_value=b"x") as unobscured,
+              patch("traffic_parser.detail_preview.decode_image"),
+              patch("traffic_parser.detail_preview._matched_hit", return_value=None)):
+            def sample():
+                return stepper._capture(time.monotonic() + 1, None, None)
+
+            self.assertIs(sample().location, proof[2])
+            self.assertEqual([sample().state for _ in range(3)], ["waiting"] * 3)
+            self.assertEqual(sample().reason, "selected_marker_unverified_z17")
+            self.assertEqual((ordinary.call_count, unobscured.call_count), (2, 2))
+            self.assertEqual(stepper._detail_vector.call_count, 1)
+            stepper._fresh_tiles.return_value = 2
+            self.assertIs(sample().location, proof[2])
+
     def setUp(self):
         profile = LiveProfile.load(Path(__file__).with_name("yandex-live.krasnodar-z12.toml"))
         self.tracker = RoadEventTiles()
@@ -120,7 +149,10 @@ class TileTimingTests(unittest.TestCase):
         state = ParserState(self.enterContext(event_store(":memory:")), None, "yandex_live")
         self.alerts.state = state
         self.alerts.accept = lambda _: False
-        self.transfer(self.key)
+        # Model an earlier callback explicitly. On Windows two reads can
+        # occupy one clock tick with different rounding to microseconds.
+        with patch("traffic_parser.road_event_tiles.time.time", return_value=time.time() - 1):
+            self.transfer(self.key)
         with patch("traffic_parser.vector_alerts.decode_events", return_value=[VectorAccident("id", 128, 128, None)]):
             self.alerts.receive(self.view)
             self.alerts.flush()

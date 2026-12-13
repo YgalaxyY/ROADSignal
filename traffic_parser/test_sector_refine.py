@@ -8,7 +8,7 @@ from unittest.mock import Mock
 from experiments.traffic_canvas.probe import Coordinates, Location
 from experiments.traffic_canvas.state import event_store
 
-from .detail_preview import DetailStep
+from .detail_preview import DetailStep, _target
 from .history import ParserState
 from .sector_refine import SectorRefinement
 from .yandex import SECTOR_ZOOMS
@@ -63,6 +63,35 @@ class BoundaryBudgetTests(unittest.TestCase):
         self.accept.return_value = True
         self.assertTrue(self.navigate(DetailStep("done", location=match), zoom=17))
         self.assertEqual(self.budget().status, "resolved")
+
+    def test_rejected_vector_leaves_same_page_for_more_precise_center(self):
+        self.assertTrue(self.queue.offer(self.event()))
+        match = Location(None, Coordinates(45.1, 38.98), "map_detail_vector", "approximate", 100)
+        self.assertFalse(self.navigate(DetailStep("done", location=match), zoom=17))
+        self.assertEqual(self.queue.active_id, "boundary")
+        self.queue.stepper.close.assert_not_called()
+        center = Location(None, match.coordinates, "map_center", "approximate", 30)
+        self.accept.return_value = True
+        self.queue.stepper.step.side_effect = None
+        self.queue.stepper.step.return_value = DetailStep("done", location=center)
+        self.assertTrue(self.queue.step(allow_action=False, on_location=self.accept))
+        self.assertEqual(self.budget().attempts, 1)
+        self.assertEqual(self.budget().status, "resolved")
+
+    def test_unverified_zoom_uses_remaining_slot_at_alternate_scale(self):
+        self.assertTrue(self.queue.offer(self.event()))
+        hint = Location(None, Coordinates(45.1, 38.98), "public_card_footprint", "approximate", 200)
+        self.navigate(DetailStep("done", location=hint))
+        self.navigate(DetailStep("failed", reason="selected_marker_unverified_z17"), zoom=17)
+        self.navigate()
+        call = self.queue.stepper.step.call_args
+        self.assertTrue(call.kwargs["retry_z16"])
+        target = _target(call.args[0], recenter=True, retry_z16=call.kwargs["retry_z16"])
+        self.assertEqual(target.camera.zoom, 16)
+        self.assertEqual(target.location, hint)
+        self.assertEqual(self.budget().attempts, 3)
+        self.assertEqual(self.budget().status, "exhausted")
+        self.accept.assert_not_called()
 
     def test_global_limit_survives_crash_restart_and_alternating_views(self):
         self.assertTrue(self.queue.offer(self.event()))

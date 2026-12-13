@@ -102,7 +102,7 @@ class _Target:
     card_read_at: str | None
 
 
-def _target(event, *, recenter=False):
+def _target(event, *, recenter=False, retry_z16=False):
     identifier = event["trfev"]
     source_url = event.get("event_url")
     if not identifier or not isinstance(source_url, str):
@@ -125,6 +125,8 @@ def _target(event, *, recenter=False):
     coarse = (location.method == "map_overview_projection" or location.accuracy == "unknown"
               or (location.accuracy_m is not None and location.accuracy_m > 100))
     zoom = 17 if not coarse or (recenter and location.method == "public_card_footprint") else 16
+    if recenter and retry_z16:
+        zoom = 16
     camera = Camera(point.latitude, point.longitude, zoom)
     url = parts._replace(query=urlencode({"ll": f"{point.longitude:.8f},{point.latitude:.8f}",
                                          "z": zoom, "trfev": identifier}), fragment="").geturl()
@@ -394,6 +396,8 @@ class DetailPreviewStepper(BackgroundMapPage):
         self.photo_timed_out = False
         self.pending_anchor = None
         self.obscured_anchor = None
+        self.offered_vector = None
+        self.missed_anchor = None
         self.passive_steps = 0
         self.last_wait = None
         self.probe = {}
@@ -431,10 +435,10 @@ class DetailPreviewStepper(BackgroundMapPage):
         self.last_wait = "navigation_slot"
         return True
 
-    def prepare(self, event):
+    def prepare(self, event, *, retry_z16=False):
         """Validate the exact public link without occupying a map slot or opening a window."""
         if self.target is None:
-            self.target = _target(event, recenter=self.location_only)
+            self.target = _target(event, recenter=self.location_only, retry_z16=retry_z16)
             self.started_at = time.monotonic()
             if self.source.snapshot is not None:
                 self.projection = self.source.snapshot.camera
@@ -689,7 +693,9 @@ class DetailPreviewStepper(BackgroundMapPage):
         projection = self._projection_matches(geometry)
         if self.location_only and not projection:
             return self._wait("projection_geometry")
-        if self.location_only:
+        # If the vector's uncertainty crosses the city boundary, allow an
+        # independent icon check on this same view, without re-offering it.
+        if self.location_only and self.offered_vector != (camera, revision):
             proof = self._detail_vector(geometry, camera, deadline)
             if proof is not None:
                 key, request, location, offset = proof
@@ -703,6 +709,7 @@ class DetailPreviewStepper(BackgroundMapPage):
                     return self._wait("detail_vector_changed")
                 LOG.info("detail_vector_verified trfev=%s zoom=%g anchor_offset_m=%.1f version=%s",
                          target.identifier, camera.zoom, offset, self.layer_probe[3])
+                self.offered_vector = (camera, revision)
                 return DetailStep("done", location=location)
         # The full photo already contains the marker crop. Capture it only
         # once, falling back to an address-only crop if a large shot stalls.
@@ -755,6 +762,14 @@ class DetailPreviewStepper(BackgroundMapPage):
         hit = _matched_hit(detector, decode_image(png), geometry, clip) if detector is not None else None
         if self.location_only:
             self.obscured_anchor = anchor if hit is None and not marker_only else None
+            if hit is not None:
+                self.missed_anchor = None
+            elif marker_only and camera.zoom == 17:
+                # Two stable pairs (ordinary and unobscured) at the same
+                # anchor failed. Release the window instead of polling for 20 s.
+                if self.missed_anchor == anchor:
+                    return DetailStep("failed", reason="selected_marker_unverified_z17")
+                self.missed_anchor = anchor
             if marker_only and hit is not None:
                 LOG.info("sector_refinement_marker_under_card trfev=%s zoom=%g position=%d:%d",
                          target.identifier, camera.zoom, hit.x, hit.y)
@@ -806,7 +821,7 @@ class DetailPreviewStepper(BackgroundMapPage):
         return DetailStep(state)
 
     def step(self, event, *, allow_action, begin_attempt, allow_setup=None, allow_capture=None, on_location=None,
-             budget_ms=MAX_STEP_MS, stop_event=None):
+             budget_ms=MAX_STEP_MS, stop_event=None, retry_z16=False):
         """Return waiting without consuming an action, or finish and release the detail page."""
         if self.neighbor_pending:
             self.close()
@@ -831,7 +846,7 @@ class DetailPreviewStepper(BackgroundMapPage):
             elif self.target is None:
                 if not allow_setup:
                     return self._wait("action_deferred")
-                result = (self._wait("navigation_slot") if self.prepare(event)
+                result = (self._wait("navigation_slot") if self.prepare(event, retry_z16=retry_z16)
                           else DetailStep("failed", reason="target_or_page"))
             elif event["trfev"] != self.target.identifier:
                 result = DetailStep("failed", reason="target_changed")
@@ -931,6 +946,8 @@ class DetailPreviewStepper(BackgroundMapPage):
         self.target, self.started_at, self.navigated_at = target, time.monotonic(), None
         self.pending_anchor = None
         self.obscured_anchor = None
+        self.offered_vector = None
+        self.missed_anchor = None
         return True
 
     def _expired(self):
