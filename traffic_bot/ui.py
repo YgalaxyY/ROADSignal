@@ -190,14 +190,17 @@ def paging(action, page, more):
     return [buttons] if buttons else []
 
 
-def admin_menu(sending):
-    return keyboard(
-        [button("📊 Состояние системы", "status")],
-        [button("👥 Получатели", "recipients"), button("🗂 Источники", "sources")],
+def admin_menu(sending, *, pending=0, owner_only=False):
+    rows = [[button("👥 Подписчики", "recipients"), button(f"📥 Заявки · {pending}", "recipients:pending:0")]]
+    if not owner_only:
+        rows.append([button("➕ Добавить по ID", "add")])
+    return keyboard(*rows,
+        [button("📊 Состояние", "status"), button("🗂 Источники", "sources")],
         [button("🚨 История ДТП", "history"), button("📈 Статистика", "stats")],
         [button("⚙️ Настройки", "settings"), button("🛠 Диагностика", "diagnostics")],
         [button("⏸ Приостановить рассылку", "pause") if sending
          else button("▶️ Возобновить рассылку", "resume")],
+        [button("↻ Обновить", "home")],
     )
 
 

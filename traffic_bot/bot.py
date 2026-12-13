@@ -2,21 +2,24 @@
 
 import asyncio
 import logging
+import secrets
 import sqlite3
+import time
+from dataclasses import dataclass, field
 from functools import partial
 
 from telegram import LinkPreviewOptions, Update
 from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, TelegramError
-from telegram.ext import ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, TypeHandler, filters
+from telegram.ext import ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, MessageHandler, TypeHandler, filters
 
 from experiments.traffic_canvas.coverage import Bounds
 from traffic_parser.city_boundary import CityBoundary
 
 from .delivery import Delivery, engineering_replay_available, run_engineering_replay, send_notification
 from .panel import (
-    RECIPIENT_GROUPS, SYSTEM_VIEWS, history_view, recipient_view, recipients_view, source_can_read, source_is_ready,
-    system_view,
+    RECIPIENT_GROUPS, SYSTEM_VIEWS, add_recipient_view, confirm_add_view, history_view, recipient_view,
+    recipients_view, source_can_read, source_is_ready, system_view,
 )
 from .storage import TelegramStore
 from .ui import back, keyboard, recipient_view as subscription_view, short_text
@@ -30,6 +33,19 @@ TEST_NOTIFICATION = {
     "location": {"address": "Контрольная точка в Краснодаре",
                  "coordinates": {"latitude": 45.03547, "longitude": 38.975313}},
 }
+STALE = "Эта кнопка устарела. Откройте актуальную карточку подписчика."
+PROTECTED = "Владелец управляет ботом. Его нельзя удалить или отключить."
+
+
+@dataclass(frozen=True)
+class PendingAction:
+    """Only one short-lived prompt in the owner's private chat can be confirmed."""
+    action: str
+    chat_id: int | None = None
+    revision: str | None = None
+    origin: tuple[str, int] | None = None
+    token: str = field(default_factory=lambda: secrets.token_urlsafe(12))
+    expires: float = field(default_factory=lambda: time.monotonic() + 300)
 
 
 def telegram_id(value: str) -> int:
@@ -89,6 +105,7 @@ class TelegramHandlers:
         self.admin_id = admin_id
         self.store = store
         self.owner_only = owner_only
+        self.pending_action: PendingAction | None = None
         self.delivery = Delivery(store, live_bounds, live_enabled=live_enabled,
                                  recipient_id=admin_id if owner_only else None, publications_enabled=publications_enabled,
                                  attach_map_preview=attach_map_preview,
@@ -133,10 +150,14 @@ class TelegramHandlers:
         if self.owner_only:
             application.add_handler(TypeHandler(Update, self.require_owner), group=-1)
         application.add_handler(CommandHandler("start", self.start, filters=filters.UpdateType.MESSAGE))
+        application.add_handler(CommandHandler("id", show_id, filters=filters.UpdateType.MESSAGE))
         for action in ("admin", "status", "add", "disable", "remove", "demo", "replay", "test", "retry", "pause", "resume"):
             handler = partial(self.command, action)
             application.add_handler(CommandHandler(action, handler, filters=filters.UpdateType.MESSAGE))
         application.add_handler(CallbackQueryHandler(self.callback, pattern=r"\A(?:admin|user):"))
+        application.add_handler(MessageHandler(filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE
+                                               & filters.User(self.admin_id) & filters.TEXT & ~filters.COMMAND,
+                                               self.recipient_input))
 
     async def require_owner(self, update, _context):
         if private_user_id(update) != self.admin_id:
@@ -152,6 +173,7 @@ class TelegramHandlers:
             return
         bot = context.bot
         if user_id == self.admin_id:
+            self.pending_action = None
             await show(bot, user_id, *self.view("home"))
             return
         name = short_text(" ".join(update.effective_user.full_name.split()), 100) or None
@@ -176,7 +198,8 @@ class TelegramHandlers:
         if action == "disable":
             action = "remove"
         respond = partial(show, context.bot, self.admin_id)
-        await self.admin_action("home" if action == "admin" else action, context.bot, context.args, respond)
+        await self.admin_action("home" if action == "admin" else action, context.bot, context.args, respond,
+                                command=True)
 
     async def callback(self, update, context):
         query = update.callback_query
@@ -204,9 +227,14 @@ class TelegramHandlers:
                                              legacy_message_id=message.message_id)
 
     def view(self, name, *, note=None):
-        return system_view(name, self.store, self.mode, self.monitor_phase, self.latest_cycle, note=note)
+        return system_view(name, self.store, self.mode, self.monitor_phase, self.latest_cycle, note=note,
+                           owner_id=self.admin_id, owner_only=self.owner_only)
 
-    async def admin_action(self, action, bot, args, respond):
+    def recipients_screen(self, group, page, *, note=None):
+        return recipients_view(self.store, group, page, owner_id=self.admin_id, owner_only=self.owner_only, note=note)
+
+    async def admin_action(self, action, bot, args, respond, *, command=False):
+        pending, self.pending_action = self.pending_action, None
         if action in LEGACY_DIAGNOSTIC_ACTIONS:
             action = "diagnostics"
         if action in SYSTEM_VIEWS and not args:
@@ -215,7 +243,7 @@ class TelegramHandlers:
             try:
                 if action == "recipients":
                     group, page = page_args(args, RECIPIENT_GROUPS, "active")
-                    screen = recipients_view(self.store, group, page)
+                    screen = self.recipients_screen(group, page)
                 else:
                     period, page = page_args(args, ("recent", "today"), "recent")
                     cycle = self.latest_cycle
@@ -227,8 +255,10 @@ class TelegramHandlers:
                 await respond("Не удалось открыть эту страницу.", keyboard([back()]))
                 return
             await respond(*screen)
-        elif action in ("add", "remove", "recipient", "approve", "decline", "enable", "disable", "disable_confirm"):
-            await self.recipient_action(action, bot, args, respond)
+        elif action in ("add_confirm", "disable_confirm", "delete_confirm"):
+            await self.confirm_recipient(action, bot, args, respond, pending)
+        elif action in ("add", "remove", "recipient", "approve", "decline", "enable", "disable", "delete"):
+            await self.recipient_action(action, bot, args, respond, command=command)
         elif args:
             await respond("Действие недоступно.", keyboard([back()]))
         elif action == "pause":
@@ -253,48 +283,106 @@ class TelegramHandlers:
             return f"{note} Telegram не подтвердил доставку сообщения получателю."
         return note
 
-    async def recipient_action(self, action, bot, args, respond):
+    async def recipient_input(self, update, context):
+        pending = self.pending_action
+        if (self.owner_only or private_user_id(update) != self.admin_id
+                or not pending or pending.action != "input"):
+            return
+        respond = partial(show, context.bot, self.admin_id)
+        if time.monotonic() >= pending.expires:
+            self.pending_action = None
+            await respond(*self.view("home", note="Время ввода истекло. Нажмите «Добавить по ID» ещё раз."))
+            return
         try:
-            if len(args) != 1:
+            chat_id = telegram_id(update.message.text.strip())
+        except ValueError:
+            await respond(*add_recipient_view("Нужны только цифры. Попробуйте ещё раз."))
+            return
+        if chat_id == self.admin_id:
+            await respond(*add_recipient_view(PROTECTED))
+            return
+        self.pending_action = None
+        if record := self.store.recipient(chat_id):
+            await respond(*recipient_view(record, note="Запись уже существует. Выберите действие."))
+        else:
+            self.pending_action = PendingAction("add", chat_id)
+            await respond(*confirm_add_view(chat_id, self.pending_action.token))
+
+    async def confirm_recipient(self, action, bot, args, respond, pending):
+        if (self.owner_only or not pending or pending.action + "_confirm" != action
+                or args != [pending.token] or time.monotonic() >= pending.expires
+                or not pending.chat_id or pending.chat_id == self.admin_id):
+            await respond(*self.view("home", note=STALE))
+            return
+        chat_id = pending.chat_id
+        note = STALE
+        if action == "add_confirm":
+            if self.store.add(chat_id, only_new=True):
+                note = "Подписчик добавлен. Убедитесь, что он уже написал боту."
+        elif action == "delete_confirm":
+            if self.store.delete_recipient(chat_id, owner_id=self.admin_id, revision=pending.revision):
+                note = f"Запись {chat_id} удалена. Новую заявку можно подать через /start."
+            await respond(*self.recipients_screen(*pending.origin, note=note))
+            return
+        else:
+            record = self.store.recipient(chat_id)
+            if self.store.disable(chat_id, revision=pending.revision):
+                note = await self.subscription_notice(bot, record, "disabled", "Получатель отключён.")
+        await respond(*recipient_view(self.store.recipient(chat_id), origin=pending.origin, note=note))
+
+    async def recipient_action(self, action, bot, args, respond, *, command):
+        if self.owner_only and action != "recipient":
+            await respond("Пилот доступен только владельцу.", keyboard([back("recipients")]))
+            return
+        if action == "add" and not args:
+            self.pending_action = PendingAction("input")
+            await respond(*add_recipient_view())
+            return
+        try:
+            if not args or (action in ("add", "remove") and (not command or len(args) != 1)):
                 raise ValueError
             chat_id = telegram_id(args[0])
+            if action == "recipient":
+                origin = page_args(args[1:], RECIPIENT_GROUPS, "active") if len(args) > 1 else None
+            else:
+                origin = page_args(args[2:], RECIPIENT_GROUPS, "active") if len(args) > 2 else None
         except ValueError:
-            text = f"Формат команды · /{action} ID" if action in ("add", "remove") else "Не удалось найти получателя."
+            text = f"Формат команды · /{action} ID" if command else STALE
             await respond(text, keyboard([back("recipients")]))
             return
-        if self.owner_only and chat_id != self.admin_id:
-            await respond("Пилот доступен только владельцу.", keyboard([back("recipients")]))
+        if chat_id == self.admin_id:
+            await respond(PROTECTED, keyboard([back("recipients")]))
             return
 
         record = self.store.recipient(chat_id)
-        note = None
+        if action == "recipient" or (not record and action != "add"):
+            await respond(*recipient_view(record, origin=origin, owner_only=self.owner_only))
+            return
+        note = STALE
         if action == "add":
             self.store.add(chat_id)
             note = "Получатель подключён."
             if record and record.status != "active":
                 note = await self.subscription_notice(bot, record, "active", note)
+        elif action != "remove" and (len(args) != 4 or args[1] != record.revision):
+            await respond(*recipient_view(record, origin=origin, note=STALE))
+            return
+        elif action == "delete" or (action in ("disable", "remove") and record.status == "active"):
+            kind = "delete" if action == "delete" else "disable"
+            self.pending_action = PendingAction(kind, chat_id, record.revision, origin or (record.status, 0))
+            await respond(*recipient_view(record, origin=origin, confirm=(kind, self.pending_action.token)))
+            return
         elif action in ("approve", "decline"):
-            if not self.store.decide_request(chat_id, approve=action == "approve"):
+            if not self.store.decide_request(chat_id, approve=action == "approve", revision=record.revision):
                 note = "Запрос уже обработан."
             elif action == "approve":
                 LOG.info("telegram_subscription_approved status_message_id=%s", self.store.subscription_message_id(chat_id))
                 note = await self.subscription_notice(bot, record, "active", "Получатель подключён.")
             else:
                 note = await self.subscription_notice(bot, record, "declined", "Запрос отклонён.")
-        elif action == "enable":
-            if self.store.enable(chat_id):
-                note = await self.subscription_notice(bot, record, "active", "Подписка включена.")
-            else:
-                note = "Состояние подписки уже изменилось."
-        elif action == "disable_confirm":
-            if self.store.disable(chat_id):
-                note = await self.subscription_notice(bot, record, "disabled", "Получатель отключён.")
-            else:
-                note = "Получатель уже отключён."
-        if action in ("recipient", "disable", "remove"):
-            await respond(*recipient_view(record, confirm=action != "recipient"))
-        else:
-            await respond(*recipient_view(self.store.recipient(chat_id), note=note))
+        elif action == "enable" and self.store.enable(chat_id, revision=record.revision):
+            note = await self.subscription_notice(bot, record, "active", "Подписка включена.")
+        await respond(*recipient_view(self.store.recipient(chat_id), origin=origin, note=note))
 
     async def replay_report(self, respond):
         if not engineering_replay_available():

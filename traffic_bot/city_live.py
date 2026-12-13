@@ -153,8 +153,8 @@ def main():
     mode.add_argument("--check-config", action="store_true")
     mode.add_argument("--resume-live", action="store_true")
     mode.add_argument("--stop", action="store_true")
-    parser.add_argument("--overview-zoom", type=int, choices=tuple(CITY_PROFILES), default=11,
-                        help="масштаб городского обзора карты")
+    parser.add_argument("--overview-zoom", type=int, choices=tuple(CITY_PROFILES),
+                        help="масштаб обзора. Без параметров городской запуск использует z12 и три участка")
     views = parser.add_mutually_exclusive_group()
     views.add_argument("--north-sector", action="store_true", help="Отдельный северный участок на z15.")
     views.add_argument("--sectors", choices=("center", "districts"),
@@ -165,12 +165,16 @@ def main():
     audience.add_argument("--owner-only", action="store_true", help="Открыть бот только в чате владельца.")
     audience.add_argument("--subscribers", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.sectors and args.overview_zoom != 12:
-        parser.error("Для --sectors укажите --overview-zoom 12.")
-    if args.stop and (args.owner_only or args.subscribers or args.overview_zoom != 11 or args.north_sector or args.sectors):
+    if args.stop and (args.owner_only or args.subscribers or args.overview_zoom or args.north_sector or args.sectors):
         parser.error("Для остановки используйте --stop, а для отдельного пилота добавьте --owner-pilot-db PATH.")
     supervisor = CITY
     owner_only = args.owner_only or args.owner_pilot_db is not None
+    if args.overview_zoom is None:
+        if not owner_only and not args.north_sector and not args.stop:
+            args.sectors = args.sectors or "districts"
+        args.overview_zoom = 12 if args.sectors else 11
+    if args.sectors and args.overview_zoom != 12:
+        parser.error("Для --sectors укажите --overview-zoom 12.")
     if args.owner_pilot_db is not None:
         database = args.owner_pilot_db.resolve()
         if database == DATABASE.resolve():

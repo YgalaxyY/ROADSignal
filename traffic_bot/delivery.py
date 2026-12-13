@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import re
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from html import unescape
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -16,14 +17,15 @@ from telegram.error import BadRequest, ChatMigrated, Conflict, Forbidden, Invali
 
 from experiments.traffic_canvas.coverage import Bounds
 from experiments.traffic_canvas.probe import trfev_from_url
-from traffic_parser.card_text import MONTHS_RU, card_lane_note, russian_card_text, russian_time_label
+from traffic_parser.card_text import MONTHS_RU, russian_time_label
 from traffic_parser.city_boundary import CityBoundary
 from traffic_parser.geo import verified_overview_location
 from traffic_parser.live_profile import is_krasnodar_traffic_page
 from traffic_parser.sources import DEFAULT_REPLAY_MANIFEST
 
+from .alerts import live_notification
 from .storage import TelegramStore, is_live_alert, is_publication_alert
-from .ui import (EVENT_TITLES, KRASNODAR_TIME, display_observed_duration, display_time, event_coordinates,
+from .ui import (KRASNODAR_TIME, display_time, event_coordinates,
                  event_place, field, message_place_key, parse_time, short_text)
 
 
@@ -32,7 +34,6 @@ MAP_PREVIEW_CAPTION_LIMIT = 1024
 CITY_BOUNDARY_MARGIN_M = 30
 # At this geometry 40 LIVE pairs differed by at most 300 m from the centered view.
 Z11_OVERVIEW_MARGIN_M = 600
-OSM_ADDRESS_SUFFIX = " (© OpenStreetMap contributors)"
 
 
 def engineering_replay_available() -> bool:
@@ -107,8 +108,6 @@ def notification_map_url(event: dict) -> str | None:
 def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, InlineKeyboardMarkup | None]:
     card = event.get("card") or {}
     source = event.get("source")
-    if source == "yandex_live":
-        card = russian_card_text(card)
     if is_publication_alert(event.get("publication_key", ""), event):
         stamp = display_time(event.get("published_at"), require_offset=True)
         lines = ["<b>🚨 Сообщение о ДТП</b>", f"📍 <b>{field(event_place(event), 340)}</b>"]
@@ -121,43 +120,20 @@ def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, In
     url = notification_map_url(event)
     markup = InlineKeyboardMarkup([[InlineKeyboardButton("Открыть в Яндекс Картах", url=url)]]) if url else None
 
-    removed = source == "yandex_live" and (event.get("event_status") or event.get("status")) == "REMOVED"
     if source == "yandex_live":
-        label = "REMOVED" if removed else "ACTIVE" if event.get("current_delivery") else event.get("status")
-        title, footer = EVENT_TITLES.get(label, EVENT_TITLES["new"]), "Источник: Яндекс Карты"
-    else:
-        title, footer = "🧪 Проверка доставки", "Тестовое сообщение ROADSignal."
-    sections = [f"<b>{title}</b>"]
+        return live_notification(event, has_map=bool(markup), description_limit=description_limit), markup
+    sections = ["<b>🧪 Проверка доставки</b>"]
+    if place := field(event_place(event), 340):
+        sections.append(f"📍 <b>{place}</b>")
     lines = []
-    place = event_place(event)
-    if source == "yandex_live":
-        place = place.replace(OSM_ADDRESS_SUFFIX, "", 1)
-    if place := field(place, 340):
-        if source == "yandex_live":
-            sections[0] += "\nКраснодар"
-            lines.append(f"📍 <b>{place}</b>")
-        else:
-            sections.append(f"📍 <b>{place}</b>")
-    elif source == "yandex_live" and url:
-        lines.append("📍 Краснодар")
-    if source == "yandex_live" and event.get("estimated_near_boundary"):
-        lines.append("Точка у границы Краснодара. Место указано приблизительно.")
-    if source != "yandex_live":
-        shown_time = card.get("shown_time")
-        if card_time := display_time(shown_time, require_offset=True) or field(shown_time, 120):
-            lines.append(f"🕒 Время в карточке: {card_time}")
-    description = card.get("description")
-    lane_note = card_lane_note(description) if source == "yandex_live" else None
-    description = field(lane_note or description, description_limit)
-    if description:
+    shown_time = card.get("shown_time")
+    if card_time := display_time(shown_time, require_offset=True) or field(shown_time, 120):
+        lines.append(f"🕒 Время в карточке: {card_time}")
+    if description := field(card.get("description"), description_limit):
         lines.append(f"📝 {description}")
-    if removed and (removed_at := display_time(event.get("removed_at"), date=True, require_offset=True)):
-        lines.append(f"Снятие отметки обнаружено · {removed_at}")
-        if duration := display_observed_duration(event.get("first_seen_at"), event.get("last_seen_at")):
-            lines.append(f"Период наблюдения отметки · {duration}")
     if lines:
         sections.append("\n".join(lines))
-    sections.append(footer)
+    sections.append("Тестовое сообщение ROADSignal.")
     return "\n\n".join(sections), markup
 
 
@@ -267,6 +243,7 @@ async def send_notification(bot, chat_id, event, *, map_preview: bytes | None = 
     return await bot.send_message(
         chat_id=chat_id, text=text, reply_markup=keyboard, parse_mode=ParseMode.HTML,
         link_preview_options=LinkPreviewOptions(is_disabled=True), protect_content=True,
+        connect_timeout=3, pool_timeout=2,
     )
 
 
@@ -282,6 +259,28 @@ def pre_send_failure(error: TelegramError) -> str | None:
     return type(cause).__name__ if isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)) else None
 
 
+async def dispatch_chats(rows, chat_key, operation, *, workers):
+    """Bound concurrent Bot API requests and preserve the order within each chat."""
+    chats = {}
+    for row in rows:
+        chats.setdefault(chat_key(row), deque()).append(row)
+    pending = deque(chats.values())
+
+    async def drain():
+        while pending:
+            chat_rows = pending.popleft()
+            await operation(chat_rows.popleft())
+            if chat_rows:
+                pending.append(chat_rows)
+
+    # Join in-flight reservations even on a storage failure in another lane.
+    results = await asyncio.gather(*(drain() for _ in range(min(workers, len(chats)))),
+                                   return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+
+
 class Delivery:
     def __init__(self, store: TelegramStore, live_bounds: Bounds | None = None, *, live_enabled=True,
                  recipient_id: int | None = None, publications_enabled=False, attach_map_preview=False,
@@ -295,6 +294,7 @@ class Delivery:
         self.attach_map_preview = live_enabled and attach_map_preview
         self.require_complete_live_alerts = require_complete_live_alerts
         self.lock = asyncio.Lock()
+        self.edit_lock = asyncio.Lock()
         self.wake_retry_queue = None
 
     def defer(self, reason, **options):
@@ -409,39 +409,43 @@ class Delivery:
                 return 0, 0
             preview_event_key = None
             preview = None
-            for event_key, chat_id, payload, retry_mode in self.store.outstanding(
+            rows = self.store.outstanding(
                     include_failed, observed_ids=observed_ids, only_event_key=only_event_key,
-                    initial_text_only=early and only_event_key is None, allow_observed_initial=fast_overview):
+                    initial_text_only=early and only_event_key is None, allow_observed_initial=fast_overview)
+
+            async def deliver(row):
+                nonlocal sent, failed, preview_event_key, preview
+                event_key, chat_id, payload, retry_mode = row
                 if should_pause is not None and should_pause():
-                    break
+                    return
                 if self.recipient_id is not None and chat_id != self.recipient_id:
-                    continue
+                    return
                 event = json.loads(payload)
                 initial_text = early or (include_failed and retry_mode == "text" and not require_photo)
                 if event_key.startswith("publication:"):
                     if not self.publications_enabled:
-                        continue
+                        return
                     reason = None if is_publication_alert(event_key, event) else "invalid_publication"
                 else:
                     if not live_available:
-                        continue
+                        return
                     if should_pause is not None or retry_mode is not None:
                         current = self.store.current_live_event(event_key)
                         if current is None and (retry_mode is not None or initial_text or event.get("current_delivery")):
-                            continue
+                            return
                         if current is not None:
                             event = dict(current, current_delivery=bool(event.get("current_delivery")))
                     if retry_mode is not None and event.get("event_status") not in ("ACTIVE", "REMOVED"):
-                        continue
+                        return
                     check = self.early_rejection_reason if initial_text else self.rejection_reason
                     reason = "event_removed" if event.get("event_status") == "REMOVED" else check(event_key, event)
                 if reason:
                     if initial_text and reason != "event_removed":
-                        continue
+                        return
                     if reason not in ("live_coordinates_missing", "live_bounds_missing", "live_boundary_uncertain"):
                         self.store.finish_attempt(event_key, chat_id, reason, cancelled=True)
                         LOG.info("telegram_delivery_cancelled reason=%s", reason)
-                    continue
+                    return
                 live_alert = is_live_alert(event_key, event)
                 if live_alert:
                     event = self._with_boundary_notice(event)
@@ -458,12 +462,12 @@ class Delivery:
                         self.store.finish_attempt(event_key, chat_id, reason, cancelled=True)
                         LOG.warning("telegram_photo_pilot_cancelled reason=%s", reason)
                         failed += 1
-                    continue
+                    return
                 single_attempt = strict_photo or initial_text
                 if should_pause is not None and should_pause():
-                    break
+                    return
                 if not self.store.begin_attempt(event_key, chat_id, single_attempt=single_attempt, include_failed=include_failed):
-                    continue
+                    return
                 try:
                     if strict_photo:
                         message = await send_map_preview(bot, chat_id, map_preview, photo_caption(event))
@@ -479,7 +483,7 @@ class Delivery:
                     LOG.warning("telegram_flood_wait event_key=%s wait_s=%d delivery=%s", event_key, seconds,
                                 retry[0] if retry else "cancelled")
                     failed += 1
-                    break
+                    return
                 except TelegramError as error:
                     kind = type(error).__name__
                     if reason := pre_send_failure(error):
@@ -488,7 +492,7 @@ class Delivery:
                             LOG.warning("telegram_pre_send_failure event_key=%s error=%s delivery=%s wait_s=%d",
                                         event_key, reason, *retry)
                         failed += 1
-                        break
+                        return
                     if isinstance(error, (Forbidden, BadRequest, InvalidToken, ChatMigrated, Conflict)):
                         if single_attempt:
                             self.store.defer_delivery(kind, event_key=event_key, chat_id=chat_id, manual_only=True)
@@ -504,7 +508,7 @@ class Delivery:
                         # A zero ID can mean Telegram has scheduled the message. Keep the in-flight reservation.
                         LOG.warning("telegram_delivery_unconfirmed event_key=%s reason=no_usable_message_id", event_key)
                         failed += 1
-                        continue
+                        return
                     if live_alert:
                         kind = "photo" if getattr(message, "photo", None) else "text"
                         message_time = telegram_message_time(getattr(message, "date", None))
@@ -537,18 +541,23 @@ class Delivery:
                                  action, event_key, message.message_id, event.get("confirmed_at"),
                                  event.get("first_captured_at"), getattr(message, "has_protected_content", None))
                     sent += 1
+
+            await dispatch_chats(rows, lambda row: row[1], deliver, workers=6)
         return sent, failed
 
     async def update_live_messages(self, bot, *, should_pause=None) -> int:
         updated = 0
-        async with self.lock:
+        async with self.edit_lock:
             if should_pause is not None and should_pause():
                 return updated
             if not self.live_enabled or self.store.live_restriction() is not None or not self.store.delivery_ready():
                 return updated
-            for edit in self.store.pending_message_edits(recipient_id=self.recipient_id):
+            edits = self.store.pending_message_edits(recipient_id=self.recipient_id)
+
+            async def apply_edit(edit):
+                nonlocal updated
                 if should_pause is not None and should_pause():
-                    break
+                    return
                 changed_status = edit.event_status != edit.previous_status
                 event = {**edit.event, "event_status": edit.event_status,
                          "current_delivery": changed_status or edit.event.get("current_delivery", False)}
@@ -561,9 +570,9 @@ class Delivery:
                 place_changed = (edit.place_key is not None and edit.place_key != edit.previous_place_key
                                  and self.early_rejection_reason(edit.event_key, event) is None)
                 if photo is None and not changed_status and not place_changed:
-                    continue
+                    return
                 if not self.store.can_edit_message(edit):
-                    continue
+                    return
                 common = {"chat_id": edit.chat_id, "message_id": edit.message_id}
                 protected = None
                 try:
@@ -581,7 +590,7 @@ class Delivery:
                         if content is None:
                             self.store.abandon_message_edit(edit)
                             LOG.warning("telegram_live_edit_unavailable reason=caption_too_long")
-                            continue
+                            return
                         caption, keyboard = content
                         message = await bot.edit_message_caption(**common, caption=caption, reply_markup=keyboard,
                                                                  parse_mode=ParseMode.HTML)
@@ -596,7 +605,7 @@ class Delivery:
                     seconds = flood_wait_seconds(error)
                     self.defer("RetryAfter", retry_after=seconds)
                     LOG.warning("telegram_edit_flood_wait wait_s=%d", seconds)
-                    break
+                    return
                 except BadRequest as error:
                     reason = str(error).casefold()
                     if "message is not modified" not in reason:
@@ -604,20 +613,20 @@ class Delivery:
                                                            "message cannot be edited")):
                             self.store.abandon_message_edit(edit)
                         LOG.warning("telegram_live_edit_failed error=BadRequest")
-                        continue
+                        return
                 except Forbidden:
                     self.store.abandon_message_edit(edit)
                     LOG.warning("telegram_live_edit_failed error=Forbidden")
-                    continue
+                    return
                 except TelegramError as error:
                     if reason := pre_send_failure(error):
                         self.defer(reason)
                         LOG.warning("telegram_edit_pre_send_failure error=%s", reason)
-                        break
+                        return
                     LOG.warning("telegram_live_edit_failed error=%s", type(error).__name__)
-                    continue
+                    return
                 if not self.store.finish_message_edit(edit, details_completed=photo is not None):
-                    continue
+                    return
                 updated += 1
                 if photo is not None:
                     LOG.info("telegram_live_details_added event_key=%s message_id=%d protected=%s",
@@ -627,4 +636,6 @@ class Delivery:
                 if changed_status:
                     LOG.info("telegram_live_status_updated event_key=%s state=%s message_id=%d",
                              edit.event_key, edit.event_status, edit.message_id)
+
+            await dispatch_chats(edits, lambda edit: edit.chat_id, apply_edit, workers=3)
         return updated

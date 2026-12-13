@@ -11,7 +11,7 @@ from .ui import (
 
 
 LOG = logging.getLogger(__name__)
-RECIPIENT_GROUPS = {"active": "Активные", "pending": "Запросы", "disabled": "Отключённые"}
+RECIPIENT_GROUPS = {"active": "Активные", "pending": "Заявки", "disabled": "Отключены", "declined": "Отклонены"}
 SYSTEM_VIEWS = {"home", "status", "sources", "settings", "stats", "diagnostics"}
 
 
@@ -64,16 +64,18 @@ def last_success(store, cycle):
     return display_time(last, date=True)
 
 
-def system_view(view, store, mode, phase, cycle, *, note=None):
+def system_view(view, store, mode, phase, cycle, *, owner_id, owner_only, note=None):
     sending = store.sending_enabled()
     sending_text = "Включена" if sending else "Приостановлена"
+    if sending and not store.delivery_ready():
+        sending_text = "Пауза перед повторной отправкой"
     source = source_status(phase, cycle)
     restriction = store.live_restriction() if view in ("home", "status", "sources", "diagnostics") else None
     if restriction:
         reason = field(restriction.get("reason"), 100) or "Ограничение источника"
         since = display_time(restriction.get("observed_at"), date=True)
         source = f"⏸ Пауза · {reason}" + (f" · {since}" if since else "")
-    if view in ("status", "stats", "diagnostics"):
+    if view in ("home", "status", "stats", "diagnostics"):
         counts = store.counts(separate_unconfirmed=True)
         errors = f"Подтверждённых ошибок доставки · {counts.get('failed', 0)}"
         no_receipt = f"Без квитанции Telegram · {counts.get('unconfirmed', 0)}"
@@ -91,19 +93,30 @@ def system_view(view, store, mode, phase, cycle, *, note=None):
             app = "🟢 Работает"
         else:
             app = "🟡 Ограниченная работоспособность"
+        recipients = store.recipient_counts(owner_id)
+        pending = recipients.get("pending", 0)
+        owner = "подключён" if store.is_active(owner_id) else "отключён"
+        audience = "только владелец" if owner_only else "владелец и активные подписчики"
         lines = [
-            "<b>ROADSignal Control</b>" if view == "home" else "<b>Состояние системы</b>", "",
+            "<b>ROADSignal Control</b> · Панель администратора" if view == "home" else "<b>Состояние системы</b>", "",
             f"Приложение · {app}", f"Режим · <b>{mode}</b>", f"Яндекс Карты · {source}",
-            f"Рассылка · {sending_text}", f"Активных получателей · {store.active_count()}",
-            f"Уведомлений за сегодня · {sent_today}", f"Последний успешный цикл · {success}",
+            f"Последний успешный цикл · {success}", "",
+            f"<b>Рассылка · {sending_text}</b>", f"Аудитория · {audience}",
+            f"Владелец · {owner}", f"Активных получателей · {recipients.get('active', 0)} без владельца",
+            f"Заявок · {pending}   Отключено · {recipients.get('disabled', 0)}   "
+            f"Отклонено · {recipients.get('declined', 0)}",
+            "", f"Доставлено сегодня · {sent_today}   В очереди · {counts.get('pending', 0)}",
         ]
         if view == "home":
+            if counts.get("failed") or counts.get("unconfirmed"):
+                lines.extend((errors, no_receipt, "Подробности в разделе «Диагностика»."))
             if note:
                 lines.extend(("", note))
-            return "\n".join(lines), admin_menu(sending)
+            return "\n".join(lines), admin_menu(sending, pending=pending, owner_only=owner_only)
         lines.extend(("", f"Свежесть дорожных данных · {freshness(phase, cycle)}",
-                      f"В очереди · {counts.get('pending', 0)}", f"Доставлено всего · {counts.get('sent', 0)}",
+                      f"Доставлено всего · {counts.get('sent', 0)}",
                       errors, no_receipt))
+        rows.insert(0, [button("↻ Обновить", "status"), button("👥 Подписчики", "recipients")])
         if "confirmed" in cycle:
             lines.append(f"ДТП в последнем наблюдении · {cycle['confirmed']}")
     elif view == "sources":
@@ -153,23 +166,56 @@ def system_view(view, store, mode, phase, cycle, *, note=None):
     return "\n".join(lines), keyboard(*rows)
 
 
-def recipients_view(store, group, page):
-    recipients = store.recipients(group, page * PAGE_SIZE, PAGE_SIZE + 1)
-    title = f"<b>Получатели</b> · {RECIPIENT_GROUPS[group]}"
-    lines = [title, "", "Выберите получателя." if recipients else "В этом списке пока никого нет."]
-    rows = [[button(label, f"recipients:{key}:0") for key, label in RECIPIENT_GROUPS.items()]]
-    for record in recipients[:PAGE_SIZE]:
-        name = short_text(record.display_name, 32) or f"ID {record.chat_id}"
-        rows.append([button(name, f"recipient:{record.chat_id}")])
-    rows.extend(paging(f"recipients:{group}", page, len(recipients) > PAGE_SIZE))
-    return "\n".join(lines), keyboard(*rows, [back()])
+def recipients_view(store, group, page, *, owner_id, owner_only, note=None):
+    counts = store.recipient_counts(owner_id)
+    pages = max(1, (counts.get(group, 0) + PAGE_SIZE - 1) // PAGE_SIZE)
+    page = min(page, pages - 1)
+    records = store.recipients(group, page * PAGE_SIZE, PAGE_SIZE, exclude_id=owner_id)
+    lines = [f"<b>Подписчики · {RECIPIENT_GROUPS[group]}</b>", f"Страница {page + 1} из {pages}", ""]
+    if owner_only:
+        lines.append("Пилот доступен только владельцу. Управление подписками отключено.")
+    elif records:
+        lines.append("Нажмите на имя или ID, чтобы открыть карточку.")
+    else:
+        lines.append("Здесь пока никого нет. Для подачи заявки отправьте боту /start из чата подписчика.")
+    if note:
+        lines.extend(("", note))
+    tabs = [button(f"{'✓ ' if key == group else ''}{label} · {counts.get(key, 0)}", f"recipients:{key}:0")
+            for key, label in RECIPIENT_GROUPS.items()]
+    rows = [tabs[:2], tabs[2:]]
+    for record in records:
+        name = short_text(record.display_name, 22)
+        label = f"{name} · {record.chat_id}" if name else f"ID {record.chat_id}"
+        rows.append([button(label, f"recipient:{record.chat_id}:{group}:{page}")])
+    rows.extend(paging(f"recipients:{group}", page, page + 1 < pages))
+    if not owner_only:
+        rows.append([button("➕ Добавить по ID", "add")])
+    return "\n".join(lines), keyboard(*rows, [back(), button("↻ Обновить", f"recipients:{group}:{page}")])
 
 
-def recipient_view(record, *, confirm=False, note=None, request=False):
+def add_recipient_view(note=None):
+    lines = ["<b>Добавить подписчика</b>", "",
+             "Отправьте числовой Telegram ID одним сообщением в течение 5 минут.",
+             "Человек может узнать свой ID командой /id в личном чате с ботом.",
+             "", "Если он уже отправил /start, откройте «Заявки» и одобрите запрос."]
+    if note:
+        lines.extend(("", note))
+    return "\n".join(lines), keyboard([button("📥 Заявки", "recipients:pending:0"), button("Отмена", "home")])
+
+
+def confirm_add_view(chat_id, token):
+    text = (f"<b>Подключить подписчика?</b>\n\nTelegram ID · <code>{chat_id}</code>\n\n"
+            "Проверьте номер. Для получения сообщений человек должен открыть личный чат с ботом и написать ему.")
+    return text, keyboard([button("✅ Подключить", f"add_confirm:{token}")], [button("Отмена", "home")])
+
+
+def recipient_view(record, *, origin=None, confirm=None, note=None, request=False, owner_only=False):
     if record is None:
-        return "<b>Получатели</b>\n\nЗапись не найдена.", keyboard([back("recipients")])
+        return "<b>Подписчики</b>\n\nЗапись не найдена. Обновите список.", keyboard([back("recipients")])
     status = record.status
     identifier = record.chat_id
+    group, page = origin or (status, 0)
+    path = f"{identifier}:{record.revision}:{group}:{page}"
     name = field(record.display_name, 100) or "Имя не указано"
     heading = (["<b>Новый запрос на подключение к ROADSignal</b>", "", f"Имя · {name}"]
                if request else [f"<b>{name}</b>", ""])
@@ -177,20 +223,30 @@ def recipient_view(record, *, confirm=False, note=None, request=False):
     if requested := display_time(record.requested_at, date=True):
         lines.append(f"Время запроса · {requested}")
     rows = []
-    if status == "pending":
-        rows.append([button("✅ Одобрить", f"approve:{identifier}"), button("❌ Отклонить", f"decline:{identifier}")])
-    elif status == "active" and confirm:
-        lines.extend(("", "Отключить получателя? Его ожидающие отправки будут отменены."))
-        rows.append([button("Подтвердить отключение", f"disable_confirm:{identifier}")])
-    elif status == "active":
-        rows.append([button("Отключить", f"disable:{identifier}")])
-    elif status == "disabled":
-        rows.append([button("Включить подписку", f"enable:{identifier}")])
+    if owner_only:
+        lines.extend(("", "Пилот доступен только владельцу. Управление подписками отключено."))
+    elif confirm:
+        action, token = confirm
+        if action == "delete":
+            lines.extend(("", "<b>Удалить подписчика?</b>", "Запись и история доставок этого чата будут удалены "
+                          "из базы. Уже отправленные сообщения останутся в Telegram. Для новой заявки нужен /start."))
+            rows.append([button("🗑 Удалить навсегда", f"delete_confirm:{token}")])
+        else:
+            lines.extend(("", "Отключить подписку? Ожидающие отправки отменятся. Позже подписку можно включить."))
+            rows.append([button("Подтвердить отключение", f"disable_confirm:{token}")])
+        rows.append([button("Отмена", f"recipient:{identifier}:{group}:{page}")])
+    else:
+        if status == "pending":
+            rows.append([button("✅ Одобрить", f"approve:{path}"), button("Отклонить", f"decline:{path}")])
+        elif status == "active":
+            rows.append([button("⏸ Отключить", f"disable:{path}")])
+        else:
+            rows.append([button("▶️ Включить подписку", f"enable:{path}")])
+        rows.append([button("🗑 Удалить", f"delete:{path}")])
     if note:
         lines.extend(("", note))
-    group = status if status in RECIPIENT_GROUPS else "pending"
-    previous = f"recipient:{identifier}" if confirm and status == "active" else f"recipients:{group}:0"
-    return "\n".join(lines), keyboard(*rows, [back(previous)])
+    rows.append([back(f"recipients:{group}:{page}"), button("Главная", "home")])
+    return "\n".join(lines), keyboard(*rows)
 
 
 def history_view(store, period, page, fresh_cycle):

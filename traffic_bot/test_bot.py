@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing, contextmanager, nullcontext, redirect_stderr
+from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import partial
 from io import StringIO
@@ -48,6 +49,15 @@ MOCK_LIVE_BOUNDS = Bounds(38.9, 45, 39.1, 45.1)
 
 def user(identifier, name="Test user"):
     return {"id": identifier, "is_bot": False, "first_name": name}
+
+
+def admin_button(screen, prefix):
+    """Press a button actually rendered by the bot, including its revision or nonce."""
+    data, = [button["callback_data"] for row in screen["reply_markup"]["inline_keyboard"]
+             for button in row if button.get("callback_data", "").startswith(f"admin:{prefix}")]
+    if len(data.encode()) > 64:
+        raise AssertionError("Telegram callback data exceeds 64 bytes")
+    return data.removeprefix("admin:")
 
 
 class MockTelegramAPI(BaseRequest):
@@ -94,7 +104,7 @@ class MockTelegramAPI(BaseRequest):
 
     def notifications(self):
         return [msg for msg in self.messages
-                if msg["text"].startswith(("<b>🧪 Проверка доставки</b>", "<b>🚨 Новое ДТП</b>"))]
+                if msg["text"].startswith(("<b>🧪 Проверка доставки</b>", "<b>🚨 ДТП · Краснодар</b>"))]
 
 
 class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
@@ -153,6 +163,13 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
             "data": f"{section}:{action}",
         }})
 
+    async def plain_text(self, identifier, text, *, group=False):
+        chat = {"id": -800, "type": "group"} if group else {"id": identifier, "type": "private"}
+        await self.update({"message": {
+            "message_id": self.sequence + 1, "date": 1_700_000_000,
+            "from": user(identifier), "chat": chat, "text": text,
+        }})
+
     async def test_admin_start_status_and_callback(self):
         await self.command(ADMIN, "/start")
         first = self.api.messages[-1]
@@ -171,6 +188,130 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         await self.callback(ADMIN, "diagnostics")
         self.assertIn("admin:diagnostic_test", str(self.api.edits[-1]["reply_markup"]))
         self.assertIn("admin:diagnostic_replay", str(self.api.edits[-1]["reply_markup"]))
+
+    async def test_admin_add_by_id_needs_private_confirmation_and_can_be_cancelled(self):
+        self.store.add(ADMIN)
+        await self.command(RECIPIENT, "/id")
+        self.assertIn(str(RECIPIENT), self.api.messages[-1]["text"])
+        self.assertIsNone(self.store.recipient(RECIPIENT))
+        await self.command(ADMIN, "/admin")
+        home = self.api.messages[-1]
+        self.assertIn("Активных получателей · 0 без владельца", home["text"])
+        self.assertIn("Владелец · подключён", home["text"])
+        await self.callback(ADMIN, admin_button(home, "add"))
+        await self.plain_text(RECIPIENT, str(RECIPIENT))
+        await self.plain_text(ADMIN, str(RECIPIENT), group=True)
+        self.assertIs(self.api.messages[-1], home)
+        await self.plain_text(ADMIN, "123abc")
+        self.assertIn("только цифры", self.api.messages[-1]["text"])
+        await self.plain_text(ADMIN, str(ADMIN))
+        self.assertIn("Владелец", self.api.messages[-1]["text"])
+        await self.plain_text(ADMIN, str(RECIPIENT))
+        confirm = admin_button(self.api.messages[-1], "add_confirm:")
+        self.assertIsNone(self.store.recipient(RECIPIENT))
+        await self.callback(ADMIN, "home")
+        await self.callback(ADMIN, confirm)
+        self.assertIn("устарела", self.api.edits[-1]["text"])
+        self.assertIsNone(self.store.recipient(RECIPIENT))
+        await self.callback(ADMIN, "add")
+        await self.plain_text(ADMIN, str(RECIPIENT))
+        confirm = admin_button(self.api.messages[-1], "add_confirm:")
+        await self.callback(RECIPIENT, confirm)
+        self.assertFalse(self.store.is_active(RECIPIENT))
+        await self.callback(ADMIN, confirm)
+        self.assertTrue(self.store.is_active(RECIPIENT))
+        self.assertTrue(self.store.is_active(ADMIN))
+        self.assertEqual(self.store.recipient_counts(ADMIN), {"active": 1})
+
+    async def test_admin_delete_is_atomic_and_old_buttons_cannot_manage_new_request(self):
+        self.store.add(ADMIN)
+        await self.command(RECIPIENT, "/start")
+        approve = admin_button(self.api.messages[-2], "approve:")
+        await self.callback(ADMIN, approve)
+        delete = admin_button(self.api.edits[-1], "delete:")
+        self.assertTrue(self.enqueue_live("old-event"))
+        await self.callback(ADMIN, delete)
+        confirm = admin_button(self.api.edits[-1], "delete_confirm:")
+        self.assertTrue(self.store.is_active(RECIPIENT))
+        await self.callback(ADMIN, admin_button(self.api.edits[-1], "recipient:"))
+        await self.callback(ADMIN, confirm)
+        self.assertTrue(self.store.is_active(RECIPIENT))
+        await self.callback(ADMIN, delete)
+        await self.callback(ADMIN, admin_button(self.api.edits[-1], "delete_confirm:"))
+        self.assertIsNone(self.store.recipient(RECIPIENT))
+        self.assertTrue(self.store.is_active(ADMIN))
+        with self.store.connection() as db:
+            self.assertEqual(db.execute("SELECT event_key, chat_id FROM telegram_deliveries").fetchall(),
+                             [("live:old-event", ADMIN)])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        await self.command(RECIPIENT, "/start")
+        approve_new = admin_button(self.api.messages[-2], "approve:")
+        await self.callback(ADMIN, approve)
+        await self.callback(ADMIN, f"approve:{RECIPIENT}")
+        self.assertEqual(self.store.recipient(RECIPIENT).status, "pending")
+        await self.callback(ADMIN, approve_new)
+        await self.callback(ADMIN, delete)
+        self.assertIn("устарела", self.api.edits[-1]["text"])
+        self.assertTrue(self.store.is_active(RECIPIENT))
+        self.assertFalse(self.enqueue_live("old-event"))
+        self.assertTrue(self.enqueue_live("new-event"))
+        await self.restart(MOCK_LIVE_BOUNDS)
+        self.assertCountEqual([item["chat_id"] for item in self.api.notifications()], [ADMIN, ADMIN, RECIPIENT])
+
+    async def test_admin_readd_ignores_reply_for_previous_delivery(self):
+        self.store.add(RECIPIENT)
+        key = "live:in-flight"
+        self.assertTrue(self.enqueue_live("in-flight"))
+        self.assertTrue(self.store.begin_attempt(key, RECIPIENT))
+        revision = self.store.recipient(RECIPIENT).revision
+        self.assertTrue(self.store.delete_recipient(RECIPIENT, owner_id=ADMIN, revision=revision))
+        self.store.add(RECIPIENT)
+        observed_at = (datetime.fromisoformat(today_utc()[1]) + timedelta(minutes=5)).isoformat()
+        observed = {key: {"observed_at": observed_at, "event_status": "ACTIVE"}}
+        with patch.object(self.store, "_live_events", return_value=observed):
+            self.assertEqual(self.store.enqueue_observed(["in-flight"], observed_at=observed_at), 1)
+        self.store.finish_attempt(key, RECIPIENT, None, message_id=28, message_kind="text",
+                                  event_status="ACTIVE", details_pending=True)
+        self.store.finish_attempt(key, RECIPIENT, "Forbidden")
+        query = "SELECT status, attempts, message_id, message_details_pending FROM telegram_deliveries"
+        with self.store.connection() as db:
+            self.assertEqual(db.execute(query).fetchall(), [("pending", 0, None, 0)])
+        self.assertTrue(self.store.begin_attempt(key, RECIPIENT))
+        self.store.finish_attempt(key, RECIPIENT, None, message_id=29, message_kind="text",
+                                  event_status="ACTIVE", details_pending=True)
+        with self.store.connection() as db:
+            self.assertEqual(db.execute(query).fetchall(), [("sent", 1, 29, 1)])
+
+    async def test_admin_protected_owner_pagination_declined_and_expiration(self):
+        self.store.add(ADMIN)
+        owner = self.store.recipient(ADMIN)
+        await self.command(ADMIN, f"/remove {ADMIN}")
+        self.assertIn("Владелец", self.api.messages[-1]["text"])
+        await self.callback(ADMIN, f"delete:{ADMIN}:{owner.revision}:active:0")
+        self.assertIn("Владелец", self.api.edits[-1]["text"])
+        self.assertFalse(self.store.delete_recipient(ADMIN, owner_id=ADMIN, revision=owner.revision))
+        for identifier in range(500, 506):
+            self.store.add(identifier)
+        await self.callback(ADMIN, "recipients")
+        self.assertIn("Страница 1 из 2", self.api.edits[-1]["text"])
+        await self.callback(ADMIN, admin_button(self.api.edits[-1], "recipients:active:1"))
+        page = self.api.edits[-1]
+        self.assertNotIn(f"recipient:{ADMIN}:", str(page["reply_markup"]))
+        await self.callback(ADMIN, admin_button(page, "recipient:500:"))
+        await self.callback(ADMIN, admin_button(self.api.edits[-1], "recipients:active:1"))
+        self.assertIn("Страница 2 из 2", self.api.edits[-1]["text"])
+        await self.command(RECIPIENT, "/start")
+        await self.callback(ADMIN, admin_button(self.api.messages[-2], "decline:"))
+        await self.callback(ADMIN, "recipients:declined:0")
+        await self.callback(ADMIN, admin_button(self.api.edits[-1], f"recipient:{RECIPIENT}:"))
+        await self.callback(ADMIN, admin_button(self.api.edits[-1], "enable:"))
+        self.assertTrue(self.store.is_active(RECIPIENT))
+        await self.callback(ADMIN, admin_button(self.api.edits[-1], "disable:"))
+        confirm = admin_button(self.api.edits[-1], "disable_confirm:")
+        self.handlers.pending_action = replace(self.handlers.pending_action, expires=0)
+        await self.callback(ADMIN, confirm)
+        self.assertTrue(self.store.is_active(RECIPIENT))
+        self.assertEqual(self.store.recipient_counts(ADMIN), {"active": 7})
 
     async def test_continuous_live_keeps_http_429_stop_across_restarts(self):
         config, image = pilot_fixture(Path(self.directory.name))
@@ -203,7 +344,7 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         monitor = LiveMonitor(profile, profile.authorize(), detector,
                               CycleConfig(None, profile.min_interval_ms), handlers)
         with (patch("traffic_bot.live.open_controller") as launch,
-              self.assertLogs("traffic_bot.live", level="ERROR") as logs):
+              self.assertLogs("traffic_bot.live", level="INFO") as logs):
             await monitor.start(self.app)
         launch.assert_not_called()
         self.assertIsNone(monitor.task)
@@ -212,7 +353,16 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
 
         monitor = LiveMonitor(profile, profile.authorize(), detector,
                               CycleConfig(1, profile.min_interval_ms), handlers, resume_live=True)
+        with (patch("traffic_bot.live.open_controller") as launch,
+              self.assertLogs("traffic_bot.live", level="WARNING") as logs):
+            await monitor.start(self.app)
+        launch.assert_not_called()
+        self.assertIn("Retry-After", "\n".join(logs.output))
+        after = reopened.live_restriction()["retry_not_before"]
+        monitor = LiveMonitor(profile, profile.authorize(), detector,
+                              CycleConfig(1, profile.min_interval_ms), handlers, resume_live=True)
         with (patch("traffic_bot.live.open_controller", side_effect=browser),
+              patch("traffic_bot.live.time", return_value=after + 1),
               self.assertLogs("traffic_bot.live", level="INFO")):
             await monitor.start(self.app)
             await asyncio.wait_for(monitor.task, timeout=25)
@@ -268,6 +418,7 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         self.enqueue_live("new-during-pilot")
         self.assertEqual(await self.handlers.delivery.send(self.app.bot), (1, 0))
         self.enqueue_live("retry-by-owner")
+        self.assertTrue(self.store.begin_attempt("live:retry-by-owner", ADMIN))
         self.store.finish_attempt("live:retry-by-owner", ADMIN, "TimedOut")
         await self.command(ADMIN, "/retry")
         self.assertEqual([msg["chat_id"] for msg in self.api.notifications()], [ADMIN] * 3)
@@ -287,12 +438,12 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         await self.command(RECIPIENT, "/start")
         welcome = self.api.messages[-1]
         self.assertIn("Подписка активна", welcome["text"])
-        self.assertIn("Мониторинг временно недоступен", welcome["text"])
-        self.assertNotIn("admin:", str(welcome["reply_markup"]))
+        self.assertIn("Получение данных с карты на паузе", welcome["text"])
+        self.assertNotIn("admin:", str(welcome.get("reply_markup")))
         for word in ("DEMO", "Replay", "RES-001", "демо", "симулятор"):
             self.assertNotIn(word, welcome["text"])
         await self.callback(RECIPIENT, "status", section="user")
-        self.assertIn("Подписка активна", self.api.edits[-1]["text"])
+        self.assertFalse(self.api.edits)
         for cmd in ("/admin", "/status", f"/add {OTHER_RECIPIENT}", f"/remove {RECIPIENT}",
                     f"/disable {RECIPIENT}", "/demo", "/replay", "/test", "/retry", "/pause", "/resume"):
             await self.command(RECIPIENT, cmd)
@@ -317,7 +468,7 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Аня &lt;b&gt;&amp;", request["text"])
         self.assertIn(f"admin:approve:{RECIPIENT}", str(request["reply_markup"]))
         self.assertEqual(welcome["chat_id"], RECIPIENT)
-        self.assertIn("Ожидает подключения", welcome["text"])
+        self.assertIn("Заявка отправлена", welcome["text"])
         self.assertFalse(self.store.is_active(RECIPIENT))
         self.assertTrue(self.enqueue_live("while-pending"))
         self.assertFalse(self.store.counts())
@@ -326,22 +477,24 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([message["chat_id"] for message in self.api.messages], [RECIPIENT])
         await self.callback(ADMIN, "recipients:pending:0")
         self.assertIn(f"admin:recipient:{RECIPIENT}", str(self.api.edits[-1]["reply_markup"]))
-        await self.callback(ADMIN, f"approve:{RECIPIENT}", group=True)
+        approve = admin_button(request, "approve:")
+        await self.callback(ADMIN, approve, group=True)
         self.assertTrue(self.api.callbacks[-1]["show_alert"])
         self.assertFalse(self.store.is_active(RECIPIENT))
-        await self.callback(ADMIN, f"approve:{RECIPIENT}")
+        await self.callback(ADMIN, approve)
         self.assertTrue(self.store.is_active(RECIPIENT))
-        self.assertIn("Подключение к ROADSignal подтверждено", self.api.messages[-1]["text"])
-        self.assertEqual(self.api.messages[-1]["chat_id"], RECIPIENT)
-        await self.callback(ADMIN, f"approve:{RECIPIENT}")
-        self.assertEqual(len(self.api.messages), 2)
-        self.assertIn("Запрос уже обработан", self.api.edits[-1]["text"])
+        self.assertIn("Подписка активна", self.api.edits[-2]["text"])
+        self.assertEqual(self.api.edits[-2]["chat_id"], RECIPIENT)
+        self.assertEqual(self.api.edits[-2]["message_id"], 1)
+        await self.callback(ADMIN, approve)
+        self.assertEqual(len(self.api.messages), 1)
+        self.assertIn("устарела", self.api.edits[-1]["text"])
         await self.command(OTHER_RECIPIENT, "/start")
-        await self.callback(ADMIN, f"decline:{OTHER_RECIPIENT}")
+        await self.callback(ADMIN, admin_button(self.api.messages[-2], "decline:"))
         await self.restart()
         await self.command(OTHER_RECIPIENT, "/start")
         self.assertEqual([message["chat_id"] for message in self.api.messages], [OTHER_RECIPIENT])
-        self.assertIn("Запрос отклонён", self.api.messages[-1]["text"])
+        self.assertIn("Заявка отклонена", self.api.messages[-1]["text"])
         self.assertFalse(self.store.is_active(OTHER_RECIPIENT))
         self.assertTrue(self.store.is_active(RECIPIENT))
 
@@ -352,14 +505,15 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         await self.command(ADMIN, f"/remove {RECIPIENT}")
         self.assertTrue(self.store.is_active(RECIPIENT))
         self.assertIn("Подтвердить отключение", str(self.api.messages[-1]["reply_markup"]))
-        await self.callback(ADMIN, f"disable_confirm:{RECIPIENT}")
+        await self.callback(ADMIN, admin_button(self.api.messages[-1], "disable_confirm:"))
         self.assertFalse(self.store.is_active(RECIPIENT))
         await self.command(ADMIN, "/retry")
         self.assertEqual(self.api.notifications(), [])
         self.assertEqual(self.store.counts(), {"cancelled": 1})
         await self.callback(ADMIN, "recipients:disabled:0")
         self.assertIn(f"admin:recipient:{RECIPIENT}", str(self.api.edits[-1]["reply_markup"]))
-        await self.callback(ADMIN, f"enable:{RECIPIENT}")
+        await self.callback(ADMIN, admin_button(self.api.edits[-1], f"recipient:{RECIPIENT}:"))
+        await self.callback(ADMIN, admin_button(self.api.edits[-1], "enable:"))
         self.assertTrue(self.store.is_active(RECIPIENT))
         await self.command(ADMIN, "/retry")
         self.assertEqual(self.api.notifications(), [])
@@ -467,7 +621,7 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         await self.restart(MOCK_LIVE_BOUNDS)
         with_point, with_link = self.api.messages
         self.assertEqual([message["chat_id"] for message in self.api.messages], [RECIPIENT, RECIPIENT])
-        self.assertTrue(with_point["text"].startswith("<b>🚨 Новое ДТП</b>"))
+        self.assertTrue(with_point["text"].startswith("<b>🚨 ДТП · Краснодар</b>"))
         self.assertEqual(with_link["reply_markup"]["inline_keyboard"][0][0]["url"], url + "verified-link")
         self.assertNotIn("45.034900", with_link["text"])
         await self.callback(ADMIN, "demo_confirm")
@@ -487,11 +641,11 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ДТП в последнем наблюдении · 1", status)
         self.assertNotIn("🟢", status)
         self.store.add(RECIPIENT)
-        await self.callback(RECIPIENT, "status", section="user")
-        self.assertIn("Мониторинг временно недоступен", self.api.edits[-1]["text"])
+        await self.command(RECIPIENT, "/start")
+        self.assertIn("Подписка активна", self.api.messages[-1]["text"])
         self.handlers.set_monitor_status("running", self.handlers.latest_cycle | {"data_freshness": "confirmed"})
-        await self.callback(RECIPIENT, "status", section="user")
-        self.assertIn("Уведомления будут поступать автоматически", self.api.edits[-1]["text"])
+        await self.command(RECIPIENT, "/start")
+        self.assertIn("Подтверждённые ДТП будут появляться", self.api.messages[-1]["text"])
 
         start = datetime.fromisoformat(today_utc()[0])
         with event_store(self.store.live_parser_path) as db, db:
@@ -514,6 +668,7 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         self.store.add(RECIPIENT)
         for message_id, identifier in enumerate(("old", "today"), start=1):
             self.assertTrue(self.enqueue_live(identifier))
+            self.assertTrue(self.store.begin_attempt(f"live:{identifier}", RECIPIENT))
             self.store.finish_attempt(f"live:{identifier}", RECIPIENT, None, message_id=message_id,
                                       message_kind="text", event_status="ACTIVE")
         with self.store.connection() as db:
@@ -578,8 +733,8 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         parsed_ids = set()
         for message in self.api.messages:
             self.assertEqual(message["chat_id"], RECIPIENT)
-            self.assertTrue(message["text"].startswith("<b>🚨 Новое ДТП</b>"))
-            self.assertIn("Время в карточке: 1 января, 08:15", message["text"])
+            self.assertTrue(message["text"].startswith("<b>🚨 ДТП · Краснодар</b>"))
+            self.assertNotIn("Время в карточке", message["text"])
             self.assertIn("Средний ряд", message["text"])
             self.assertIn("Источник: Яндекс Карты", message["text"])
             self.assertNotIn("Тестовый автор", message["text"])
@@ -727,7 +882,7 @@ dpr = 1
         button = message["reply_markup"]["inline_keyboard"][0][0]
         self.assertEqual(parse_qs(urlsplit(button["url"]).query)["trfev"], ["fixture-trfev"])
         self.assertNotIn("45.035470", message["text"])
-        self.assertIn("Местоположение доступно по ссылке", message["text"])
+        self.assertIn("Место указано на карте", message["text"])
         persisted, = self.store.incidents(0, 1)
         self.assertIsNone(persisted["location"])
         self.assertEqual(persisted["verified_window_bounds"], {
@@ -893,7 +1048,7 @@ class NotificationTests(unittest.TestCase):
         text, markup = notification({
             "source": "yandex_live", "card": {"address": None, "shown_time": None, "description": None},
         })
-        self.assertEqual(text, "<b>🚨 Новое ДТП</b>\n\nИсточник: Яндекс Карты")
+        self.assertEqual(text, "<b>🚨 ДТП · Краснодар</b>\n\n🔴 Отметка активна\n\nИсточник: Яндекс Карты")
         self.assertIsNone(markup)
 
     def test_approximate_location_and_time_label(self):
@@ -902,11 +1057,11 @@ class NotificationTests(unittest.TestCase):
             "card": {"shown_time": "2 декабря, 10:28", "description": "Средний ряд"},
             "location": {"coordinates": {"latitude": 45.03, "longitude": 39.03}, "accuracy": "approximate"},
         })
-        self.assertIn("45.030000, 39.030000 (приблизительно)", text)
-        self.assertIn("Время в карточке: 2 декабря, 10:28", text)
-        self.assertIn("📝 Средний ряд", text)
+        self.assertNotIn("45.030000", text)
+        self.assertNotIn("Время в карточке", text)
+        self.assertIn("🚗 Средний ряд", text)
         button = markup.inline_keyboard[0][0]
-        self.assertEqual(button.text, "📍 Открыть на карте")
+        self.assertEqual(button.text, "Открыть в Яндекс Картах")
         query = parse_qs(urlsplit(button.url).query)
         self.assertEqual(query["ll"], ["39.030000,45.030000"])
         self.assertEqual(query["pt"], query["ll"])
@@ -922,18 +1077,18 @@ class NotificationTests(unittest.TestCase):
         self.assertIn("<b>Ростовское &lt;шоссе&gt;</b>", text)
         self.assertIn("&lt;b&gt;Средний ряд&lt;/b&gt; &amp;", text)
         self.assertLess(len(text.encode("utf-16-le")) // 2, 4096)
-        self.assertIn("Время в карточке: 2 декабря, 17:41", text)
+        self.assertNotIn("Время в карточке", text)
         self.assertNotIn("00:43", text)
         self.assertNotIn("Тестовый автор", text)
         self.assertNotIn("fixture-id", text)
         self.assertEqual(markup.inline_keyboard[0][0].url, event["event_url"])
 
         text, link_markup = notification({**event, "card": {"shown_time": "2026-12-02T14:41:00Z"}})
-        self.assertIn("📍 Местоположение доступно по ссылке", text)
+        self.assertIn("📍 Место указано на карте", text)
         self.assertEqual(link_markup.inline_keyboard[0][0].url, event["event_url"])
-        self.assertIn("Время в карточке: 17:41 МСК", text)
+        self.assertNotIn("Время в карточке", text)
         self.assertNotIn("45.04", text)
         text, markup = notification({**event, "card": {}, "status": "REMOVED", "trfev": "different-id"})
-        self.assertIn("🟢 Отметка снята с карты", text)
+        self.assertIn("✅ ДТП снято с карты", text)
         self.assertNotIn("Время в карточке", text)
         self.assertIsNone(markup)

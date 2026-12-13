@@ -1,0 +1,139 @@
+"""Verify recipient isolation using temporary SQLite stores, without live traffic."""
+
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from telegram.error import RetryAfter
+
+from experiments.traffic_canvas.coverage import Bounds
+from experiments.traffic_canvas.state import event_store
+from traffic_parser.history import ParserState
+
+from .delivery import Delivery
+from .health import MonitorHealth
+from .live import LiveDeliveryQueue
+from .storage import TelegramStore
+
+
+class FirstTextTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.store = TelegramStore(Path(temp.name) / "bot.db")
+        for chat in (1, 2, 3):
+            self.store.add(chat)
+        self.delivery = Delivery(self.store, Bounds(38.9, 45, 39.1, 45.1),
+                                 attach_map_preview=True, require_complete_live_alerts=True)
+
+    def add_event(self, identifier):
+        event = {
+            "trfev": identifier, "source": "yandex_live", "origin": "live", "confirmed": True,
+            "observation_valid": True, "location": {"coordinates": {"latitude": 45.03, "longitude": 38.98}},
+            "event_url": f"https://yandex.com/maps/35/krasnodar/traffic/?ll=39.01,45.04&trfev={identifier}",
+        }
+        with event_store(self.store.live_parser_path) as db, db:
+            ParserState(db, None, "yandex_live")
+            db.execute("INSERT INTO parser_events (trfev, payload) VALUES (?, ?)", (identifier, json.dumps(event)))
+        self.assertTrue(self.store.enqueue("live:" + identifier, event, initial_text=True))
+
+    async def test_slow_chat_cannot_block_peers_or_duplicate_initial_text(self):
+        self.add_event("first")
+        seen, release, others = [], asyncio.Event(), asyncio.Event()
+
+        async def send_message(chat_id, **kwargs):
+            seen.append((chat_id, kwargs["text"]))
+            if chat_id == 1:
+                await release.wait()
+            elif len(seen) == 3:
+                others.set()
+            return SimpleNamespace(message_id=100 + chat_id)
+
+        bot = SimpleNamespace(send_message=send_message)
+        work = asyncio.create_task(self.delivery.send(bot, early=True))
+        try:
+            await asyncio.wait_for(others.wait(), 2)
+        finally:
+            release.set()
+            await work
+        self.assertEqual(work.result(), (3, 0))
+        self.assertEqual(len({text for _, text in seen}), 1)
+        self.assertEqual(await self.delivery.send(bot, early=True), (0, 0))
+        self.assertEqual(len(seen), 3)
+
+    async def test_media_in_flight_does_not_hold_next_text(self):
+        self.add_event("first")
+        gate, editing, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        texts, edits = [], []
+
+        async def send_message(chat_id, **kwargs):
+            texts.append(chat_id)
+            if len(texts) == 6:
+                done.set()
+            return SimpleNamespace(message_id=len(texts))
+
+        async def edit_message_media(chat_id, message_id, **kwargs):
+            editing.set()
+            await gate.wait()
+            edits.append((chat_id, message_id))
+            return SimpleNamespace(message_id=message_id, photo=True)
+
+        bot = SimpleNamespace(send_message=send_message, edit_message_media=edit_message_media)
+        self.assertEqual(await self.delivery.send(bot, early=True), (3, 0))
+        with event_store(self.store.live_parser_path) as db, db:
+            db.execute("INSERT INTO parser_map_previews (trfev, image, kind) VALUES (?, ?, 'detail')",
+                       ("first", b"\xff\xd8\xff\xd9"))
+        queue = LiveDeliveryQueue(self.delivery, Event(), fast_overview=True)
+        queue.access_allowed = lambda: True
+        task = asyncio.create_task(queue.run(bot))
+        try:
+            queue.notify_cycle((), True)
+            await asyncio.wait_for(editing.wait(), 2)
+            self.add_event("second")
+            queue.notify_initial()
+            await asyncio.wait_for(done.wait(), 2)
+            self.assertEqual(edits, [])
+        finally:
+            gate.set()
+            queue.stop_event.set()
+            queue.ready.set()
+            await asyncio.wait_for(task, 2)
+        self.assertEqual(sorted(edits), [(1, 1), (2, 2), (3, 3)])
+        self.assertEqual(self.store.counts(), {"sent": 6})
+
+    async def test_retry_after_stops_new_reservations(self):
+        self.add_event("first")
+        calls = []
+
+        async def send_message(chat_id, **kwargs):
+            calls.append(chat_id)
+            raise RetryAfter(30)
+
+        bot = SimpleNamespace(send_message=send_message)
+        self.assertEqual(await self.delivery.send(bot, early=True), (0, 1))
+        self.assertEqual(calls, [1])
+        self.assertFalse(self.store.delivery_ready())
+        self.assertEqual(self.store.counts(), {"pending": 3})
+
+    async def test_health_notices_only_on_transitions(self):
+        with patch("traffic_bot.health.monotonic", return_value=0) as clock:
+            health = MonitorHealth()
+            self.add_event("first")
+            self.assertIsNone(health.check(self.store, None))
+            clock.return_value = 65
+            self.assertIn("минуты", health.check(self.store, None))
+            clock.return_value = 80
+            self.assertIsNone(health.check(self.store, None))
+            clock.return_value = 310
+            health.observe({"full_overview": True, "data_freshness": "confirmed"})
+            self.assertIn("слоя", health.check(self.store, None))
+            self.store.set_sending(False)
+            clock.return_value = 316
+            health.observe({"full_overview": True, "data_freshness": "confirmed",
+                            "road_event_layer": {"version": "2026.12.13.12.10.00"}})
+            self.assertIn("🟢", health.check(self.store, None))

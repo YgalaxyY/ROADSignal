@@ -12,6 +12,7 @@ from threading import Event
 from time import monotonic, time
 
 from playwright.sync_api import Error as PlaywrightError
+from telegram import BotCommandScopeChat
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
 
@@ -23,6 +24,7 @@ from traffic_parser.history import utc_now
 from traffic_parser.yandex import YandexMapAdapter, YandexMapsSource
 
 from .delivery import alert_overview_location
+from .health import MonitorHealth
 from .panel import last_success
 from .watchdog import BOT, WorkerProgress
 
@@ -109,6 +111,7 @@ class LiveDeliveryQueue:
         self.stop_event = stop_event
         self.fast_overview = fast_overview
         self.ready = asyncio.Event()
+        self.edit_ready = asyncio.Event()
         self.delivery.wake_retry_queue = self.ready.set
         self.retry_checked_through = 0.0
         self.initial_waiting = False
@@ -174,7 +177,30 @@ class LiveDeliveryQueue:
                 pass
 
     async def run(self, bot):
-        LOG.info("telegram_live_queue_started")
+        LOG.info("telegram_live_queue_started parallel_chats=6 parallel_edits=3")
+        # A media upload can take several seconds. Keep accepting first texts
+        # while it is in flight, without ever racing two edits of one message.
+        async with asyncio.TaskGroup() as group:
+            group.create_task(self.run_edits(bot))
+            try:
+                await self.run_sends(bot)
+            finally:
+                self.edit_ready.set()
+
+    async def run_edits(self, bot):
+        while not self.stop_event.is_set():
+            await self.edit_ready.wait()
+            self.edit_ready.clear()
+            if self.pause_edits():
+                continue
+            try:
+                await self.delivery.update_live_messages(bot, should_pause=self.pause_edits)
+            except (OSError, sqlite3.Error) as error:
+                self.edits_waiting = True
+                self.record_counts((0, 1))
+                LOG.warning("telegram_live_edit_queue_failed error=%s", type(error).__name__)
+
+    async def run_sends(self, bot):
         while not self.stop_event.is_set():
             await self.wait_for_work()
             self.ready.clear()
@@ -185,7 +211,8 @@ class LiveDeliveryQueue:
                 verified_overview_ids = self.verified_overview_ids
                 initial = await self.delivery.send(
                     bot, early=True, observed_ids=verified_overview_ids, fast_overview=self.fast_overview,
-                    should_pause=lambda: self.paused() or self.verified_overview_ids != verified_overview_ids,
+                    should_pause=lambda: (self.initial_waiting or self.paused()
+                                          or self.verified_overview_ids != verified_overview_ids),
                 )
                 self.record_counts(initial)
                 if self.fast_overview and initial[0]:
@@ -200,7 +227,7 @@ class LiveDeliveryQueue:
                     ))
                 if self.edits_waiting and not self.initial_waiting and not self.paused():
                     self.edits_waiting = False
-                    await self.delivery.update_live_messages(bot, should_pause=self.pause_edits)
+                    self.edit_ready.set()
             except (OSError, sqlite3.Error) as error:
                 self.record_counts((0, 1))
                 LOG.warning("telegram_live_queue_failed error=%s", type(error).__name__)
@@ -233,6 +260,8 @@ class LiveMonitor:
         self.managed = False
         self.managed_exit = ManagedLiveExit.STOPPED
         self.progress = None
+        self.health = MonitorHealth()
+        self.diagnostic = None
 
     async def start(self, application, *, stop_file=None):
         restriction = self.handlers.store.live_restriction()
@@ -295,6 +324,16 @@ class LiveMonitor:
         self.progress = WorkerProgress.attach()
         self.stop_watcher = asyncio.create_task(self.watch_managed(application, stop_file))
         await self.start(application, stop_file=stop_file)
+        if not self.handlers.owner_only and not self.stop_event.is_set():
+            try:
+                await application.bot.set_my_commands(
+                    [("admin", "Панель управления и подписчики"), ("status", "Состояние карты и рассылки")],
+                    scope=BotCommandScopeChat(chat_id=self.handlers.admin_id),
+                )
+                LOG.info("telegram_owner_menu_ready")
+            except TelegramError as error:
+                # Inline navigation via /start and /admin is independent of the menu shortcut.
+                LOG.warning("telegram_owner_menu_unavailable error=%s", type(error).__name__)
         if self.task is None:
             if self.managed_exit != ManagedLiveExit.RESTRICTED:
                 application.stop_running()
@@ -337,7 +376,18 @@ class LiveMonitor:
                         return
                     self.task = None
                     LOG.info("Telegram работает, источник LIVE на паузе")
+                    self.send_diagnostic(application.bot,
+                                         "🔴 Карта приостановлена из-за ограничения доступа. "
+                                         "Бот работает. Состояние доступно в /admin.")
+                elif self.task is not None and self.managed_exit != ManagedLiveExit.RESTRICTED:
+                    if notice := self.health.check(self.handlers.store, self.handlers.delivery.recipient_id):
+                        self.send_diagnostic(application.bot, notice)
             await asyncio.sleep(0.5)
+
+    def send_diagnostic(self, bot, text):
+        if self.diagnostic is not None and not self.diagnostic.done():
+            self.diagnostic.cancel()
+        self.diagnostic = asyncio.create_task(self.notify_admin(bot, text))
 
     async def stop(self, _application):
         self.stop_event.set()
@@ -348,6 +398,11 @@ class LiveMonitor:
             with suppress(asyncio.CancelledError):
                 await self.stop_watcher
             self.stop_watcher = None
+        if self.diagnostic is not None:
+            self.diagnostic.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.diagnostic
+            self.diagnostic = None
         try:
             if self.task is not None:
                 await self.task
@@ -506,6 +561,8 @@ class LiveMonitor:
                     LOG.info("LIVE · успешный цикл %s · сохранённая пауза снята", record["cycle"])
                 if resuming is None:
                     loop.call_soon_threadsafe(self.handlers.set_monitor_status, "running", record)
+                    if self.managed:
+                        loop.call_soon_threadsafe(self.health.observe, record)
                     if can_publish and record["application_ready"] is True:
                         queue_ready = True
                 observed_ids = verified_overview_ids = ()
@@ -693,7 +750,7 @@ class LiveMonitor:
                                   first_delivery_pending=first_delivery_pending if fast_overview_enabled else None,
                                   photo_location=photo_location if fast_overview_enabled else None,
                                   sector_profile=self.sector_profile, sector_needs_location=sector_needs_location,
-                                  vector_alerts=self.handlers.owner_only and fast_overview_enabled and self.managed,
+                                  vector_alerts=fast_overview_enabled and self.managed,
                                   save_sector_reference=self.handlers.owner_only and self.sector_profile is not None)
                 finally:
                     adapter.persist_restriction()

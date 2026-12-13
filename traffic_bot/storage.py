@@ -28,6 +28,7 @@ class Recipient:
     display_name: str | None
     requested_at: str | None
     request_notified_at: str | None
+    revision: str
 
 
 @dataclass(frozen=True)
@@ -46,7 +47,7 @@ class MessageEdit:
 
 RECIPIENT_FIELDS = """
     chat_id, CASE WHEN active = 1 THEN 'active' ELSE COALESCE(request_status, 'disabled') END AS status,
-    display_name, requested_at, request_notified_at
+    display_name, requested_at, request_notified_at, revision
 """
 
 
@@ -122,6 +123,7 @@ class TelegramStore:
                     ("display_name", "TEXT"), ("requested_at", "TEXT"), ("request_notified_at", "TEXT"),
                     ("request_status", "TEXT CHECK (request_status IN ('pending', 'declined'))"),
                     ("catchup_requested_at", "TEXT"), ("subscription_message_id", "INTEGER"),
+                    ("revision", "TEXT"),
                 )),
                 ("telegram_deliveries", (
                     ("sent_at", "TEXT"),
@@ -151,6 +153,8 @@ class TelegramStore:
                                 UPDATE telegram_recipients SET catchup_requested_at = ?
                                 WHERE active = 1 AND requested_at IS NOT NULL
                             """, (utc_now(),))
+            # A button belongs to one subscription state, even across a restart or re-registration.
+            db.execute("UPDATE telegram_recipients SET revision = lower(hex(randomblob(6))) WHERE revision IS NULL")
             db.execute("""
                 UPDATE telegram_deliveries SET status = 'cancelled', last_error = 'non_live_event'
                 WHERE event_key NOT GLOB 'live:*' AND event_key NOT GLOB 'publication:*'
@@ -175,29 +179,33 @@ class TelegramStore:
             db.execute("PRAGMA foreign_keys = ON")
             yield db
 
-    def add(self, chat_id: int):
+    def add(self, chat_id: int, *, only_new=False) -> bool:
         with self.connection() as db:
-            db.execute("""
-                INSERT INTO telegram_recipients (chat_id, active, catchup_requested_at) VALUES (?, 1, ?)
+            changed = db.execute("""
+                INSERT INTO telegram_recipients (chat_id, active, catchup_requested_at, revision)
+                VALUES (?, 1, ?, lower(hex(randomblob(6))))
                 ON CONFLICT (chat_id) DO UPDATE SET active = 1, request_status = NULL,
+                    revision = CASE WHEN active = 0 THEN excluded.revision ELSE revision END,
                     catchup_requested_at = CASE WHEN active = 0 THEN excluded.catchup_requested_at
                                                 ELSE catchup_requested_at END
-            """, (chat_id, utc_now()))
-            if self._legacy_invites:
+                WHERE NOT ?
+            """, (chat_id, utc_now(), only_new)).rowcount
+            if changed and self._legacy_invites:
                 db.execute("UPDATE telegram_recipients SET awaiting_start = 0 WHERE chat_id = ?", (chat_id,))
+        return changed == 1
 
     def register_start(self, chat_id: int, display_name: str | None) -> Recipient:
         with self.connection() as db:
             requested_at = utc_now()
             db.execute("""
-                INSERT INTO telegram_recipients (chat_id, active, display_name, requested_at, request_status)
-                VALUES (?, 0, ?, ?, 'pending')
+                INSERT INTO telegram_recipients (chat_id, active, display_name, requested_at, request_status, revision)
+                VALUES (?, 0, ?, ?, 'pending', lower(hex(randomblob(6))))
                 ON CONFLICT (chat_id) DO UPDATE SET display_name = COALESCE(excluded.display_name, display_name)
             """, (chat_id, display_name, requested_at))
             if self._legacy_invites:
                 db.execute("""
                     UPDATE telegram_recipients SET awaiting_start = 0, request_status = 'pending',
-                        requested_at = COALESCE(requested_at, ?)
+                        requested_at = COALESCE(requested_at, ?), revision = lower(hex(randomblob(6)))
                     WHERE chat_id = ? AND active = 0 AND awaiting_start = 1
                 """, (requested_at, chat_id))
             row = db.execute(f"SELECT {RECIPIENT_FIELDS} FROM telegram_recipients WHERE chat_id = ?",
@@ -211,19 +219,22 @@ class TelegramStore:
                 WHERE chat_id = ? AND request_status = 'pending'
             """, (utc_now(), chat_id))
 
-    def decide_request(self, chat_id: int, *, approve: bool) -> bool:
+    def decide_request(self, chat_id: int, *, approve: bool, revision: str | None = None) -> bool:
         with self.connection() as db:
             return db.execute("""
-                UPDATE telegram_recipients SET active = ?, request_status = ?, catchup_requested_at = ?
-                WHERE chat_id = ? AND active = 0 AND request_status = 'pending'
-            """, (int(approve), None if approve else "declined", utc_now() if approve else None, chat_id)).rowcount == 1
+                UPDATE telegram_recipients SET active = ?, request_status = ?, catchup_requested_at = ?,
+                    revision = lower(hex(randomblob(6)))
+                WHERE chat_id = ? AND active = 0 AND request_status = 'pending' AND (? IS NULL OR revision = ?)
+            """, (int(approve), None if approve else "declined", utc_now() if approve else None,
+                  chat_id, revision, revision)).rowcount == 1
 
-    def enable(self, chat_id: int) -> bool:
+    def enable(self, chat_id: int, *, revision: str | None = None) -> bool:
         with self.connection() as db:
             return db.execute("""
-                UPDATE telegram_recipients SET active = 1, catchup_requested_at = ?
-                WHERE chat_id = ? AND active = 0 AND request_status IS NULL
-            """, (utc_now(), chat_id)).rowcount == 1
+                UPDATE telegram_recipients SET active = 1, catchup_requested_at = ?, request_status = NULL,
+                    revision = lower(hex(randomblob(6)))
+                WHERE chat_id = ? AND active = 0 AND request_status IS NOT 'pending' AND (? IS NULL OR revision = ?)
+            """, (utc_now(), chat_id, revision, revision)).rowcount == 1
 
     def subscription_message_id(self, chat_id: int) -> int | None:
         with self.connection() as db:
@@ -245,25 +256,47 @@ class TelegramStore:
                              (chat_id,)).fetchone()
         return Recipient(*row) if row else None
 
-    def recipients(self, status: str, offset: int, limit: int) -> list[Recipient]:
+    def recipient_counts(self, owner_id: int) -> dict[str, int]:
+        with self.connection() as db:
+            return dict(db.execute(f"""
+                SELECT status, count(*) FROM (SELECT {RECIPIENT_FIELDS} FROM telegram_recipients
+                                              WHERE chat_id <> ?) GROUP BY status
+            """, (owner_id,)))
+
+    def recipients(self, status: str, offset: int, limit: int, *, exclude_id: int | None = None) -> list[Recipient]:
         with self.connection() as db:
             rows = db.execute(f"""
-                SELECT {RECIPIENT_FIELDS} FROM telegram_recipients WHERE status = ?
+                SELECT {RECIPIENT_FIELDS} FROM telegram_recipients WHERE status = ? AND chat_id IS NOT ?
                 ORDER BY requested_at DESC, chat_id DESC LIMIT ? OFFSET ?
-            """, (status, limit, offset)).fetchall()
+            """, (status, exclude_id, limit, offset)).fetchall()
         return [Recipient(*row) for row in rows]
 
-    def disable(self, chat_id: int) -> bool:
+    def disable(self, chat_id: int, *, revision: str | None = None) -> bool:
         with self.connection() as db:
             changed = db.execute("""
-                UPDATE telegram_recipients SET active = 0, catchup_requested_at = NULL
-                WHERE chat_id = ? AND active = 1
-            """, (chat_id,)).rowcount
+                UPDATE telegram_recipients SET active = 0, catchup_requested_at = NULL,
+                    revision = lower(hex(randomblob(6)))
+                WHERE chat_id = ? AND active = 1 AND (? IS NULL OR revision = ?)
+            """, (chat_id, revision, revision)).rowcount
+            if not changed:
+                return False
             db.execute("""
                 UPDATE telegram_deliveries SET status = 'cancelled'
                 WHERE chat_id = ? AND status IN ('pending', 'failed')
             """, (chat_id,))
-        return changed == 1
+        return True
+
+    def delete_recipient(self, chat_id: int, *, owner_id: int, revision: str) -> bool:
+        if chat_id == owner_id:
+            return False
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM telegram_recipients WHERE chat_id = ? AND revision = ?",
+                              (chat_id, revision)).fetchone():
+                return False
+            db.execute("DELETE FROM telegram_deliveries WHERE chat_id = ?", (chat_id,))
+            db.execute("DELETE FROM telegram_recipients WHERE chat_id = ?", (chat_id,))
+        return True
 
     def is_active(self, chat_id: int) -> bool:
         with self.connection() as db:
@@ -682,6 +715,8 @@ class TelegramStore:
                            and event_key.startswith("live:") and bool(event_key[5:].strip()))
         sent_at = utc_now() if status == "sent" else None
         with self.connection() as db:
+            # Only pre-send validation can cancel without a reservation. A removed chat
+            # can re-subscribe while Telegram is answering and get a new pending row.
             changed = db.execute("""
                 UPDATE telegram_deliveries SET status = ?, last_error = ?, sent_at = ?,
                     message_id = ?, message_kind = ?, message_event_status = ?, message_place_key = ?,
@@ -689,10 +724,11 @@ class TelegramStore:
                     message_details_pending = CASE WHEN attempts = 1 OR retry_not_before IS NOT NULL THEN ? ELSE 0 END,
                     retry_not_before = NULL
                 WHERE event_key = ? AND chat_id = ?
-                    AND (status IN ('pending', 'failed')
-                         OR (status = 'cancelled' AND last_error = 'delivery_unconfirmed' AND ? IS NOT NULL))
+                    AND ((? AND status IN ('pending', 'failed') AND last_error IS NOT 'delivery_unconfirmed')
+                         OR (last_error = 'delivery_unconfirmed' AND
+                             (status = 'failed' OR (status = 'cancelled' AND ? IS NOT NULL))))
             """, (status, error, sent_at, message_id, message_kind, event_status, place_key,
-                  telegram_message_at, int(details_pending), event_key, chat_id, message_id)).rowcount
+                  telegram_message_at, int(details_pending), event_key, chat_id, cancelled, message_id)).rowcount
             if changed and message_id is not None and event_status == "ACTIVE" and event_key.startswith("live:"):
                 # The write transaction identifies the first regular alert, including across restarts.
                 first = db.execute("""
