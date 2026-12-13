@@ -104,13 +104,18 @@ class SectorCardReader:
                 continue
             saved = previous.get(position)
             same = saved is not None and self.source.overview_marker_matches(saved.fingerprint, fingerprint)
-            if not same:
-                saved = _Sighting(fingerprint, frame.batch[0], frame.snapshot.observed_at)
-            elif saved.version != frame.batch[0]:
-                # Never attribute a prior layer's ID to these pixels. Retain the click
-                # cooldown for ordering only, not for presence or publication.
+            if not same or saved.version != frame.batch[0]:
+                # Closing a balloon changes pixels around the icon. Keep only the
+                # click deadline at an uninterrupted, isolated pixel position.
+                # A different layer also needs the strict pixel match. Never
+                # transfer a card ID or first-seen time to the new observation.
+                keep_deadline = (saved is not None and saved.checked
+                                 and not saved.fingerprint[3] and not fingerprint[3]
+                                 and saved.fingerprint[:2] == fingerprint[:2]
+                                 and (same or saved.version == frame.batch[0]))
                 saved = _Sighting(fingerprint, frame.batch[0], frame.snapshot.observed_at,
-                                  attempted_at=saved.attempted_at)
+                                  checked=keep_deadline,
+                                  attempted_at=saved.attempted_at if same or keep_deadline else -math.inf)
             sightings[position] = saved
         if outside and self.outside.get(name) != (frame.batch[0], outside):
             LOG.info("sector_%s_skip_outside_city batch=%s positions=%s", name, frame.batch[0],
@@ -257,6 +262,7 @@ class SectorCardReader:
             return "failed"
         sighting = self.sightings[(hit.x, hit.y)]
         sighting.attempted_at = time.monotonic()
+        sighting.checked = False
         LOG.info("sector_%s_click position=%d:%d first_candidate_at=%s batch=%s",
                  frame.snapshot.camera["sector_name"], hit.x, hit.y, sighting.first_at, frame.batch[0])
         self.phase = "read"

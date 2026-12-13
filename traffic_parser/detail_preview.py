@@ -237,6 +237,14 @@ def capture_card_png(page, region, deadline, *, clip=None):
     return page.screenshot(clip=clip, **options) if clip is not None else region.screenshot(**options)
 
 
+def _capture_marker_clip(page, clip, deadline):
+    # Only for internal ID/position checks. Leave the alert photo, controls,
+    # access prompts, and the card's layout and hit area untouched.
+    selector = BALLOON.removesuffix(":visible")
+    return page.screenshot(clip=clip, scale="css", timeout=_remaining_ms(deadline),
+                           style=f"{selector} {{ opacity: 0 !important; transition: none !important; }}")
+
+
 class BackgroundMapPage:
     """Own one registered public-map slot without selecting it in the browser."""
 
@@ -334,6 +342,7 @@ class DetailPreviewStepper(BackgroundMapPage):
         self.confirmed_location = None
         self.location_sampled = False
         self.pending_anchor = None
+        self.obscured_anchor = None
         self.passive_steps = 0
         self.last_wait = None
         self.probe = {}
@@ -519,8 +528,16 @@ class DetailPreviewStepper(BackgroundMapPage):
                     and (stop_event is None or not stop_event.is_set())):
                 self.adapter.check_halted()
                 self._publish_location(replace(target.location, address=address), on_location)
+        anchor = (revision, camera, geometry["anchorX"], geometry["anchorY"])
+        marker_only = self.location_only and clip is not None and self.obscured_anchor == anchor
         try:
-            png = capture_card_png(self.page, self.region, deadline, clip=clip)
+            if marker_only:
+                # The last ordinary clip was inconclusive. Use a second passive
+                # frame of the same selected card, verified again after capture.
+                self.adapter.check_access(self.page)
+                png = _capture_marker_clip(self.page, clip, deadline)
+            else:
+                png = capture_card_png(self.page, self.region, deadline, clip=clip)
         except PlaywrightTimeout:
             self.adapter.check_halted()
             if location_probe and not self.location_only:
@@ -535,6 +552,11 @@ class DetailPreviewStepper(BackgroundMapPage):
         if stop_event is not None and stop_event.is_set():
             return DetailStep("failed", reason="stopped")
         hit = self._matched_hit(png, geometry, clip) if target.coarse or self.location_only else None
+        if self.location_only:
+            self.obscured_anchor = anchor if hit is None and not marker_only else None
+            if marker_only and hit is not None:
+                LOG.info("sector_refinement_marker_under_card trfev=%s zoom=%g position=%d:%d",
+                         target.identifier, camera.zoom, hit.x, hit.y)
         location = None
         if projection and (hit is not None or target.coarse):
             location = self._pin_location(geometry, camera, hit)
@@ -544,7 +566,6 @@ class DetailPreviewStepper(BackgroundMapPage):
             if location.method == "public_card_footprint":
                 # The balloon can hide the selected icon. Require a second stable
                 # observation of this ID on the same tiles before aiming at its tip.
-                anchor = (revision, camera, geometry["anchorX"], geometry["anchorY"])
                 if self.pending_anchor != anchor:
                     self.pending_anchor = anchor
                     return self._wait("confirming_card_anchor")
@@ -628,7 +649,7 @@ class DetailPreviewStepper(BackgroundMapPage):
             elif self.target is None:
                 if not allow_setup:
                     return self._wait("action_deferred")
-                self.target = _target(event)
+                self.target = _target(event, recenter=self.location_only)
                 self.started_at = time.monotonic()
                 if self.source.snapshot is not None:
                     self.projection = self.source.snapshot.camera
@@ -723,6 +744,7 @@ class DetailPreviewStepper(BackgroundMapPage):
             return False
         self.target, self.started_at, self.navigated_at = target, time.monotonic(), None
         self.pending_anchor = None
+        self.obscured_anchor = None
         return True
 
     def _expired(self):
