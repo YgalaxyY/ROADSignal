@@ -401,7 +401,14 @@ class LiveMonitor:
                         frames = traceback.extract_tb(error.__traceback__, limit=-6)
                         LOG.error("LIVE · непредвиденное завершение · %s · %s", type(error).__name__,
                                   " > ".join(f"{frame.name}:{frame.lineno}" for frame in frames))
-                    restriction = self.handlers.store.live_restriction()
+                    try:
+                        restriction = self.handlers.store.live_restriction()
+                    except (OSError, sqlite3.Error) as error:
+                        # Do not lose the stop-file watcher or infer access
+                        # from a missing read. Retry only the local database.
+                        LOG.warning("map_pause_read_failed error=%s", type(error).__name__)
+                        await asyncio.sleep(0.5)
+                        continue
                     if restriction:
                         # A failed recovery keeps the bot, the original pause and its controls.
                         self.managed_exit = ManagedLiveExit.RESTRICTED
@@ -501,7 +508,7 @@ class LiveMonitor:
         edit_after = 0.0
         last_road_event_layer = None
         early_counts = Counter()
-        queue_counts = (0, 0)
+        queue_counts = self.delivery_queue.counts if self.delivery_queue is not None else (0, 0)
         queue_ready = False
 
         def refresh_for_new_subscribers():

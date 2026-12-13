@@ -372,6 +372,24 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await monitor.stop(app)
 
+    async def test_map_pause_read_error_keeps_stop_watcher_and_does_not_restart_map(self):
+        monitor = LiveMonitor(Mock(attach_map_preview=False), Mock(), Mock(), Mock(), self.handlers)
+        monitor.managed_exit = ManagedLiveExit.RESTRICTED
+        monitor.task = asyncio.get_running_loop().create_future()
+        monitor.task.set_result(None)
+        application = Mock(running=True)
+        stop = self.path.with_suffix(".stop")
+        self.store.set_live_restriction("CAPTCHA")
+        record = self.store.live_restriction()
+        monitor.send_diagnostic = Mock(side_effect=lambda *_: stop.touch())
+        with (patch.object(self.store, "live_restriction", side_effect=[sqlite3.OperationalError(), record]),
+              patch.object(monitor, "scan") as scan):
+            await asyncio.wait_for(monitor.watch_managed(application, stop), 4)
+        scan.assert_not_called()
+        monitor.send_diagnostic.assert_called_once()
+        application.stop_running.assert_called_once()
+        self.assertEqual(self.store.live_restriction(), record)
+
     async def test_continuous_live_keeps_http_429_stop_across_restarts(self):
         config, image = pilot_fixture(Path(self.directory.name))
         profile = LiveProfile.load(config)
