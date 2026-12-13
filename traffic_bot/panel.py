@@ -16,6 +16,9 @@ SYSTEM_VIEWS = {"home", "status", "sources", "settings", "stats", "diagnostics"}
 
 
 def source_can_read(phase, cycle):
+    coverage = cycle.get("coverage")
+    if coverage and coverage[0] < coverage[1]:
+        return False
     return (phase == "running" and cycle.get("frame_available") is True and cycle.get("application_ready") is True
             and cycle.get("status") in ("events", "empty"))
 
@@ -33,6 +36,9 @@ def source_status(phase, cycle):
         return "⚪ Мониторинг не запущен"
     if phase == "starting":
         return "🟡 Запуск мониторинга"
+    coverage = cycle.get("coverage")
+    if coverage and coverage[0] < coverage[1]:
+        return "🟡 Первый обход · ждём полный свежий кадр города"
     if not cycle.get("frame_available"):
         return "🔴 Кадр недоступен"
     if cycle.get("status") == "read_error":

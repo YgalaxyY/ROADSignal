@@ -552,6 +552,9 @@ class LiveMonitor:
                     last_road_event_layer = road_event_layer
                 successful = record["status"] in ("events", "empty")
                 can_publish = successful and not adapter.blocked and not self.stop_event.is_set()
+                coverage = record.get("coverage")
+                if self.managed and self.quiet_first_pass and self.profile.overview is not None:
+                    can_publish = can_publish and bool(coverage and coverage[0] == coverage[1] and coverage[1])
                 if (resuming is not None and can_publish and record["application_ready"] is True
                         and not record["invalidated_reads"]):
                     if not store.clear_live_restriction(resuming):

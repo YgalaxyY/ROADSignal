@@ -97,6 +97,23 @@ def diagnostics(directory, sequence, snapshot, candidates):
     (directory / f"{sequence:04d}-candidates.png").write_bytes(data.tobytes())
 
 
+def initial_city_ids(source, result, full_frame, status):
+    """Return all ID evidence for a clean baseline, or None for an incomplete pass."""
+    if (not full_frame or status not in ("empty", "events") or source.deferred_candidates
+            or result["invalidated_reads"] or result["unknown"] or result["read_errors"]
+            or result["delivery_errors"] or not (source.snapshot.camera or {}).get("overview_projection_verified")):
+        return None
+    accounted = len(result["events"]) + source.rejected + source.cached_candidates + source.outside_candidates
+    if accounted != len(source.candidates):
+        return None
+    identifiers = set(result["observed_ids"])
+    for marker in source.confirmed_overview_markers.values():
+        if not source.marker_checked_on_current_layer(marker):
+            return None
+        identifiers.add(marker.identifier)
+    return identifiers
+
+
 def run(source, detector, cycle_config, state_path, output_directory=None, output=emit, *, bounds=None,
         max_errors=5, diagnostic_limit=40, startup_ms=None, stop_event=None, quiet_first_pass=False,
         on_reobserved=None, retry_pending_details=None, force_reobserve=None, on_confirmed=None,
@@ -173,7 +190,10 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
 
     with event_store(state_path) as db, ExitStack() as cleanup:
         state = ParserState(db, timings, source.name)
-        covered = state.successful_areas() if quiet_first_pass else None
+        city_overview = isinstance(source, YandexMapsSource) and source.profile.overview is not None
+        verified_areas = state.successful_areas()
+        covered = verified_areas if quiet_first_pass else None
+        initial_vector_cutoffs = {}
         recovery_area = None
         recovery_batches = None
         recovery_candidates = deque()
@@ -213,12 +233,19 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
         def coverage_ready():
             return covered is None or bool(source.coverage_ids and source.coverage_ids <= covered)
 
+        def baseline_vector(event):
+            # A tile can finish before the first full screenshot yet be decoded
+            # only after the gate opens. Keep these IDs in history, silently.
+            cutoff = initial_vector_cutoffs.get(event.get("area_id"))
+            signal = event.get("vector_signal")
+            return cutoff and signal and signal["received_at"] <= cutoff
+
         def publish(event):
             # A durable notification from an initialized area can survive a restart
             # whose first frame is unavailable. Use the event's area when draining it.
             area = event.get("area_id")
-            initialized = area in covered if covered is not None and area else coverage_ready()
-            if initialized:
+            initialized = covered is None or (area in covered if area else coverage_ready())
+            if initialized and not baseline_vector(event):
                 timings.measure("terminal", output, {"kind": "new_event", "source": source.name, **event})
 
         def request_city_location(event, *, recovering=False):
@@ -272,7 +299,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                         detail_jobs.request_location(active, restoring=True)
 
         def publish_confirmed(event):
-            if coverage_ready():
+            if coverage_ready() and not baseline_vector(event):
                 on_confirmed(event)
                 if event.get("new") is True:
                     request_city_location(event)
@@ -375,10 +402,10 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
         for cycle, name, result in monitor(source, processor, cycle_config, sleep=wait, stop_event=stop_event):
             snapshot = source.snapshot
             candidate_count = len(source.candidates)
-            cached_candidates = getattr(source, "cached_candidates", 0)
-            deferred_candidates = getattr(source, "deferred_candidates", 0)
-            outside_candidates = getattr(source, "outside_candidates", 0)
-            selected_candidates = getattr(source, "selected_candidates", None)
+            cached_candidates = source.cached_candidates if city_overview else 0
+            deferred_candidates = source.deferred_candidates if city_overview else 0
+            outside_candidates = source.outside_candidates if city_overview else 0
+            selected_candidates = getattr(source, "selected_candidates", None) if city_overview else None
             attempted_candidates = (candidate_count - cached_candidates - outside_candidates
                                     if selected_candidates is None else selected_candidates)
             read_failed = result["available"] and 0 < result["read_errors"] == attempted_candidates
@@ -395,19 +422,32 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             else:
                 status = "events" if result["events"] or cached_candidates or deferred_candidates else "empty"
             area_status = None if partial_overview or resting_overview else status
-            city_overview = isinstance(source, YandexMapsSource) and source.profile.overview is not None
             full_frame = bool(city_overview and result["available"] and not partial_overview
                               and snapshot.application_ready and snapshot.data_freshness == "confirmed"
                               and source.coverage_ids == {source.area_id})
             if city_overview:
-                timings.measure("sqlite", state.record_area, source.area_id, area_status,
-                                frame_at=snapshot.observed_at or utc_now(), full_frame=full_frame,
-                                deferred=deferred_candidates > 0,
-                                errors=status in ("unavailable", "degraded", "read_error"))
+                initial_ids = None
+                if source.area_id not in verified_areas and bounds is None:
+                    initial_ids = initial_city_ids(source, result, full_frame, area_status)
+                recovered = timings.measure(
+                    "sqlite", state.record_area, source.area_id, area_status,
+                    frame_at=snapshot.observed_at or utc_now(), full_frame=full_frame,
+                    deferred=deferred_candidates > 0, errors=status in ("unavailable", "degraded", "read_error"),
+                    verify_initial=initial_ids is not None, observed_ids=initial_ids if quiet_first_pass and initial_ids else (),
+                )
+                if initial_ids is not None:
+                    verified_areas.add(source.area_id)
+                    if quiet_first_pass and recovered is None:
+                        initial_vector_cutoffs[source.area_id] = snapshot.observed_at
+                    LOG.info("city_initial_coverage_verified area=%s ids=%d restored=%d",
+                             source.area_id, len(initial_ids), len(recovered or ()))
+                    if recovered and on_confirmed is not None:
+                        for event in recovered:
+                            publish_confirmed(event)
             elif area_status is not None:
                 timings.measure("sqlite", state.record_area, source.area_id, area_status)
-            if covered is not None and not partial_overview and status in ("empty", "events"):
-                covered.add(source.area_id)
+                if covered is not None and status in ("empty", "events"):
+                    covered.add(source.area_id)
             coverage_ids = source.coverage_ids if covered is not None else ()
             observed_ids = result["observed_ids"]
             removed_ids = []

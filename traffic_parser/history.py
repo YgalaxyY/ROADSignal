@@ -128,6 +128,24 @@ class ParserState(SQLiteState):
                     last_full_at TEXT, PRIMARY KEY (minute_utc, area_id)
                 ) WITHOUT ROWID
             """)
+            if not database.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'parser_initial_coverage'"
+            ).fetchone():
+                database.execute("""
+                    CREATE TABLE parser_initial_coverage (
+                        area_id TEXT PRIMARY KEY NOT NULL, verified_at TEXT, migration_started_at TEXT
+                    )
+                """)
+                # Legacy aggregates have no projection or unknown-ID flag. They
+                # identify an existing monitor, never proof of a clean pass.
+                database.execute("""
+                    INSERT INTO parser_initial_coverage (area_id, migration_started_at)
+                    SELECT a.area_id, ? FROM parser_areas a
+                    WHERE a.last_success_at IS NOT NULL AND a.area_id GLOB 'overview:*'
+                      AND EXISTS (SELECT 1 FROM parser_coverage_minutes m
+                                  WHERE m.area_id = a.area_id AND m.full_frames > 0
+                                    AND m.deferred_cycles = 0 AND m.error_cycles = 0)
+                """, (utc_now(),))
             database.execute("""
                 CREATE TABLE IF NOT EXISTS parser_map_previews (
                     trfev TEXT PRIMARY KEY NOT NULL, image BLOB NOT NULL,
@@ -676,11 +694,43 @@ class ParserState(SQLiteState):
         return sorted(removed)
 
     def successful_areas(self):
-        return {area_id for (area_id,) in self.database.execute(
-            "SELECT area_id FROM parser_areas WHERE last_success_at IS NOT NULL"
-        )}
+        return {area_id for (area_id,) in self.database.execute("""
+            SELECT area_id FROM parser_areas
+            WHERE last_success_at IS NOT NULL AND area_id NOT GLOB 'overview:*'
+            UNION ALL
+            SELECT area_id FROM parser_initial_coverage WHERE verified_at IS NOT NULL
+        """)}
 
-    def record_area(self, area_id, status, *, frame_at=None, full_frame=False, deferred=False, errors=False):
+    def _verify_initial_coverage(self, area_id, now, observed_ids):
+        row = self.database.execute("""
+            SELECT migration_started_at FROM parser_initial_coverage
+            WHERE area_id = ? AND verified_at IS NULL
+        """, (area_id,)).fetchone()
+        self.database.execute("""
+            INSERT INTO parser_initial_coverage (area_id, verified_at) VALUES (?, ?)
+            ON CONFLICT (area_id) DO UPDATE SET verified_at = excluded.verified_at
+            WHERE parser_initial_coverage.verified_at IS NULL
+        """, (area_id, now))
+        if not row or not row[0]:
+            return None
+        recovered = []
+        # A previous installation already has a baseline. Restore only new
+        # arrivals during revalidation, still identified on this clean frame.
+        # Commit the outbox and the readiness proof in the same transaction.
+        for identifier in observed_ids:
+            event = self.active_event(identifier)
+            if (not event or event.get("area_id") != area_id or event.get("observation_valid") is not True
+                    or (event.get("first_seen_at") or "") < row[0]):
+                continue
+            event["new"] = True
+            self.database.execute("""
+                INSERT OR IGNORE INTO pending_notifications (trfev, payload) VALUES (?, ?)
+            """, (identifier, json.dumps(event, ensure_ascii=False)))
+            recovered.append(event)
+        return recovered
+
+    def record_area(self, area_id, status, *, frame_at=None, full_frame=False, deferred=False, errors=False,
+                    verify_initial=False, observed_ids=()):
         now = utc_now()
         successful = now if status in ("empty", "events") else None
         with self.database:
@@ -703,3 +753,5 @@ class ParserState(SQLiteState):
                         error_cycles = error_cycles + excluded.error_cycles,
                         last_full_at = COALESCE(excluded.last_full_at, last_full_at)
                 """, (area_id, minute, int(full_frame), int(deferred), int(errors), frame_at if full_frame else None))
+            if verify_initial and successful and full_frame and not (deferred or errors):
+                return self._verify_initial_coverage(area_id, now, observed_ids)
