@@ -62,7 +62,7 @@ class VectorAlerts:
         self.waiting.pop(slot, None)
         try:
             generation = datetime.strptime(version, "%Y.%m.%d.%H.%M.%S").replace(tzinfo=timezone.utc)
-            if not self._fresh(key, generation, finished):
+            if not self._fresh(slot, generation, finished):
                 view.vector_outcomes[key] = version + "/stale"
                 return
             data = response.body()
@@ -78,14 +78,17 @@ class VectorAlerts:
             if self.errors <= 3 or self.errors % 100 == 0:
                 LOG.warning("vector_skip view=%s error=%s count=%d", view.name, type(error).__name__, self.errors)
             return
-        self.latest[key] = generation
+        # East and west request some of the same z13 tiles, but have
+        # different bounds and independent request lifetimes. One window
+        # cannot supersede the other's pending observation.
+        self.latest[slot] = generation
         view.vector_outcomes[key] = f"{version}/{len(events)}"
         # A seen ID still matters to a waiting photo. Keep at most one
-        # positive set per tile, never a request, response or body.
+        # positive set per camera and tile, never a request, response or body.
         if events:
-            self.positives[key] = (generation, frozenset(e.identifier for e in events))
+            self.positives[slot] = (generation, frozenset(e.identifier for e in events))
         else:
-            self.positives.pop(key, None)
+            self.positives.pop(slot, None)
         now = datetime.now(timezone.utc)
         elapsed = monotonic() - finished
         if generation > self.last_layer.get(view.name, datetime.min.replace(tzinfo=timezone.utc)):
@@ -102,10 +105,10 @@ class VectorAlerts:
                  ",".join(e.identifier[:13] for e in events))
         self.waiting[slot] = (view, response.request, generation, finished, signal, events)
 
-    def _fresh(self, key, generation, finished):
+    def _fresh(self, slot, generation, finished):
         return (monotonic() - finished <= MAX_LOCAL_DELAY
                 and timedelta() <= datetime.now(timezone.utc) - generation <= MAX_SIGNAL_AGE
-                and generation >= self.latest.get(key, generation))
+                and generation >= self.latest.get(slot, generation))
 
     def photo_candidates(self):
         """Prioritize a public-link check only. Never infer a removal here."""
@@ -117,7 +120,7 @@ class VectorAlerts:
     def flush(self):
         for slot, (view, request, generation, finished, signal, events) in list(self.waiting.items()):
             key = slot[1]
-            if not view.tracker.vector_current(key, request) or not self._fresh(key, generation, finished):
+            if not view.tracker.vector_current(key, request) or not self._fresh(slot, generation, finished):
                 del self.waiting[slot]
                 continue
             if not self.ready() or len(self.source.coverage_ids) != 1:
