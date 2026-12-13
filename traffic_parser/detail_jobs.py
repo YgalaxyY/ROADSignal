@@ -102,7 +102,7 @@ class CityDetailJobs:
         if clicking and adapter.last_action != before:
             self.last_sector_attempt = adapter.last_action
         if result == "failed":
-            active.close()
+            active.recover_reader()
         if not self.reader.busy:
             self._offer_sector_frames()
         return adapter.last_action != before
@@ -159,7 +159,8 @@ class CityDetailJobs:
         if source.parked_overview_card is not None and now - source.last_city_attempt >= 2 * interval:
             return
         first_sector = (self.reader is not None and self.reader.unread
-                        and (city_had_turn or (not first_read_waiting and now - self.last_sector_attempt >= 2 * interval)))
+                        and (city_had_turn or self.reader.frame.local_tiles is not None
+                             or now - self.last_sector_attempt >= 2 * interval))
         # A parked sector card hides part of that camera and locks the shared reader.
         # Give new city marks one turn, then free the reader before routine work.
         close_due = (self.reader is not None and self.reader.phase == "close"
@@ -533,6 +534,13 @@ class CityDetailJobs:
                 # when the rest of that district reaches its retry deadline.
                 queued = self.reader.frame
                 slot = (source.profile.min_interval_ms + source.profile.frame_interval_ms) / 1000
+                if queued.local_tiles is not None and self.reader.unread:
+                    # The previous reader may have spent our next slot closing
+                    # its balloon. Give the verified clip one more turn, never
+                    # an unbounded extension. _click revalidates the pixels.
+                    last_action = source.controller.adapter.last_action or 0
+                    age_at_action = max(0, last_action - queued.snapshot.captured_monotonic)
+                    slot += min(slot, age_at_action)
                 revisit = self.reader.clean_page and (
                     queued.local_tiles is None or monotonic() - queued.snapshot.captured_monotonic >= slot)
                 frame = self.sector.tick(allow_action=False, allow_frame=True, stop_event=self.stop_event,

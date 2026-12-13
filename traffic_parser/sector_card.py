@@ -206,6 +206,10 @@ class SectorCardReader:
                      name, self.phase, self.hit.x, self.hit.y, frame.batch[0])
             self._release()
             return "rescan" if clean_before_click else "failed"
+        if self.phase == "close" and allow_action:
+            # Background pages can take more than one polling step to make
+            # the close button actionable. Avoid tearing down a healthy map.
+            budget_ms = max(budget_ms, 1500)
         deadline = min(self.expires, time.monotonic() + budget_ms / 1000)
         try:
             if self.phase == "closing":
@@ -220,6 +224,13 @@ class SectorCardReader:
                 return "waiting"
         except PlaywrightTimeout:
             self.adapter.check_halted()
+            LOG.info("sector_%s_card_timeout phase=%s budget_ms=%d", name, self.phase, budget_ms)
+            if self.phase == "close":
+                # The click may already have taken effect. Check the URL and
+                # balloon on the next pass without issuing a second click.
+                self.phase = "closing"
+                self.expires = time.monotonic() + self.source.card_timeout_ms / 1000
+                return "waiting"
             result = "failed"
         if (result == "failed" and clean_before_click and self.phase == "click"
                 and not trfev_from_url(frame.page.url) and not frame.page.locator(BALLOON).count()):

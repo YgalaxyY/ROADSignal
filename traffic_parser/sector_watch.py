@@ -124,6 +124,12 @@ class SectorWatch:
         self.refresh_delay = ROAD_EVENT_REFRESH_SECONDS
         self.refresh_requested_at = None
 
+    def recover_reader(self):
+        # A failed card read can leave a balloon covering the map. Retire
+        # only this page and keep its place ahead of routine reloads.
+        self.recovery_since = self.recovery_since or self.last_frame_at or self.started_at or monotonic()
+        self.close()
+
     def navigation_wait_since(self, now):
         page = self.background.page
         if page is None:
@@ -548,6 +554,12 @@ class SectorGroup:
         if (now < self.boundary_until and now - oldest < 2 * NO_FRAME_SECONDS
                 and any(view is self.boundary_view for _, view in pending)):
             return self.boundary_view
+        # Once the per-view backoff expires, restore missing coverage before
+        # refreshing a working map. Bound the preference if failures persist.
+        if now - oldest < 2 * NO_FRAME_SECONDS:
+            missing = [(since, view) for since, view in pending if view.background.page is None]
+            if missing:
+                return min(missing, key=lambda item: item[0])[1]
         return target
 
     def service_due(self, now, *, except_page, first_read, stop_event):
@@ -561,7 +573,7 @@ class SectorGroup:
             return False
         # Leave room for genuinely new markers. An ever-changing cluster
         # cannot keep a whole district offline indefinitely.
-        if first_read and now - since < 4 * interval:
+        if first_read and target.recovery_since is None and now - since < 4 * interval:
             return False
         adapter = self.source.controller.adapter
         if not adapter.action_ready(now):
