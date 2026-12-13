@@ -152,7 +152,8 @@ def vector_line(event, day, first_receipt):
     if received is None:
         return None
     decoded = parse_time(signal.get("decoded_at"), require_offset=True)
-    labels = {"city": "город", "center": "центр", "west": "запад", "east": "восток"}
+    labels = {"city": "город", "center": "центр", "west": "запад", "east": "восток",
+              "north": "север", "south": "юг"}
     view = labels.get(str(signal.get("view")), "карта")
     line = f"  Вектор · {view} · получение {format_time(received, day)}"
     minute = event_card_minute(event)
@@ -182,7 +183,7 @@ def view_lines(event, day):
     views = event.get("first_by_view") or {}
     city = parse_time((views.get("city") or {}).get("candidate_at"))
     for name, label in (("city", "город"), ("center", "центр"), ("west", "запад"),
-                        ("east", "восток"), ("north", "север"), ("detail", "крупный план")):
+                        ("east", "восток"), ("north", "север"), ("south", "юг"), ("detail", "крупный план")):
         reading = views.get(name)
         if not reading:
             continue
