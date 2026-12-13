@@ -15,9 +15,10 @@ LOCAL_VIEWPORT = (1280, 900)
 DISTRICT_VIEWPORT = (1760, 2100)
 CITY_BOUNDS = Bounds(38.76, 44.96, 39.16, 45.19)
 CENTER_BOUNDS = Bounds(38.963, 45.026, 38.996, 45.0485)
-# Include the concentration of real sightings just below the center camera,
-# with some overlap across its southern edge. The two z13 views stay intact.
-SOUTH_BOUNDS = Bounds(38.973, 45.009, 39.038, 45.0315)
+# Keep the southern strip and extend the same camera north along the east
+# side of the centre. This corridor previously had only z12 and z13 coverage.
+SOUTH_BOUNDS = Bounds(38.973, 45.009, 39.042, 45.073)
+SOUTH_VIEWPORT = (1320, 1220)
 SECTOR_MODES = ("center", "districts", "six")
 
 
@@ -73,7 +74,7 @@ def sector_profiles(city: LiveProfile, mode: str) -> dict[str, LiveProfile]:
             profiles["east"] = _view(city, east, 13, DISTRICT_VIEWPORT)
         if mode == "six":
             profiles["north"] = _north()
-            profiles["south"] = _view(city, SOUTH_BOUNDS, 14, LOCAL_VIEWPORT)
+            profiles["south"] = _view(city, SOUTH_BOUNDS, 14, SOUTH_VIEWPORT)
     else:
         raise ValueError(f"Неизвестный режим обзора участков: {mode}")
     for name, profile in profiles.items():

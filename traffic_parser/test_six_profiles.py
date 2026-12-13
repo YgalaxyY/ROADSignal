@@ -10,6 +10,7 @@ from unittest.mock import patch
 from traffic_bot import city_live
 
 from .live_profile import LiveProfile
+from .road_event_tiles import tiles_covering
 from .sector_plan import sector_profiles
 from .sector_watch import SectorGroup
 from .tile_detection import TileDetection
@@ -59,6 +60,13 @@ class SixViewTests(unittest.TestCase):
         for view in sectors.views.values():
             self.assertTrue(view.required)
             self.assertEqual(view.required, tiles.views[view.name].tracker.watch_images)
+
+    def test_southern_view_keeps_old_strip_and_covers_east_of_center(self):
+        south = self.profiles["south"]
+        self.assertEqual(south.camera.zoom, 14)
+        for lat, lon in ((45.009, 38.973), (45.0315, 39.038), (45.06044, 39.02488)):
+            self.assertTrue(south.overview.contains({"latitude": lat, "longitude": lon}))
+        self.assertEqual(len(tiles_covering(south.overview, 14)), 20)
 
     def test_missing_window_rejected_during_config_check(self):
         slots = tuple(slot for slot in YandexMapAdapter.background_slots if slot != "south")
