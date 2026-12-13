@@ -46,6 +46,7 @@ class CityDetailJobs:
         self.photo_selected_at = None
         self.photo_confirmed_at = None
         self.last_photo_navigation_at = None
+        self.photo_wait_logged_at = None
         self.assigned = set()
         self.next_queue_check = 0.0
 
@@ -178,22 +179,29 @@ class CityDetailJobs:
                 return
         # A text already reached Telegram. Let its public card use one
         # action after three intervals, before more routine sector reloads.
-        # Never take an unread pin's turn or interrupt a card being read.
+        # A new layer can put the same city pins back on the click list.
+        # Respect fresh arrivals, but do not wait for that list to be empty.
         if (self.photo_selected_at is not None and now - self.photo_selected_at >= 3 * interval
                 and (self.reader is None or not self.reader.busy or self.reader.clean_page)
-                and (not first_read_waiting or known_startup)
                 and self.photo_before_city(now)
                 and (self.event["trfev"] in self.vector_photo_ids()
                      or (not source.parked_overview_card and self.photo_navigation_before_capture(now)))):
-            try:
-                page = source.controller.page
-                if page is not None and not page.is_closed():
-                    adapter.check_access(page)
-                    if self.navigate_waiting_photo(now):
-                        return
-            except PlaywrightError:
-                adapter.check_halted()
-                return
+            yield_old = first_read_waiting and not known_startup
+            reason = self.photo_wait_reason(now) if yield_old else None
+            if reason:
+                if self.photo_wait_logged_at is None or now - self.photo_wait_logged_at >= 2 * interval:
+                    self.photo_wait_logged_at = now
+                    LOG.info("background_marker_wait reason=%s queued_s=%.2f", reason, now - self.photo_selected_at)
+            else:
+                try:
+                    page = source.controller.page
+                    if page is not None and not page.is_closed():
+                        adapter.check_access(page)
+                        if self.navigate_waiting_photo(now, yield_old=yield_old):
+                            return
+                except PlaywrightError:
+                    adapter.check_halted()
+                    return
         # A district may have delivered the new layer before its full image.
         # Leave one navigation to the city without dropping older requests.
         if (not first_read_waiting and not first_sector and not close_due
@@ -335,14 +343,30 @@ class CityDetailJobs:
         detection = self.source.tile_detection
         return detection.vectors.photo_candidates() if detection and detection.vectors else set()
 
-    def navigate_waiting_photo(self, now):
+    def photo_wait_reason(self, now):
+        source = self.source
+        if self.attempt is not None or self.event["trfev"] not in self.vector_photo_ids():
+            return "no_current_vector"
+        if (source.stale_generation is not None or source.incomplete_recheck_at is not None
+                or source.road_event_batch is None or source.follow_sector_before_maintenance(now)):
+            return "layer_recovery"
+        if source.first_delivery_navigation_priority(now) or source.tile_priority_pending():
+            return "first_delivery"
+        if self.reader is not None and self.reader.unread:
+            return "sector_read"
+        if source.fresh_city_read(now) or source.parked_unread_positions(now):
+            return "city_read"
+        return None
+
+    def navigate_waiting_photo(self, now, *, yield_old=False):
         source = self.source
         adapter = source.controller.adapter
         before = adapter.last_action
         selected_at = self.photo_selected_at
         identifier = self.event["trfev"]
         try:
-            self._advance_photo(self.vector_photo_ids(), allow_action=True, photo_turn=True, photo_reserved=True)
+            self._advance_photo(self.vector_photo_ids(), allow_action=True, photo_turn=True, photo_reserved=True,
+                                yield_old=yield_old)
         except SourceHalted:
             self.close_photo("source_halted")
             raise
@@ -352,7 +376,8 @@ class CityDetailJobs:
             LOG.warning("detail_preview_deferred reason=%s", type(error).__name__)
         if before == adapter.last_action:
             return False
-        LOG.info("background_marker_navigation_before_capture trfev=%s queued_s=%.2f", identifier, now - selected_at)
+        LOG.info("background_marker_navigation_before_capture trfev=%s queued_s=%.2f old_city_pins=%s",
+                 identifier, now - selected_at, yield_old)
         return True
 
     def overdue_sector_refresh(self, now, *, recovery=False):
@@ -609,7 +634,7 @@ class CityDetailJobs:
         return self._advance_photo(confirmed, allow_action=allow_action or photo_turn,
                                    photo_turn=photo_turn, photo_reserved=photo_reserved)
 
-    def _advance_photo(self, confirmed, *, allow_action, photo_turn, photo_reserved):
+    def _advance_photo(self, confirmed, *, allow_action, photo_turn, photo_reserved, yield_old=False):
         source = self.source
         identifier = self.event["trfev"]
         location_ready = False
@@ -649,7 +674,8 @@ class CityDetailJobs:
                          for position in source.unread_overview_positions - source.overview_attempt_times.keys()))
         priority = source.tile_priority_pending()
         allow_capture = not priority and not (unread and adapter.action_ready(now + MAX_STEP_MS / 1000))
-        result = self.stepper.step(self.event, allow_action=allow_action and not priority and not unread,
+        aged_turn = (yield_old and identifier in confirmed and self.photo_wait_reason(now) is None)
+        result = self.stepper.step(self.event, allow_action=allow_action and not priority and (not unread or aged_turn),
                                    begin_attempt=begin_attempt, allow_setup=True, allow_capture=allow_capture,
                                    on_location=on_location,
                                    stop_event=self.stop_event)
