@@ -546,6 +546,10 @@ class SectorGroup:
                 return
 
     def _eligible(self):
+        if self.source.controller.adapter.independent_views:
+            # The center is first in the profile. A slow first paint there
+            # must not withhold the other views after the city is verified.
+            return self.views.values()
         # Start with the center. A persistent local failure must not disable
         # both district views once the city overview itself is healthy.
         center = self.views.get("center")

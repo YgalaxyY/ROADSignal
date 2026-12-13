@@ -64,6 +64,11 @@ class WindowTests(unittest.TestCase):
             self.adapter.perform_action(self.attach("south"), operation)
         operation.assert_not_called()
 
+    def test_slow_center_does_not_block_initial_loads(self):
+        self.assertEqual(self.group._target(100).name, "center")
+        self.adapter._window_actions["center"] = 100
+        self.assertEqual(self.group._target(101).name, "west")
+
     def test_no_second_follow_for_same_witnessed_generation(self):
         clock = self.source.layer_clock
         old = datetime(2026, 12, 13, 14, 0, tzinfo=timezone.utc)
