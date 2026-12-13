@@ -139,11 +139,12 @@ start_pilot.cmd
 .\start_city_live.cmd --sectors six
 ```
 
-Для [сравнения скорости](docs/TEST_PLAN.md#сравнение-участков-краснодара) укажите московские дату и время старта. Без `--until` отчёт берёт данные до текущего момента, включая переход через полночь. Отчёт только читает базы и журналы. Эти примеры относятся к последовательным запускам четырёх и шести видов 13 декабря.
+Для [сравнения скорости](docs/TEST_PLAN.md#сравнение-участков-краснодара) укажите московские дату и время старта. Без `--until` отчёт берёт данные до текущего момента, включая переход через полночь. Отчёт только читает базы и журналы. Примеры охватывают четыре вида, шесть видов с прежним порядком повторов и шесть видов с независимыми повторами Telegram.
 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 -m traffic_bot.view_report --db captures/telegram-live-owner-test.db --since '2026-12-13 17:41:37' --until '2026-12-13 17:57:27'
-.\.venv\Scripts\python.exe -X utf8 -m traffic_bot.view_report --db captures/telegram-live-owner-test.db --since '2026-12-13 18:05:51'
+.\.venv\Scripts\python.exe -X utf8 -m traffic_bot.view_report --db captures/telegram-live-owner-test.db --since '2026-12-13 18:05:51' --until '2026-12-13 18:15:01'
+.\.venv\Scripts\python.exe -X utf8 -m traffic_bot.view_report --db captures/telegram-live-owner-test.db --since '2026-12-13 18:15:01'
 ```
 
 #### Проверка только у владельца
