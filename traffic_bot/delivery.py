@@ -620,8 +620,10 @@ class Delivery:
                     return
                 except TelegramError as error:
                     if reason := pre_send_failure(error):
-                        self.defer(reason)
-                        LOG.warning("telegram_edit_pre_send_failure error=%s", reason)
+                        delay = self.store.defer_message_edit(edit)
+                        if delay is not None and self.wake_retry_queue is not None:
+                            self.wake_retry_queue()
+                        LOG.warning("telegram_edit_pre_send_failure error=%s wait_s=%s", reason, delay)
                         return
                     LOG.warning("telegram_live_edit_failed error=%s", type(error).__name__)
                     return

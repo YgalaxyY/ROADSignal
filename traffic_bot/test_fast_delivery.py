@@ -9,7 +9,8 @@ from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from telegram.error import RetryAfter
+import httpx
+from telegram.error import NetworkError, RetryAfter
 
 from experiments.traffic_canvas.coverage import Bounds
 from experiments.traffic_canvas.state import event_store
@@ -119,6 +120,68 @@ class FirstTextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [1])
         self.assertFalse(self.store.delivery_ready())
         self.assertEqual(self.store.counts(), {"pending": 3})
+
+    async def test_failed_connection_only_defers_the_unsent_chat(self):
+        self.add_event("first")
+        calls = []
+
+        async def send_message(chat_id, **kwargs):
+            calls.append(chat_id)
+            if chat_id == 1 and calls.count(1) == 1:
+                raise NetworkError("offline") from httpx.ConnectError("offline")
+            return SimpleNamespace(message_id=len(calls))
+
+        bot = SimpleNamespace(send_message=send_message)
+        with patch("traffic_bot.storage.time.time", return_value=100) as now:
+            self.assertEqual(await self.delivery.send(bot, early=True), (2, 1))
+            self.assertTrue(self.store.delivery_ready())
+            self.assertEqual(self.store.next_live_retry_at(0, None), 101)
+            self.assertIsNone(self.store.next_live_retry_at(0, 2))
+            now.return_value = 101
+            self.assertEqual(await self.delivery.send(bot, early=True), (1, 0))
+            self.assertEqual(sorted(calls), [1, 1, 2, 3])
+
+    async def test_retrying_one_photo_never_holds_other_edits_or_new_text(self):
+        self.add_event("first")
+        sent, edits = [], []
+        wake = asyncio.Event()
+        self.delivery.wake_retry_queue = wake.set
+
+        async def send_message(chat_id, **kwargs):
+            sent.append(chat_id)
+            return SimpleNamespace(message_id=len(sent))
+
+        async def edit_message_media(chat_id, message_id, **kwargs):
+            edits.append(chat_id)
+            if chat_id == 1 and edits.count(1) < 3:
+                raise NetworkError("offline") from httpx.ConnectError("offline")
+            return SimpleNamespace(message_id=message_id, photo=True)
+
+        bot = SimpleNamespace(send_message=send_message, edit_message_media=edit_message_media)
+        self.assertEqual(await self.delivery.send(bot, early=True), (3, 0))
+        with event_store(self.store.live_parser_path) as db, db:
+            db.execute("INSERT INTO parser_map_previews (trfev, image, kind) VALUES (?, ?, 'detail')",
+                       ("first", b"\xff\xd8\xff\xd9"))
+        with patch("traffic_bot.storage.time.time", return_value=100) as now:
+            stale = self.store.pending_message_edits(recipient_id=1)[0]
+            self.assertEqual(await self.delivery.update_live_messages(bot), 2)
+            self.assertTrue(wake.is_set())
+            self.assertFalse(self.store.can_edit_message(stale))
+            self.assertEqual(self.store.pending_message_edits(), [])
+            reopened = TelegramStore(self.store.path)
+            self.assertEqual(reopened.next_live_retry_at(0, None), 101)
+            self.assertIsNone(reopened.next_live_retry_at(0, 2))
+            self.add_event("second")
+            self.assertEqual(await self.delivery.send(bot, early=True), (3, 0))
+            now.return_value = 101
+            self.assertEqual(await self.delivery.update_live_messages(bot), 0)
+            self.assertEqual(reopened.next_live_retry_at(101, 1), 103)
+            now.return_value = 103
+            self.assertEqual(await self.delivery.update_live_messages(bot), 1)
+            self.assertIsNone(reopened.next_live_retry_at(0, None))
+            self.assertIsNone(self.store.defer_message_edit(stale))
+        self.assertEqual(sorted(edits), [1, 1, 1, 2, 3])
+        self.assertEqual(self.store.counts(), {"sent": 6})
 
     async def test_health_notices_only_on_transitions(self):
         with patch("traffic_bot.health.monotonic", return_value=0) as clock:

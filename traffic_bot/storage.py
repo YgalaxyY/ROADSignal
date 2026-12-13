@@ -19,6 +19,7 @@ from .ui import local_place_hint, message_place_key
 MAX_PUBLICATION_SEND_ATTEMPTS = 8
 PRE_SEND_PAUSE_SECONDS = 5
 LIVE_CONNECT_RETRY_SECONDS = 1
+MAX_EDIT_RETRY_SECONDS = 30
 
 
 @dataclass(frozen=True)
@@ -134,6 +135,7 @@ class TelegramStore:
                     ("message_kind", "TEXT CHECK (message_kind IN ('photo', 'text'))"),
                     ("message_event_status", "TEXT CHECK (message_event_status IN ('ACTIVE', 'REMOVED'))"),
                     ("message_edit_abandoned", "INTEGER NOT NULL DEFAULT 0 CHECK (message_edit_abandoned IN (0, 1))"),
+                    ("message_edit_failures", "INTEGER NOT NULL DEFAULT 0"),
                     ("message_details_pending", "INTEGER NOT NULL DEFAULT 0 CHECK (message_details_pending IN (0, 1))"),
                     ("message_details_at", "TEXT"),
                     ("message_place_key", "TEXT"),
@@ -351,7 +353,9 @@ class TelegramStore:
                 SELECT s.flood_not_before, (
                     SELECT min(d.retry_not_before) FROM telegram_deliveries d
                     JOIN telegram_recipients r USING (chat_id)
-                    WHERE d.status = 'pending' AND d.event_key GLOB 'live:*' AND d.retry_not_before > ?
+                    WHERE (d.status = 'pending' OR (d.status = 'sent' AND d.message_edit_failures > 0
+                        AND d.message_id > 0 AND d.message_edit_abandoned = 0))
+                        AND d.event_key GLOB 'live:*' AND d.retry_not_before > ?
                         AND r.active = 1 AND (? IS NULL OR d.chat_id = ?)
                 ) FROM telegram_settings s WHERE s.slot = 1 AND s.sending_enabled = 1 AND s.live_restriction IS NULL
             """, (after, recipient_id, recipient_id)).fetchone()
@@ -665,13 +669,13 @@ class TelegramStore:
             live_connect_failure = (event_key is not None and event_key.startswith("live:")
                                     and reason in ("ConnectError", "ConnectTimeout", "PoolTimeout"))
             base_delay = LIVE_CONNECT_RETRY_SECONDS if live_connect_failure else PRE_SEND_PAUSE_SECONDS
-            if not manual_only:
+            if not manual_only and (not live_connect_failure or retry_after is not None):
                 shared_pause = retry_after if retry_after is not None else base_delay
                 db.execute("""
                     UPDATE telegram_settings SET flood_not_before = max(coalesce(flood_not_before, 0), ?) WHERE slot = 1
                 """, (now + shared_pause,))
             if event_key is None:
-                return None  # Edits use the same Bot API connection and cooldown.
+                return None  # Explicit Telegram RetryAfter also applies to edits.
             row = db.execute("""
                 SELECT attempts, status FROM telegram_deliveries WHERE event_key = ? AND chat_id = ?
                 AND status IN ('failed', 'cancelled') AND last_error = 'delivery_unconfirmed'
@@ -749,9 +753,10 @@ class TelegramStore:
                 WHERE d.status = 'sent' AND d.event_key GLOB 'live:*' AND d.message_id > 0
                     AND d.message_kind IS NOT NULL AND d.message_event_status IS NOT NULL
                     AND d.message_edit_abandoned = 0 AND r.active = 1
+                    AND coalesce(d.retry_not_before, 0) <= ?
                     AND (? IS NULL OR d.chat_id = ?)
                 ORDER BY d.sent_at, d.chat_id
-            """, (recipient_id, recipient_id)).fetchall()
+            """, (time.time(), recipient_id, recipient_id)).fetchall()
         latest = self._live_events(row[0] for row in rows)
         edits = []
         for key, chat_id, message_id, message_kind, previous_status, observed_only, details_pending, previous_place in rows:
@@ -776,16 +781,36 @@ class TelegramStore:
         if event is None or event["event_status"] != edit.event_status or message_place_key(event) != edit.place_key:
             return False
         with self.connection() as db:
+            now = time.time()
             return db.execute("""
                 SELECT 1 FROM telegram_deliveries AS d JOIN telegram_recipients AS r USING (chat_id)
                 WHERE d.event_key = ? AND d.chat_id = ? AND d.message_id = ? AND d.message_kind = ?
                     AND d.message_event_status = ? AND d.message_details_pending = ? AND d.status = 'sent'
                     AND d.message_place_key IS ? AND d.message_edit_abandoned = 0 AND r.active = 1
+                    AND coalesce(d.retry_not_before, 0) <= ?
                     AND EXISTS (SELECT 1 FROM telegram_settings WHERE slot = 1 AND sending_enabled = 1
                         AND live_restriction IS NULL AND coalesce(flood_not_before, 0) <= ?)
             """, (edit.event_key, edit.chat_id, edit.message_id,
                   edit.message_kind, edit.previous_status, int(edit.details_pending), edit.previous_place_key,
-                  time.time())).fetchone() is not None
+                  now, now)).fetchone() is not None
+
+    def defer_message_edit(self, edit: MessageEdit) -> int | None:
+        """Retry only this edit after a connection failure. The original delivery stays sent."""
+        with self.connection() as db:
+            now = time.time()
+            row = db.execute("""
+                UPDATE telegram_deliveries SET
+                    retry_not_before = ? + min(?, ? * (1 << min(message_edit_failures, 7))),
+                    message_edit_failures = message_edit_failures + 1
+                WHERE event_key = ? AND chat_id = ? AND message_id = ?
+                    AND status = 'sent' AND message_edit_abandoned = 0
+                    AND message_kind = ? AND message_event_status = ?
+                    AND message_details_pending = ? AND message_place_key IS ?
+                RETURNING retry_not_before
+            """, (now, MAX_EDIT_RETRY_SECONDS, LIVE_CONNECT_RETRY_SECONDS, edit.event_key, edit.chat_id,
+                  edit.message_id, edit.message_kind, edit.previous_status, int(edit.details_pending),
+                  edit.previous_place_key)).fetchone()
+        return round(row[0] - now) if row else None
 
     def finish_message_edit(self, edit: MessageEdit, *, details_completed: bool = False) -> bool:
         if details_completed and (not edit.details_pending or edit.message_kind != "text"):
@@ -799,6 +824,7 @@ class TelegramStore:
         with self.connection() as db:
             return db.execute("""
                 UPDATE telegram_deliveries SET message_event_status = :event_status, message_edit_abandoned = :abandoned,
+                    message_edit_failures = 0, retry_not_before = NULL,
                     message_kind = CASE WHEN :details_completed THEN 'photo' ELSE message_kind END,
                     message_place_key = CASE WHEN :abandoned THEN message_place_key ELSE :place_key END,
                     message_details_pending = CASE WHEN :details_completed THEN 0 ELSE message_details_pending END,
