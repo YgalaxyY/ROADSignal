@@ -307,7 +307,16 @@ def main():
             logging.getLogger(__name__).info("telegram_polling mode=%s",
                                              "identify" if args.identify else "live" if live_args
                                              else "publications" if publications is not None else "offline")
-            app.run_polling(allowed_updates=updates, bootstrap_retries=0)
+            try:
+                app.run_polling(allowed_updates=updates, bootstrap_retries=0)
+            except Exception as error:
+                # The outer handlers run after the pilot log has been detached.
+                # Keep only exception types here. URLs may include the bot token.
+                logging.getLogger(__name__).error(
+                    "telegram_polling_failed error=%s cause=%s", type(error).__name__,
+                    type(error.__cause__).__name__ if error.__cause__ else "-",
+                )
+                raise
             if args.managed_stop_file is not None:
                 return monitor.managed_exit
     except LiveBrowserStartupError:
