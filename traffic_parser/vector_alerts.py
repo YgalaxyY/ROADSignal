@@ -50,6 +50,7 @@ class VectorAlerts:
         self.waiting = {}
         self.latest = {}
         self.last_layer = {}
+        self.positives = {}
         self.errors = 0
 
     def receive(self, view):
@@ -77,6 +78,12 @@ class VectorAlerts:
             return
         self.latest[key] = generation
         view.vector_outcomes[key] = f"{version}/{len(events)}"
+        # A seen ID still matters to a waiting photo. Keep at most one
+        # positive set per tile, never a request, response or body.
+        if events:
+            self.positives[key] = (generation, frozenset(e.identifier for e in events))
+        else:
+            self.positives.pop(key, None)
         now = datetime.now(timezone.utc)
         elapsed = monotonic() - finished
         if generation > self.last_layer.get(view.name, datetime.min.replace(tzinfo=timezone.utc)):
@@ -96,6 +103,13 @@ class VectorAlerts:
         return (monotonic() - finished <= MAX_LOCAL_DELAY
                 and timedelta() <= datetime.now(timezone.utc) - generation <= MAX_SIGNAL_AGE
                 and generation >= self.latest.get(key, generation))
+
+    def photo_candidates(self):
+        """Prioritize a public-link check only. Never infer a removal here."""
+        now = datetime.now(timezone.utc)
+        return {identifier for generation, identifiers in self.positives.values()
+                if timedelta() <= now - generation <= MAX_SIGNAL_AGE
+                for identifier in identifiers}
 
     def flush(self):
         for slot, (view, request, generation, finished, signal, events) in list(self.waiting.items()):

@@ -180,9 +180,11 @@ class CityDetailJobs:
         # action after three intervals, before more routine sector reloads.
         # Never take an unread pin's turn or interrupt a card being read.
         if (self.photo_selected_at is not None and now - self.photo_selected_at >= 3 * interval
-                and not first_read_waiting and not source.parked_overview_card
-                and (self.reader is None or not self.reader.busy)
-                and self.photo_navigation_before_capture(now)):
+                and (self.reader is None or not self.reader.busy or self.reader.clean_page)
+                and (not first_read_waiting or known_startup)
+                and self.photo_before_city(now)
+                and (self.event["trfev"] in self.vector_photo_ids()
+                     or (not source.parked_overview_card and self.photo_navigation_before_capture(now)))):
             try:
                 page = source.controller.page
                 if page is not None and not page.is_closed():
@@ -324,6 +326,10 @@ class CityDetailJobs:
         return (source.sector_lead_since is None
                 and (source.overview_reloaded_at or 0) > self.photo_selected_at)
 
+    def vector_photo_ids(self):
+        detection = self.source.tile_detection
+        return detection.vectors.photo_candidates() if detection and detection.vectors else set()
+
     def navigate_waiting_photo(self, now):
         source = self.source
         adapter = source.controller.adapter
@@ -331,7 +337,7 @@ class CityDetailJobs:
         selected_at = self.photo_selected_at
         identifier = self.event["trfev"]
         try:
-            self._advance_photo(set(), allow_action=True, photo_turn=True, photo_reserved=True)
+            self._advance_photo(self.vector_photo_ids(), allow_action=True, photo_turn=True, photo_reserved=True)
         except SourceHalted:
             self.close_photo("source_halted")
             raise
@@ -473,6 +479,9 @@ class CityDetailJobs:
             self.close()
             return False
         waiting.difference_update(removed_ids)
+        # PNG and screenshots can both suppress a real ID for its entire
+        # lifetime. Only consider ID-matched jobs with a Telegram receipt.
+        confirmed.update(waiting & self.vector_photo_ids())
         self.assigned.intersection_update(waiting)
         # A first Telegram receipt can arrive between frames. The original
         # confirmed observation is sufficient to queue its exact public link.
