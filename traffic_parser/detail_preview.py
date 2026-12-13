@@ -32,6 +32,7 @@ MAX_STEP_MS = 850
 MAX_SETUP_SECONDS = 25
 MAX_JOB_SECONDS = 20
 PHOTO_JOB_SECONDS = 40
+FAILED_TILE_GRACE_SECONDS = 8
 ANCHOR_EDGE_CSS = 28
 ANCHOR_MATCH_CSS = 22
 LOCAL_TILE_RADIUS_M = 65
@@ -392,6 +393,7 @@ class DetailPreviewStepper(BackgroundMapPage):
         self.last_wait = None
         self.probe = {}
         self.layer_probe = None
+        self.failed_tiles = None
         self.camera_shift = None
         self.actual_zoom = None
         self.attempt = None
@@ -423,6 +425,16 @@ class DetailPreviewStepper(BackgroundMapPage):
         self.last_wait = "navigation_slot"
         return True
 
+    def prepare(self, event):
+        """Validate the exact public link without occupying a map slot or opening a window."""
+        if self.target is None:
+            self.target = _target(event, recenter=self.location_only)
+            self.started_at = time.monotonic()
+            if self.source.snapshot is not None:
+                self.projection = self.source.snapshot.camera
+            self.last_wait = "navigation_slot"
+        return self.target is not None and self.target.identifier == event["trfev"]
+
     def close(self):
         if self.photo is not None:
             # A removed ID can expire during OpenCV work. Never publish its
@@ -447,6 +459,14 @@ class DetailPreviewStepper(BackgroundMapPage):
         required = _required_tiles(geometry, camera)
         coverage = self.adapter.detail_road_event_tiles.inspect(required)
         self.layer_probe = (coverage.state, coverage.loaded, coverage.required, coverage.version)
+        # A terminated tile transfer with no pending replacement cannot
+        # justify an image. Give the page time to retry, then let another
+        # delivered ID use the window instead of occupying it for 40 s.
+        if not self.location_only and coverage.failed and not coverage.pending:
+            if self.failed_tiles is None or self.failed_tiles[0] != required:
+                self.failed_tiles = required, time.monotonic()
+        else:
+            self.failed_tiles = None
         if (coverage.state != "complete" or coverage.version is None or coverage.revision is None
                 or coverage.finished_at is None):
             self.last_wait = f"tiles_{coverage.state}"
@@ -609,6 +629,8 @@ class DetailPreviewStepper(BackgroundMapPage):
             return self._wait("card_fields_changed")
         revision = self._fresh_tiles(geometry, camera)
         if revision is None:
+            if self.failed_tiles and time.monotonic() - self.failed_tiles[1] >= FAILED_TILE_GRACE_SECONDS:
+                return DetailStep("failed", reason="local_tile_transfer_failed")
             return self._wait(None)
         projection = self._projection_matches(geometry)
         if self.location_only and not projection:
@@ -740,11 +762,7 @@ class DetailPreviewStepper(BackgroundMapPage):
             elif self.target is None:
                 if not allow_setup:
                     return self._wait("action_deferred")
-                self.target = _target(event, recenter=self.location_only)
-                self.started_at = time.monotonic()
-                if self.source.snapshot is not None:
-                    self.projection = self.source.snapshot.camera
-                result = (self._wait("navigation_slot") if self.target is not None
+                result = (self._wait("navigation_slot") if self.prepare(event)
                           else DetailStep("failed", reason="target_or_page"))
             elif event["trfev"] != self.target.identifier:
                 result = DetailStep("failed", reason="target_changed")

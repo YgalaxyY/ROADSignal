@@ -47,6 +47,10 @@ class CityDetailJobs:
         self.photo_confirmed_at = None
         self.last_photo_navigation_at = None
         self.photo_wait_logged_at = None
+        self.photo_blocker = None
+        self.recent_card_ids = {}
+        self.next_idle_capture = 0.0
+        self.idle_location_ready = False
         self.assigned = set()
         self.next_queue_check = 0.0
 
@@ -61,6 +65,7 @@ class CityDetailJobs:
         self.stepper.shutdown_encoder()
 
     def close_photo(self, reason=None):
+        self.source.service_photo_idle = None
         if reason and self.event is not None and self.attempt is not None:
             with suppress(sqlite3.Error):
                 self.state.finish_detail_preview_attempt(self.event["trfev"], self.attempt, reason)
@@ -68,6 +73,8 @@ class CityDetailJobs:
         self.attempt = None
         self.photo_selected_at = None
         self.photo_confirmed_at = None
+        self.photo_blocker = None
+        self.photo_wait_logged_at = None
         self.stepper.close()
 
     def sector_click_ready(self, now):
@@ -147,6 +154,10 @@ class CityDetailJobs:
         if (source.controller.reload_required or not adapter.action_ready(now)
                 or (self.stop_event is not None and self.stop_event.is_set())):
             return
+        # A receipt may arrive during the inter-frame wait. Its validated
+        # public link needs neither a clean city camera nor an idle sector.
+        if self._service_confirmed_photo(now, old_city_pins=first_read_waiting or known_startup):
+            return
         # A first read on a verified sector must not expire behind a routine
         # city reload or a second/third boundary attempt. Alternate on contention.
         interval = source.profile.min_interval_ms / 1000
@@ -177,31 +188,21 @@ class CityDetailJobs:
                 adapter.check_halted()
                 LOG.warning("sector_pre_capture_deferred reason=%s", type(error).__name__)
                 return
-        # A text already reached Telegram. Let its public card use one
-        # action after three intervals, before more routine sector reloads.
-        # A new layer can put the same city pins back on the click list.
-        # Respect fresh arrivals, but do not wait for that list to be empty.
-        if (self.photo_selected_at is not None and now - self.photo_selected_at >= 3 * interval
+        # A job without recent confirmation can still take an aged turn
+        # when the city is complete and there are no untried pins.
+        if (not first_read_waiting and self.photo_selected_at is not None
+                and now - self.photo_selected_at >= 3 * interval
                 and (self.reader is None or not self.reader.busy or self.reader.clean_page)
-                and self.photo_before_city(now)
-                and (self.event["trfev"] in self.vector_photo_ids()
-                     or (not source.parked_overview_card and self.photo_navigation_before_capture(now)))):
-            yield_old = first_read_waiting and not known_startup
-            reason = self.photo_wait_reason(now) if yield_old else None
-            if reason:
-                if self.photo_wait_logged_at is None or now - self.photo_wait_logged_at >= 2 * interval:
-                    self.photo_wait_logged_at = now
-                    LOG.info("background_marker_wait reason=%s queued_s=%.2f", reason, now - self.photo_selected_at)
-            else:
-                try:
-                    page = source.controller.page
-                    if page is not None and not page.is_closed():
-                        adapter.check_access(page)
-                        if self.navigate_waiting_photo(now, yield_old=yield_old):
-                            return
-                except PlaywrightError:
-                    adapter.check_halted()
-                    return
+                and not source.parked_overview_card and self.photo_navigation_before_capture(now)):
+            try:
+                page = source.controller.page
+                if page is not None and not page.is_closed():
+                    adapter.check_access(page)
+                    if self.navigate_waiting_photo(now):
+                        return
+            except PlaywrightError:
+                adapter.check_halted()
+                return
         # A district may have delivered the new layer before its full image.
         # Leave one navigation to the city without dropping older requests.
         if (not first_read_waiting and not first_sector and not close_due
@@ -343,16 +344,86 @@ class CityDetailJobs:
         detection = self.source.tile_detection
         return detection.vectors.photo_candidates() if detection and detection.vectors else set()
 
+    def _confirmed_photo_ids(self, now):
+        ttl = 2 * self.source.profile.min_interval_ms / 1000
+        self.recent_card_ids = {key: seen for key, seen in self.recent_card_ids.items() if now - seen <= ttl}
+        return self.vector_photo_ids() | self.recent_card_ids.keys()
+
+    def _queue_receipts(self, waiting):
+        for identifier in waiting - self.assigned:
+            self.state.queue_detail_preview(identifier)
+            self.assigned.add(identifier)
+
+    def _service_confirmed_photo(self, now, *, old_city_pins):
+        source = self.source
+        adapter = source.controller.adapter
+        if (self.attempt is not None or not adapter.action_ready(now) or source.controller.reload_required
+                or not source.coverage_ids or (self.refinement is not None and self.refinement.due)
+                or (self.stop_event is not None and self.stop_event.is_set())):
+            return False
+        try:
+            adapter.check_halted()
+            interval = source.profile.min_interval_ms / 1000
+            if self.event is None:
+                # Only ID-matched links with an actual editable text in Telegram.
+                confirmed = self._confirmed_photo_ids(now)
+                if not confirmed:
+                    return False
+                waiting = confirmed.intersection(self.waiting_ids() or ())
+                if not waiting:
+                    return False
+                self._queue_receipts(waiting)
+                self.select_photo_job(waiting, confirmed, False, now)
+            if self.event is None or not self.stepper.navigation_prepared:
+                return False
+            reason = self.photo_wait_reason(now)
+            if reason:
+                if (reason != self.photo_blocker or self.photo_wait_logged_at is None
+                        or now - self.photo_wait_logged_at >= 2 * interval):
+                    self.photo_blocker, self.photo_wait_logged_at = reason, now
+                    LOG.info("background_marker_wait trfev=%s reason=%s queued_s=%.2f",
+                             self.event["trfev"], reason, now - self.photo_selected_at)
+                return False
+            page = source.controller.page
+            if page is None or page.is_closed():
+                return False
+            adapter.check_access(page)
+            return self.navigate_waiting_photo(now, yield_old=old_city_pins)
+        except SourceHalted:
+            raise
+        except (sqlite3.Error, PlaywrightError, ValueError) as error:
+            adapter.check_halted()
+            LOG.warning("background_marker_slot_deferred reason=%s", type(error).__name__)
+            return False
+
+    def _photo_turn_due(self, now):
+        # Two contested action intervals for the other cameras, then
+        # one exact-ID navigation. Do not clear any pending marker hints.
+        interval = self.source.profile.min_interval_ms / 1000
+        return (self.photo_selected_at is not None and now - self.photo_selected_at >= 2 * interval
+                and (self.last_photo_navigation_at is None or now - self.last_photo_navigation_at >= 3 * interval))
+
     def photo_wait_reason(self, now):
         source = self.source
-        if self.attempt is not None or self.event["trfev"] not in self.vector_photo_ids():
-            return "no_current_vector"
+        interval = source.profile.min_interval_ms / 1000
+        if (self.attempt is not None or (self.event["trfev"] not in self.vector_photo_ids()
+                and (self.photo_confirmed_at is None or now - self.photo_confirmed_at > 3 * interval))):
+            return "no_current_confirmation"
+        # A burst of receipts must leave at least one shared action for
+        # observation between consecutive priority close-ups.
+        if self.last_photo_navigation_at is not None and now - self.last_photo_navigation_at < 2 * interval:
+            return "alternate_turn"
         if (source.stale_generation is not None or source.incomplete_recheck_at is not None
-                or source.road_event_batch is None or source.follow_sector_before_maintenance(now)):
+                or source.road_event_batch is None or source.controller.reload_required):
             return "layer_recovery"
-        if source.first_delivery_navigation_priority(now) or source.tile_priority_pending():
+        if ((self.refinement is not None and self.refinement.due) or source.first_delivery_city_slot
+                or source.first_delivery_navigation_priority(now)):
             return "first_delivery"
-        if self.reader is not None and self.reader.unread:
+        if self._photo_turn_due(now):
+            return None
+        if source.tile_priority_pending():
+            return "tile_priority"
+        if self.reader is not None and (self.reader.unread or self.reader.phase == "read"):
             return "sector_read"
         if source.fresh_city_read(now) or source.parked_unread_positions(now):
             return "city_read"
@@ -365,7 +436,7 @@ class CityDetailJobs:
         selected_at = self.photo_selected_at
         identifier = self.event["trfev"]
         try:
-            self._advance_photo(self.vector_photo_ids(), allow_action=True, photo_turn=True, photo_reserved=True,
+            self._advance_photo(self._confirmed_photo_ids(now), allow_action=True, photo_turn=True, photo_reserved=True,
                                 yield_old=yield_old)
         except SourceHalted:
             self.close_photo("source_halted")
@@ -430,8 +501,10 @@ class CityDetailJobs:
     def note_sector_confirmation(self, identifier):
         # A verified secondary card remains evidence even when a city
         # balloon hides the corresponding marker from a full-frame check.
+        now = monotonic()
+        self.recent_card_ids[identifier] = now
         if self.event is not None and self.event["trfev"] == identifier and self.attempt is None:
-            self.photo_confirmed_at = monotonic()
+            self.photo_confirmed_at = now
             LOG.info("background_marker_job_reconfirmed trfev=%s", identifier)
 
     def select_photo_job(self, waiting, confirmed, full, now):
@@ -453,7 +526,9 @@ class CityDetailJobs:
         if not must_replace and (self.photo_confirmed_at is not None or not confirmed):
             return
         pool = eligible if must_replace else eligible & confirmed
-        candidate = self.state.next_detail_preview(self.source.area_id, pool, confirmed)
+        # frames() temporarily resets area_id to "pilot" before capture.
+        area = next(iter(self.source.coverage_ids)) if len(self.source.coverage_ids) == 1 else self.source.area_id
+        candidate = self.state.next_detail_preview(area, pool, confirmed)
         if candidate is None:
             if must_replace and current is not None:
                 self.close_photo()
@@ -466,15 +541,19 @@ class CityDetailJobs:
             self.photo_selected_at = now
         self.event = candidate
         self.photo_confirmed_at = now if identifier in confirmed else None
-        LOG.info("background_marker_job_ready trfev=%s city_full=%s current_confirmation=%s reused_window=%s",
-                 identifier, full, identifier in confirmed, reused)
+        self.stepper.prepare(candidate)
+        next_action = (self.source.controller.adapter.last_action or 0) + self.source.profile.min_interval_ms / 1000
+        LOG.info("background_marker_job_ready trfev=%s city_full=%s current_confirmation=%s reused_window=%s "
+                 "shared_cooldown_s=%.2f", identifier, full, identifier in confirmed, reused, max(0, next_action - now))
 
     def tick(self, *, full, observed_ids, removed_ids):
         if self.stop_event is not None and self.stop_event.is_set():
             return False
         try:
             self.source.controller.adapter.check_halted()
-            return self._tick(full, observed_ids, removed_ids)
+            changed = self._tick(full, observed_ids, removed_ids)
+            idle_update, self.idle_location_ready = self.idle_location_ready, False
+            return changed or idle_update
         except SourceHalted:
             self.close_photo("source_halted")
             raise
@@ -509,15 +588,17 @@ class CityDetailJobs:
             self.close()
             return False
         waiting.difference_update(removed_ids)
+        if full and observed_ids:
+            self.recent_card_ids.update(dict.fromkeys(observed_ids, now))
+        for identifier in removed_ids:
+            self.recent_card_ids.pop(identifier, None)
         # PNG and screenshots can both suppress a real ID for its entire
         # lifetime. Only consider ID-matched jobs with a Telegram receipt.
-        confirmed.update(waiting & self.vector_photo_ids())
+        confirmed.update(waiting & self._confirmed_photo_ids(now))
         self.assigned.intersection_update(waiting)
         # A first Telegram receipt can arrive between frames. The original
         # confirmed observation is sufficient to queue its exact public link.
-        for identifier in waiting - self.assigned:
-            self.state.queue_detail_preview(identifier)
-            self.assigned.add(identifier)
+        self._queue_receipts(waiting)
         if self.event and self.event["trfev"] not in waiting:
             self.close_photo("no_longer_eligible")
         if self.refinement is not None:
@@ -528,6 +609,10 @@ class CityDetailJobs:
         refinement_due = self.refinement is not None and self.refinement.due
         if not refinement_due:
             self.select_photo_job(waiting, confirmed, full, now)
+            if self.event and self._service_confirmed_photo(now, old_city_pins=source.first_city_read_waiting()):
+                # The photo is already navigating. Keep polling the other
+                # views passively, never wait on their shared cooldown here.
+                allow_action = False
         background_slot = (full and source.background_city_slot and not source.parked_overview_card
                            and not source.controller.reload_required and source.incomplete_recheck_at is None
                            and source.stale_generation is None and not source.first_city_read_waiting())
@@ -634,7 +719,37 @@ class CityDetailJobs:
         return self._advance_photo(confirmed, allow_action=allow_action or photo_turn,
                                    photo_turn=photo_turn, photo_reserved=photo_reserved)
 
-    def _advance_photo(self, confirmed, *, allow_action, photo_turn, photo_reserved, yield_old=False):
+    def _capture_while_idle(self, deadline):
+        """Use only the remaining inter-frame budget, never a click or navigation."""
+        now = monotonic()
+        if (self.attempt is None or self.event is None or self.stepper.navigated_at is None
+                or self.stepper.photo is not None or now < self.next_idle_capture
+                or now + MAX_STEP_MS / 1000 > deadline or self.source.tile_priority_pending()
+                or (self.stop_event is not None and self.stop_event.is_set())):
+            return False
+        self.next_idle_capture = now + 0.5
+        adapter = self.source.controller.adapter
+        try:
+            adapter.check_halted()
+            identifier = self.event["trfev"]
+            if identifier not in (self.waiting_ids() or ()):
+                self.close_photo("no_longer_eligible")
+                return False
+            self.idle_location_ready |= self._advance_photo(set(), allow_action=False, photo_turn=False,
+                                                            photo_reserved=False, deadline=deadline)
+            if self.stepper.photo is not None:
+                LOG.info("background_marker_idle_capture trfev=%s elapsed_s=%.3f frame_budget_left_s=%.3f",
+                         identifier, monotonic() - now, deadline - monotonic())
+        except SourceHalted:
+            self.close_photo("source_halted")
+            raise
+        except (sqlite3.Error, PlaywrightError, ValueError) as error:
+            self.close_photo(f"error:{type(error).__name__}")
+            adapter.check_halted()
+            LOG.warning("background_marker_idle_deferred reason=%s", type(error).__name__)
+        return True
+
+    def _advance_photo(self, confirmed, *, allow_action, photo_turn, photo_reserved, yield_old=False, deadline=None):
         source = self.source
         identifier = self.event["trfev"]
         location_ready = False
@@ -648,8 +763,12 @@ class CityDetailJobs:
             self.attempt = self.state.record_detail_preview_attempt(identifier, current)
             if self.attempt:
                 self.last_photo_navigation_at = monotonic()
-                LOG.info("background_marker_action_slot trfev=%s attempt=%d reserved=%s queued_s=%.2f",
-                         identifier, self.attempt, photo_turn, self.last_photo_navigation_at - self.photo_selected_at)
+                self.source.service_photo_idle = self._capture_while_idle
+                self.next_idle_capture = self.last_photo_navigation_at + 0.5
+                LOG.info("background_marker_action_slot trfev=%s attempt=%d reserved=%s queued_s=%.2f "
+                         "last_blocker=%s vector=%s",
+                         identifier, self.attempt, photo_turn, self.last_photo_navigation_at - self.photo_selected_at,
+                         self.photo_blocker or "none", identifier in self.vector_photo_ids())
             return self.attempt
 
         def on_location(location):
@@ -672,12 +791,19 @@ class CityDetailJobs:
         unread = ((self.reader is not None and self.reader.unread)
                   or any(not source.recently_read_for_refresh(position, now)
                          for position in source.unread_overview_positions - source.overview_attempt_times.keys()))
+        # Hand new vector IDs to the first-text path before a screenshot
+        # or a contested navigation can occupy the Playwright owner.
+        if adapter.drain_vectors is not None and (allow_action or self.stepper.navigated_at is not None):
+            adapter.drain_vectors()
+            adapter.check_halted()
         priority = source.tile_priority_pending()
-        allow_capture = not priority and not (unread and adapter.action_ready(now + MAX_STEP_MS / 1000))
-        aged_turn = (yield_old and identifier in confirmed and self.photo_wait_reason(now) is None)
-        result = self.stepper.step(self.event, allow_action=allow_action and not priority and (not unread or aged_turn),
+        allow_capture = not ((priority or unread) and adapter.action_ready(monotonic() + MAX_STEP_MS / 1000))
+        reserved_turn = (allow_action and photo_reserved and (yield_old or self._photo_turn_due(now))
+                         and self.photo_wait_reason(now) is None)
+        budget_ms = MAX_STEP_MS if deadline is None else min(MAX_STEP_MS, int((deadline - monotonic()) * 1_000))
+        result = self.stepper.step(self.event, allow_action=reserved_turn or (allow_action and not priority and not unread),
                                    begin_attempt=begin_attempt, allow_setup=True, allow_capture=allow_capture,
-                                   on_location=on_location,
+                                   on_location=on_location, budget_ms=budget_ms,
                                    stop_event=self.stop_event)
         if photo_reserved and source.controller.adapter.last_action != previous_action:
             source.last_maintenance_city_slot = source.controller.adapter.last_action
@@ -696,8 +822,12 @@ class CityDetailJobs:
         saved = self.state.complete_detail_preview(identifier, result.preview, location=location,
                                                    card_time=result.card_time)
         if saved:
-            LOG.info("detail_preview_stored trfev=%s", identifier)
+            now = monotonic()
+            LOG.info("detail_preview_stored trfev=%s selected_to_stored_s=%.2f navigation_to_stored_s=%.2f",
+                     identifier, now - self.photo_selected_at, now - self.last_photo_navigation_at)
+            self.source.service_photo_idle = None
             self.event = self.attempt = self.photo_selected_at = self.photo_confirmed_at = None
+            self.photo_blocker = self.photo_wait_logged_at = None
         else:
             self.close_photo("storage_rejected")
         return saved or location_ready

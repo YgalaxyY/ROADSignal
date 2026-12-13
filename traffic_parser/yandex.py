@@ -1022,6 +1022,7 @@ class YandexMapsSource:
         self.sector_has_priority = None
         self.sector_before_city = None
         self.service_before_capture = None
+        self.service_photo_idle = None
         self.tile_detection = None
         self.next_tile_wake = 0.0
         self.first_delivery_before_city = None
@@ -1139,6 +1140,11 @@ class YandexMapsSource:
                                      round(max(0, deadline - time.monotonic()) * 1000))
                             return
                 elif watch_layer:
+                    # Check the layer and drain new arrivals before lending
+                    # unused time to the already-open close-up camera. Charge
+                    # the work to this wait, never extend the frame interval.
+                    if self.service_photo_idle is not None and self.service_photo_idle(deadline):
+                        continue
                     # The context already tracks network completion before this waiter is installed.
                     # Pump Playwright on its owning thread without refreshing the map.
                     with suppress(PlaywrightTimeout):
