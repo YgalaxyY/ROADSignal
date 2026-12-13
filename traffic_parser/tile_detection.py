@@ -71,6 +71,12 @@ class _Hint:
     new_points: frozenset
     compared: bool = False
 
+    def timely(self, now):
+        # A map action may hold Playwright after the PNG finishes. Start the
+        # short scheduling window when detection actually reports the icon,
+        # but never promote a transfer older than the comparison window.
+        return now - self.detected < HINT_TTL and now - self.finished < COMPARISON_TTL
+
 
 def _near(point, other):
     return (abs(point[0] - other[0]) <= MATCH_TOLERANCE
@@ -180,7 +186,7 @@ class _Camera:
                     or revision != self.tracker.inspect(self.tracker.watch_images).revision):
                 self.layer = None
         return bool(self.layer) or any(
-            now - hint.finished < HINT_TTL and not hint.new_points.isdisjoint(hint.points)
+            hint.timely(now) and not hint.new_points.isdisjoint(hint.points)
             for hint in self.hints.values())
 
     def match(self, snapshot, hits, *, version, revisions):
@@ -227,7 +233,7 @@ class _Camera:
                     ambiguous += 1
                 else:
                     local.add(options[0])
-                    if (now - hint.finished < HINT_TTL and point in hint.new_points
+                    if (hint.timely(now) and point in hint.new_points
                             and self._new_position(point)):
                         priority.add(options[0])
                         self.first_reads[options[0]] = (version, hint.revision, hint.detected)

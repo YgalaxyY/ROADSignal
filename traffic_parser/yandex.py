@@ -1046,6 +1046,7 @@ class YandexMapsSource:
         self.incomplete_recheck_at = None
         self.incomplete_retry_delay = ROAD_EVENT_REFRESH_SECONDS
         self.removal_recheck_at = None
+        self.yielded_removal_deadline = None
         self.removal_rechecks = 0
         self.removal_recheck_limit = 0
         self.osm_roads = None
@@ -1626,8 +1627,17 @@ class YandexMapsSource:
                 and now >= self.removal_recheck_at and reuse_view
                 and not self.unread_candidate_has_priority(now, self.removal_recheck_at)
                 and controller.camera_matches(previous) and self.overview_is_current()):
-            self.reload_overview_page(now)
-            return controller.capture(previous.view, self.timings, current_view=True)
+            # A removal timer can already be overdue when a new layer paints.
+            # Preserve one ready click on the verified city view, even if the
+            # usual grace period elapsed before the icon was visible.
+            if (self.removal_recheck_at != self.yielded_removal_deadline
+                    and self.fresh_city_read(now) and self.road_event_batch is not None
+                    and self.stale_generation is None and not self.sector_lead_needs_refresh(now)):
+                self.yielded_removal_deadline = self.removal_recheck_at
+                LOG.info("overview_removal_yield_first_read overdue_s=%.2f", now - self.removal_recheck_at)
+            else:
+                self.reload_overview_page(now)
+                return controller.capture(previous.view, self.timings, current_view=True)
         if reuse_view and not prefer_fresh and (current := self.capture_current_overview(previous)) is not None:
             return current
         if self.profile.grid is not None and self.profile.refresh == "in_place" and previous and previous.available:
@@ -1875,9 +1885,20 @@ class YandexMapsSource:
         # Cover the next shared action even if the PNG arrived just after
         # the previous action. Do not extend the deadline on every screenshot.
         grace = (self.profile.min_interval_ms + 2 * self.profile.frame_interval_ms) / 1000
-        return any(pos not in self.overview_attempt_times and now - pending[1] < grace
-                   for pos, pending in self.overview_pending_order.items()
-                   if pos in self.unread_overview_positions)
+        # A reload or a sector action can consume the first available turn.
+        # Keep a still-visible arrival ahead of the next routine action until
+        # the city has had a click. Bound this extension to one extra turn.
+        interval = self.profile.min_interval_ms / 1000
+        for pos, (_, first, last, _) in self.overview_pending_order.items():
+            if pos not in self.unread_overview_positions or pos in self.overview_attempt_times:
+                continue
+            if now - first < grace:
+                return True
+            if (self.last_city_attempt < first and now - last < grace and now - first < grace + interval
+                    and self.parked_overview_card is None and self.road_event_batch is not None
+                    and self.stale_generation is None and self.incomplete_recheck_at is None):
+                return True
+        return False
 
     def reserved_overview_position(self, now):
         if self.overview_refresh_reservation is None:
