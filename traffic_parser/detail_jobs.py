@@ -80,7 +80,8 @@ class CityDetailJobs:
         return self.refinement is not None and self.refinement.offer(event, restoring=restoring)
 
     def sector_before_city(self, now, *, first_read_waiting=False):
-        if self.reader is None or first_read_waiting and not self.reader.unread:
+        if self.reader is None or (first_read_waiting and (
+                not self.reader.unread or self.source.fresh_city_read(now))):
             return False
         if self.reader.phase == "close":
             return True
@@ -151,6 +152,11 @@ class CityDetailJobs:
         city_had_turn = source.last_city_attempt > self.last_sector_attempt
         if (source.tile_priority_pending("city") or
                 (first_read_waiting and not known_startup and source.fresh_city_read(now))):
+            return
+        # One auxiliary turn may fit between opening and closing a city
+        # balloon. A chain of unrelated sector actions must not keep the
+        # city obscured for minutes or block its next layer refresh.
+        if source.parked_overview_card is not None and now - source.last_city_attempt >= 2 * interval:
             return
         first_sector = (self.reader is not None and self.reader.unread
                         and (city_had_turn or (not first_read_waiting and now - self.last_sector_attempt >= 2 * interval)))

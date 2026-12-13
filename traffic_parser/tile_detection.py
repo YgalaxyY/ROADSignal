@@ -88,6 +88,7 @@ class _Camera:
         self.images = {}
         self.hints = {}
         self.recent_frames = deque(maxlen=2)
+        self.first_reads = {}
         self.layer = None
         self.last_layer_revision = None
         self.counts = Counter()
@@ -203,7 +204,13 @@ class _Camera:
         projected = {p: (p[0] + cx, p[1] + cy) for p in owners}
         matches = {p: [pos for pos in visible if _near(xy, pos)] for p, xy in projected.items()}
         contenders = Counter(pos for options in matches.values() for pos in options)
-        priority = set()
+        # A browser action may still be cooling down when the first matching
+        # frame arrives. Carry only the ordering hint across consecutive
+        # frames of the same tile, never an identity or a click coordinate.
+        self.first_reads = {pos: proof for pos, proof in self.first_reads.items()
+                            if pos in visible and proof[0] == version and proof[1] in revisions
+                            and now - proof[2] < COMPARISON_TTL}
+        priority = set(self.first_reads)
         for key, hint in current:
             del self.hints[key]
             local = set()
@@ -223,6 +230,7 @@ class _Camera:
                     if (now - hint.finished < HINT_TTL and point in hint.new_points
                             and self._new_position(point)):
                         priority.add(options[0])
+                        self.first_reads[options[0]] = (version, hint.revision, hint.detected)
             # A verified layer can still be blank while Chrome paints it.
             # Permit just one further comparison of the missing positions.
             retry = bool(missing and not hint.compared)

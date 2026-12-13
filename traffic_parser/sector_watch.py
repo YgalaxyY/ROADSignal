@@ -502,6 +502,23 @@ class SectorGroup:
         self.source = source
         self.next_navigation = 0.0
         self.first_center_attempt = None
+        self.boundary_view = None
+        self.boundary_until = 0.0
+
+    def prefer_boundary_view(self, event):
+        """Break ties among already due views for a newly confirmed city ID."""
+        point = event.get("overview_point")
+        if not point:
+            return
+        now = monotonic()
+        if self.boundary_view is not None and now < self.boundary_until:
+            return
+        for view in self._eligible():
+            if view.name in ("west", "east") and view.profile.overview.contains(point):
+                self.boundary_view = view
+                self.boundary_until = now + 3 * self.source.profile.min_interval_ms / 1000
+                LOG.info("sector_boundary_preference view=%s trfev=%s", view.name, event["trfev"])
+                return
 
     def _eligible(self):
         # Start with the center. A persistent local failure must not disable
@@ -527,7 +544,11 @@ class SectorGroup:
                 pending.append((since, view))
         if now < self.next_navigation or not pending:
             return None
-        return min(pending, key=lambda item: item[0])[1]
+        oldest, target = min(pending, key=lambda item: item[0])
+        if (now < self.boundary_until and now - oldest < 2 * NO_FRAME_SECONDS
+                and any(view is self.boundary_view for _, view in pending)):
+            return self.boundary_view
+        return target
 
     def service_due(self, now, *, except_page, first_read, stop_event):
         """One aged request before routine clicks, even on a busy city view."""
@@ -550,12 +571,14 @@ class SectorGroup:
         target.tick(allow_action=True, allow_frame=False, refresh_only=not warmup, stop_event=stop_event)
         if adapter.last_action == before:
             return False
-        self._navigation_used(adapter.last_action)
+        self._navigation_used(adapter.last_action, target)
         LOG.info("sector_deadline_serviced view=%s waited_s=%.2f open=%s first_read=%s",
                  target.name, now - since, warmup, first_read)
         return True
 
-    def _navigation_used(self, at):
+    def _navigation_used(self, at, target):
+        if target is self.boundary_view:
+            self.boundary_view = None
         if len(self.views) > 1:
             # Leave one shared turn for city work between sector loads.
             self.next_navigation = at + 2 * self.source.profile.min_interval_ms / 1000
@@ -602,7 +625,7 @@ class SectorGroup:
             frame = target.tick(allow_action=True, allow_frame=allow_frame,
                                 stop_event=stop_event, refresh_only=refresh_only)
             if adapter.last_action != before:
-                self._navigation_used(adapter.last_action)
+                self._navigation_used(adapter.last_action, target)
                 return frame
             if frame is not None:
                 return frame

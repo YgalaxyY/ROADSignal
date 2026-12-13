@@ -2530,7 +2530,7 @@ class YandexMapsSource:
             def read_order(hit):
                 position = hit.x, hit.y
                 return (not needs_first_read(hit) or priority_hints.get(position, 0) > 0, position in startup_positions,
-                        last_attempt(hit), position not in tile_hits)
+                        position not in tile_hits, last_attempt(hit))
 
             selected.sort(key=read_order)
             hidden = self.parked_unread_positions(now) if partial else set()
@@ -2649,6 +2649,9 @@ class YandexMapsSource:
             if (selected and last_attempt(selected[0]) <= 0 and wanted > 1
                     and (selected[0].x, selected[0].y) not in repainted):
                 LOG.info("overview_new_marker_first candidates_waiting=%d", wanted - 1)
+            if selected and needs_first_read(selected[0]) and (selected[0].x, selected[0].y) in tile_hits:
+                LOG.info("overview_tile_first_read position=%d:%d candidates_waiting=%d",
+                         selected[0].x, selected[0].y, wanted - 1)
         for hit in selected:
             position = hit.x, hit.y
             previous = observed.pop(position, None)

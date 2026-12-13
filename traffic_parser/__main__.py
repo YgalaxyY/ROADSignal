@@ -232,7 +232,9 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                     return
             active = state.active_event(identifier)
             if active is not None and sector_needs_location(active):
-                detail_jobs.request_location(active)
+                queued = detail_jobs.request_location(active)
+                if queued and not recovering and detail_jobs.sector is not None:
+                    detail_jobs.sector.prefer_boundary_view(active)
 
         def recover_boundary_locations(frame_at, full):
             nonlocal recovery_area, recovery_batches
