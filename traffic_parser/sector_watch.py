@@ -251,15 +251,18 @@ class SectorWatch:
             if reason == "stale_version":
                 self._request_refresh(page, generation, reason, now, allow_action, stop_event)
             elif reason == "partial":
-                # Count the incomplete-layer grace toward the retry delay. A
-                # healthy page can still finish painting while we wait. The
-                # group and adapter enforce their normal navigation intervals.
                 self.partial_since = self.partial_since or now
-                if now - self.partial_since >= ROAD_EVENT_INCOMPLETE_GRACE_SECONDS:
+                retry_at = self.partial_since + ROAD_EVENT_INCOMPLETE_GRACE_SECONDS
+                if self.adapter.independent_views:
+                    # Keep receiving vectors and inspecting complete neighbourhoods
+                    # until we can actually replace this page. A late full frame
+                    # cancels the retry, without an extra navigation.
+                    retry_at = max(retry_at, self.navigated_at + self.retry_seconds)
+                    self.next_at = min(self.next_at, retry_at)
+                if now >= retry_at:
                     self._retry(reason, waited=now - self.navigated_at)
                 elif self.name in ("west", "east") or self.source.tile_priority_pending(self.name):
-                    # Preserve the normal retry deadline. During the grace
-                    # period use only fully loaded neighbourhoods for new IDs.
+                    # Incomplete frames never establish absence or full coverage.
                     tracker = getattr(self.adapter, f"{self.slot}_road_event_tiles")
                     local = tracker.completed_tiles(self.required)
                     if local:

@@ -88,3 +88,33 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(self.schedule._active())
         self.source.overview_refresh_generation = datetime(2020, 1, 1, tzinfo=timezone.utc)
         self.assertFalse(self.schedule._active())
+
+    def test_partial_window_keeps_local_reads_until_the_retry_is_due(self):
+        west = self.group.views["west"]
+        west.background.page = page = self.attach("west")
+        west.navigated_at, west.partial_since, west.last_wait_log = 100, 103, 128
+        west.retry_seconds = 60
+        generation = self.source.road_event_generation
+        tiles = frozenset(list(west.required)[:42])
+        self.adapter.west_road_event_tiles = Mock()
+        self.adapter.west_road_event_tiles.completed_tiles.return_value = tiles
+        west._geometry = Mock(return_value={})
+        west._batch = Mock(side_effect=lambda local=None: (("v", (1,)), generation, None)
+                           if local else (None, None, "partial"))
+        west._capture = Mock(return_value="local")
+        with patch("traffic_parser.sector_watch.monotonic", return_value=129) as now:
+            self.assertEqual(west.tick(allow_action=False, allow_frame=True, stop_event=None), "local")
+            self.assertEqual(west._capture.call_args.kwargs["local_tiles"], tiles)
+            self.assertIs(west.background.page, page)
+            self.assertIsNone(west.current_generation)
+            self.assertEqual(west.frames, 0)
+            now.return_value = 158
+            west.last_wait_log = 157
+            west.tick(allow_action=False, allow_frame=True, stop_event=None)
+            self.assertEqual(west.next_at, 160)
+            page.close.assert_not_called()
+            now.return_value = 160
+            west.tick(allow_action=False, allow_frame=True, stop_event=None)
+            page.close.assert_called_once()
+            self.assertEqual(west.next_at, 160)
+            self.assertEqual(west.retry_seconds, 120)
