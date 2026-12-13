@@ -123,6 +123,7 @@ class LiveDeliveryQueue:
         self.verified_overview_ids = ()
         self.counts = (0, 0)
         self.access_allowed = lambda: False
+        self.transport_ready = True
 
     def notify_initial(self):
         self.initial_waiting = True
@@ -136,7 +137,7 @@ class LiveDeliveryQueue:
         self.ready.set()
 
     def paused(self):
-        return self.stop_event.is_set() or not self.access_allowed()
+        return self.stop_event.is_set() or not self.transport_ready or not self.access_allowed()
 
     def pause_cycle(self, observed_ids):
         if self.initial_waiting:
@@ -265,12 +266,26 @@ class LiveMonitor:
         self.health = MonitorHealth()
         self.diagnostic = None
         self.recovery_pending = False
+        self.independent_telegram = False
+        self.telegram_ready = True
+        self.deferred_notice = None
 
     def ensure_delivery_queue(self, application):
         if self.delivery_task is None or self.delivery_task.done():
             self.delivery_queue = LiveDeliveryQueue(self.handlers.delivery, self.stop_event,
                                                     fast_overview=self.managed)
+            self.delivery_queue.transport_ready = self.telegram_ready
             self.delivery_task = asyncio.create_task(self.run_delivery(application))
+
+    def telegram_connected(self, bot):
+        self.telegram_ready = True
+        if self.delivery_queue is not None:
+            queue = self.delivery_queue
+            queue.transport_ready = True
+            queue.notify_cycle(queue.observed_ids, True, queue.verified_overview_ids)
+        if self.deferred_notice:
+            self.send_diagnostic(bot, *self.deferred_notice)
+            self.deferred_notice = None
 
     def resume_from_admin(self, application, stop_file, expected):
         # Called on the Telegram loop. Reserve the worker before yielding so
@@ -321,8 +336,9 @@ class LiveMonitor:
         self.task = asyncio.create_task(asyncio.to_thread(self.scan, application.bot, loop, browser_started,
                                                         resuming=restriction, stop_file=stop_file))
         if browser_started is not None:
-            await asyncio.wait((browser_started, self.task), return_when=asyncio.FIRST_COMPLETED)
-            if self.task.done() and self.task.result() and not self.stop_event.is_set():
+            scan = self.task  # The managed watcher clears self.task on a map restriction.
+            await asyncio.wait((browser_started, scan), return_when=asyncio.FIRST_COMPLETED)
+            if scan.done() and scan.result() and not self.stop_event.is_set():
                 # PTB can stop waiting for post_init on SIGTERM while its task still runs.
                 # Observe the exception even then. Normal startup still propagates it to main.
                 asyncio.current_task().add_done_callback(asyncio.Future.exception)
@@ -337,6 +353,9 @@ class LiveMonitor:
             return
         self.managed_exit = ManagedLiveExit.RETRY
         self.handlers.set_monitor_status("failed")
+        if self.independent_telegram:
+            self.stop_event.set()
+            return
         # PTB enters run_forever only after its startup hooks have returned.
         while not application.running and not self.stop_event.is_set():
             await asyncio.sleep(0.25)
@@ -346,7 +365,9 @@ class LiveMonitor:
 
     async def start_managed(self, application, stop_file):
         if stop_file.exists():
-            application.stop_running()
+            self.stop_event.set()
+            if not self.independent_telegram:
+                application.stop_running()
             return
         self.managed = True
         self.progress = WorkerProgress.attach()
@@ -354,6 +375,17 @@ class LiveMonitor:
             self.handlers.request_map_resume = lambda expected: self.resume_from_admin(application, stop_file, expected)
         self.stop_watcher = asyncio.create_task(self.watch_managed(application, stop_file))
         await self.start(application, stop_file=stop_file)
+        if not self.independent_telegram:
+            await self.configure_owner_menu(application)
+        if self.task is None:
+            if self.managed_exit != ManagedLiveExit.RESTRICTED:
+                self.stop_event.set()
+                if not self.independent_telegram:
+                    application.stop_running()
+                return
+            LOG.info("Источник LIVE на паузе, управление доступно после подключения Telegram")
+
+    async def configure_owner_menu(self, application):
         if not self.handlers.owner_only and not self.stop_event.is_set():
             try:
                 await application.bot.set_my_commands(
@@ -364,11 +396,6 @@ class LiveMonitor:
             except TelegramError as error:
                 # Inline navigation via /start and /admin is independent of the menu shortcut.
                 LOG.warning("telegram_owner_menu_unavailable error=%s", type(error).__name__)
-        if self.task is None:
-            if self.managed_exit != ManagedLiveExit.RESTRICTED:
-                application.stop_running()
-                return
-            LOG.info("Telegram работает, источник LIVE на паузе")
 
     async def watch_managed(self, application, stop_file):
         while not self.stop_event.is_set():
@@ -381,6 +408,8 @@ class LiveMonitor:
                     LOG.warning("LIVE · остановка по запросу watchdog")
                     self.managed_exit = ManagedLiveExit.RETRY
                 self.stop_event.set()
+                if self.independent_telegram:
+                    return
                 if not application.running:
                     application.stop_running()
                     # PTB can already be starting its updater after post_init.
@@ -389,7 +418,7 @@ class LiveMonitor:
                         await asyncio.sleep(0.25)
                 application.stop_running()
                 return
-            if application.running:
+            if self.independent_telegram or application.running:
                 if self.progress is not None:
                     self.progress.pulse(BOT)
                 if self.task is not None and self.task.done():
@@ -416,7 +445,10 @@ class LiveMonitor:
                         if self.progress is not None:
                             self.progress.pause()
                     if self.managed_exit != ManagedLiveExit.RESTRICTED:
-                        application.stop_running()
+                        if self.independent_telegram:
+                            self.stop_event.set()
+                        else:
+                            application.stop_running()
                         return
                     self.task = None
                     self.recovery_pending = False
@@ -435,6 +467,9 @@ class LiveMonitor:
             await asyncio.sleep(0.5)
 
     def send_diagnostic(self, bot, text, markup=None):
+        if not self.telegram_ready:
+            self.deferred_notice = (text, markup)
+            return
         if self.diagnostic is not None and not self.diagnostic.done():
             self.diagnostic.cancel()
         self.diagnostic = asyncio.create_task(self.notify_admin(bot, text, markup))
@@ -812,7 +847,8 @@ class LiveMonitor:
                                   photo_location=photo_location if fast_overview_enabled else None,
                                   sector_profile=self.sector_profile, sector_needs_location=sector_needs_location,
                                   vector_alerts=fast_overview_enabled and self.managed,
-                                  save_sector_reference=self.handlers.owner_only and self.sector_profile is not None)
+                                  save_sector_reference=(self.managed or self.handlers.owner_only)
+                                  and self.sector_profile is not None)
                 finally:
                     adapter.persist_restriction()
                 stop_reason = summary.get("stop_reason")

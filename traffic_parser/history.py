@@ -2,6 +2,7 @@
 
 import json
 import math
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from time import time
 from urllib.parse import urlsplit
@@ -15,8 +16,19 @@ from .live_profile import is_krasnodar_traffic_page
 
 
 MAX_DETAIL_ATTEMPTS = 3
+# A single tighter view can add one z16 -> z17 recentering pair for the entire ID.
+MAX_REFINEMENT_ATTEMPTS = MAX_DETAIL_ATTEMPTS + 2
 DETAIL_PREVIEW_RETRY_SECONDS = 60
 MAX_ABSENCE_OBSERVATION_GAP = timedelta(minutes=10)
+
+
+@dataclass(frozen=True)
+class RefinementBudget:
+    attempts: int
+    attempt_limit: int
+    retry_in: float
+    status: str
+    previous: dict
 
 
 def utc_now():
@@ -186,6 +198,17 @@ class ParserState(SQLiteState):
                     zoom REAL NOT NULL, latitude REAL NOT NULL, longitude REAL NOT NULL
                 )
             """)
+            # Legacy rows were written only after three failed navigations.
+            # Expiring a timer must not buy another set of attempts.
+            columns = {row[1] for row in database.execute("PRAGMA table_info(parser_refinement_cooldowns)")}
+            for name, definition in (
+                ("attempts", "INTEGER NOT NULL DEFAULT 3"),
+                ("attempt_limit", "INTEGER NOT NULL DEFAULT 3"),
+                ("status", "TEXT NOT NULL DEFAULT 'exhausted'"),
+                ("last_result", "TEXT"),
+            ):
+                if name not in columns:
+                    database.execute(f"ALTER TABLE parser_refinement_cooldowns ADD COLUMN {name} {definition}")
 
     def register(self, event):
         return self.timings.measure("sqlite", super().register, event)
@@ -198,36 +221,53 @@ class ParserState(SQLiteState):
                                     (identifier,)).fetchone()
         return json.loads(row[0]) if row else None
 
-    def save_refinement_cooldown(self, event, seconds):
-        # parser_events can move on to a newer observation during the cooldown.
-        point = event["overview_point"]
-        now = time()
-        with self.database:
-            self.database.execute("DELETE FROM parser_refinement_cooldowns WHERE retry_at <= ?", (now,))
-            self.database.execute("""
-                INSERT OR REPLACE INTO parser_refinement_cooldowns
-                    (trfev, retry_at, observed_at, generation, zoom, latitude, longitude)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (event["trfev"], now + seconds, event["observed_at"], event["road_event_generation"],
-                  event["map_observation"]["zoom"], point["latitude"], point["longitude"]))
-
-    def refinement_cooldown(self, identifier):
-        now = time()
+    def refinement_budget(self, identifier):
         row = self.database.execute("""
-            SELECT retry_at, observed_at, generation, zoom, latitude, longitude
-            FROM parser_refinement_cooldowns WHERE trfev = ? AND retry_at > ?
-        """, (identifier, now)).fetchone()
+            SELECT attempts, attempt_limit, retry_at, status, observed_at, generation, zoom, latitude, longitude
+            FROM parser_refinement_cooldowns WHERE trfev = ?
+        """, (identifier,)).fetchone()
         if row is None:
             return None
-        retry_at, observed, generation, zoom, latitude, longitude = row
-        return retry_at - now, {
+        attempts, limit, retry_at, status, observed, generation, zoom, latitude, longitude = row
+        return RefinementBudget(attempts, limit, max(0, retry_at - time()), status, {
             "observed_at": observed, "road_event_generation": generation, "map_observation": {"zoom": zoom},
             "overview_point": {"latitude": latitude, "longitude": longitude},
-        }
+        })
 
-    def clear_refinement_cooldown(self, identifier):
+    def begin_refinement_attempt(self, event, attempts, limit, retry_seconds):
+        """Charge before goto. A crash or another queue with a stale count cannot refund the action."""
+        if (not 0 <= attempts < limit <= MAX_REFINEMENT_ATTEMPTS
+                or limit != (MAX_DETAIL_ATTEMPTS if attempts < MAX_DETAIL_ATTEMPTS else MAX_REFINEMENT_ATTEMPTS)):
+            return False
+        point = event["overview_point"]
+        identifier = event["trfev"]
+        status = "exhausted" if attempts + 1 == limit else "pending"
         with self.database:
-            self.database.execute("DELETE FROM parser_refinement_cooldowns WHERE trfev = ?", (identifier,))
+            return bool(self.database.execute("""
+                INSERT INTO parser_refinement_cooldowns
+                    (trfev, retry_at, observed_at, generation, zoom, latitude, longitude,
+                     attempts, attempt_limit, status, last_result)
+                SELECT trfev, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'navigation_started'
+                FROM parser_events WHERE trfev = ? AND status = 'ACTIVE'
+                    AND COALESCE((SELECT attempts FROM parser_refinement_cooldowns WHERE trfev = ?), 0) = ?
+                ON CONFLICT (trfev) DO UPDATE SET
+                    retry_at = excluded.retry_at, observed_at = excluded.observed_at, generation = excluded.generation,
+                    zoom = excluded.zoom, latitude = excluded.latitude, longitude = excluded.longitude,
+                    attempts = excluded.attempts, attempt_limit = excluded.attempt_limit,
+                    status = excluded.status, last_result = excluded.last_result
+                WHERE (status = 'pending' AND attempt_limit = excluded.attempt_limit)
+                   OR (status = 'exhausted' AND zoom < excluded.zoom
+                       AND (latitude != excluded.latitude OR longitude != excluded.longitude))
+            """, (time() + retry_seconds, event["observed_at"], event["road_event_generation"],
+                  event["map_observation"]["zoom"], point["latitude"], point["longitude"],
+                  attempts + 1, limit, status, identifier, identifier, attempts)).rowcount)
+
+    def finish_refinement_attempt(self, identifier, attempts, status, reason, retry_seconds):
+        with self.database:
+            self.database.execute("""
+                UPDATE parser_refinement_cooldowns SET status = ?, last_result = ?, retry_at = ?
+                WHERE trfev = ? AND attempts = ? AND status != 'resolved'
+            """, (status, reason, time() + retry_seconds, identifier, attempts))
 
     def recent_overview_batches(self, area_id, frame_at, max_age, limit):
         """One indexed batch per resume. Registration may finish just after the source frame."""

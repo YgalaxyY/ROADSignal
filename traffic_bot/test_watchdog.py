@@ -47,7 +47,7 @@ class WatchdogResumeTests(unittest.TestCase):
                 return 0
             raise subprocess.TimeoutExpired("worker", timeout)
 
-        worker = Mock()
+        worker = Mock(pid=1234)
         worker.wait.side_effect = wait
         with (patch.object(city_live, "worker_watchdog", return_value=nullcontext((self.parent, {}))),
               patch.object(city_live.subprocess, "Popen", return_value=nullcontext(worker)),

@@ -5,8 +5,10 @@ import sqlite3
 from time import monotonic
 
 from .watchdog import GENERATION_WARNING_SECONDS
+from .monitor_status import window_status
 
 LOG = logging.getLogger(__name__)
+SECTOR_NOTICE = "Более двух минут нет полного свежего кадра участка. Проверьте окна в /admin."
 
 
 class MonitorHealth:
@@ -16,9 +18,17 @@ class MonitorHealth:
         self.oldest = None
         self.problem = None
         self.next_check = 0.0
+        self.windows = {}
+        self.impaired_since = {}
+        self.next_window_log = 0.0
 
     def observe(self, record):
+        self.windows = {"sector_health": record.get("sector_health", {}),
+                        "road_event_layer": record.get("road_event_layer"),
+                        "full_overview": record["full_overview"], "data_freshness": record["data_freshness"],
+                        "city_last_full_at": self.windows.get("city_last_full_at")}
         if record["full_overview"] and record["data_freshness"] == "confirmed":
+            self.windows["city_last_full_at"] = record.get("observed_at")
             self.last_full = monotonic()
             version = (record.get("road_event_layer") or {}).get("version")
             if version and (self.version is None or version > self.version):
@@ -48,6 +58,12 @@ class MonitorHealth:
             return
         if pending != self.oldest:
             self.oldest, self.waiting_since = pending, now
+        windows = window_status(self.windows)
+        if windows and now >= self.next_window_log:
+            LOG.info("window_health %s", " | ".join(line for _, _, line in windows))
+            self.next_window_log = now + 60
+        self.impaired_since = {name: self.impaired_since.get(name, now)
+                               for name, ok, _ in windows if name != "Город" and not ok}
         problem = None
         if now - self.last_full >= (180 if self.last_full == self.started else 120):
             problem = "Давно нет полного свежего кадра города. Проверяю восстановление карты."
@@ -55,6 +71,10 @@ class MonitorHealth:
             problem = "Пять минут нет новой версии дорожного слоя. Возможны задержки."
         elif pending is not None and now - self.waiting_since >= 60:
             problem = "Первое уведомление ждёт отправки больше минуты. Проверьте очередь в /admin."
+        elif any(now - since >= 120 for since in self.impaired_since.values()):
+            problem = SECTOR_NOTICE
+        elif self.impaired_since and self.problem == SECTOR_NOTICE:
+            problem = self.problem
         if problem != self.problem:
             self.problem = problem
             LOG.info("managed_health full_age_s=%.1f layer_unchanged_s=%.1f issue=%s",

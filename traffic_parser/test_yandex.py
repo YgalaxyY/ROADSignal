@@ -759,27 +759,38 @@ class YandexAdapterTests(unittest.TestCase):
         setup = replace(profile(), grid=Bounds(39.024, 45.027, 39.035, 45.034))
         adapter = YandexMapAdapter(setup)
         with tempfile.TemporaryDirectory() as temp, self.open_browser(adapter) as browser:
-            requests = intercept(browser, adapter, status=lambda count: 503 if count == 2 else 200)
+            # The pilot camera measures the usable map rectangle. Only then can
+            # frames() compute the three distinct grid cameras in this fixture.
+            requests = intercept(browser, adapter, status=lambda count: 503 if count == 3 else 200)
             records = []
             source = YandexMapsSource(browser, setup, 350)
             summary = run(source, lambda _: [Detection(80, 65, .97)], CycleConfig(3),
                           Path(temp) / "state.db", output=records.append)
-        self.assertEqual(len(requests), 3)
+        cameras = [camera_from_url(url) for url in requests]
+        self.assertEqual(len(cameras), 4)
+        self.assertEqual(cameras[0], setup.camera)
+        self.assertNotIn(None, cameras)
+        self.assertEqual(len(set(cameras)), 4)
         self.assertEqual((summary["new"], summary["duplicates"], summary["unavailable"]), (1, 1, 1))
         cycles = [record for record in records if record["kind"] == "cycle"]
         self.assertEqual([record["status"] for record in cycles], ["events", "unavailable", "events"])
+        self.assertEqual(cycles[1]["source_error"], "HTTP 503")
         self.assertEqual(len({record["area_id"] for record in cycles}), 3)
 
     def test_failed_read_invalidates_other_candidates_in_same_page(self):
         controller = Mock(reload_required=False)
         controller.camera_matches.side_effect = lambda frame: not controller.reload_required
         controller.read_card.return_value = {"status": "card_error", "trfev": None, "card": None}
-        source = YandexMapsSource(controller, profile(), 350)
-        overview = ViewSnapshot(True)
+        setup = profile()
+        source = YandexMapsSource(controller, setup, 350)
+        overview = ViewSnapshot(True, camera={
+            "center": {"latitude": setup.camera.latitude, "longitude": setup.camera.longitude},
+            "zoom": setup.camera.zoom, "capture_box_css": {"x": 98, "y": 8, "width": 206, "height": 146},
+        }, view=setup.camera)
         for x in (10, 20):
             self.assertEqual(source.read_overview(overview, x, 20)["status"], "card_error")
         self.assertTrue(controller.reload_required)
-        controller.read_card.assert_called_once()
+        controller.read_card.assert_called_once_with(10, 20, 350, snapshot=overview, keep_open=None, previous_reply=None)
 
     def test_camera_shift_during_pacing_invalidates_the_candidate_before_click(self):
         setup = profile()

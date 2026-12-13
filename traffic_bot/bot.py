@@ -146,7 +146,10 @@ class TelegramHandlers:
         if phase == "starting":
             self.latest_cycle = {}
         elif cycle is not None:
-            self.latest_cycle = cycle
+            last_full = self.latest_cycle.get("city_last_full_at")
+            if cycle.get("full_overview") and cycle.get("data_freshness") == "confirmed":
+                last_full = cycle.get("observed_at")
+            self.latest_cycle = dict(cycle, city_last_full_at=last_full)
 
     def register(self, application):
         if self.owner_only:
@@ -231,7 +234,7 @@ class TelegramHandlers:
     def view(self, name, *, note=None):
         return system_view(name, self.store, self.mode, self.monitor_phase, self.latest_cycle, note=note,
                            owner_id=self.admin_id, owner_only=self.owner_only,
-                           can_resume_map=self.request_map_resume is not None)
+                           can_resume_map=self.request_map_resume is not None, delivery=self.delivery)
 
     def recipients_screen(self, group, page, *, note=None):
         return recipients_view(self.store, group, page, owner_id=self.admin_id, owner_only=self.owner_only, note=note)
@@ -241,7 +244,8 @@ class TelegramHandlers:
         if action in LEGACY_DIAGNOSTIC_ACTIONS:
             action = "diagnostics"
         if action in SYSTEM_VIEWS and not args:
-            await respond(*self.view(action))
+            screen = await asyncio.to_thread(self.view, action) if action == "diagnostics" else self.view(action)
+            await respond(*screen)
         elif action in ("map_help", "map_confirm") and not command:
             record = self.store.live_restriction()
             if record and self.request_map_resume and self.monitor_phase == "failed":

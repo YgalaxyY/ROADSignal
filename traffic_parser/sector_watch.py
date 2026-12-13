@@ -98,11 +98,14 @@ class SectorWatch:
         self.interval = profile.frame_interval_ms / 1000
         self.next_at = 0.0
         self.started_at = self.navigated_at = self.last_frame_at = None
+        self.last_full_at = self.last_full_batch = None
+        self.waiting_for_full_since = None
         self.awaiting_frame_since = None
         self.recovery_since = None
         self.version = self.unavailable_since = None
         self.partial_since = None
         self.latest_city_generation = None
+        self.latest_city_at = None
         self.current_generation = None
         self.refresh_version = None
         self.refresh_delay = ROAD_EVENT_REFRESH_SECONDS
@@ -114,17 +117,69 @@ class SectorWatch:
         self.longest_gap = 0.0
         self.last_wait_log = None
         self.window_issue = None
-        self.archive = CityOverviewArchive(reference_path, sector=name) if reference_path else None
+        self.archive = None
+        if reference_path:
+            try:
+                self.archive = CityOverviewArchive(reference_path, sector=name)
+            except (OSError, RuntimeError) as error:
+                LOG.warning("sector_archive_unavailable view=%s error=%s", name, type(error).__name__)
 
     def close(self):
         self.background.close()
         self.current_generation = None
         self.started_at = self.navigated_at = self.unavailable_since = None
+        self.waiting_for_full_since = None
         self.awaiting_frame_since = None
         self.partial_since = None
         self.refresh_version = None
         self.refresh_delay = ROAD_EVENT_REFRESH_SECONDS
         self.refresh_requested_at = None
+
+    def stalled(self, now):
+        return (self.waiting_for_full_since is not None
+                and now - self.waiting_for_full_since >= NO_FRAME_SECONDS)
+
+    def health(self, now):
+        """Report memory-only transport counts and the last verified frame separately."""
+        loaded = 0
+        if self.navigated_at is None:
+            state = "recovering" if self.recovery_since is not None else "starting"
+        else:
+            coverage = getattr(self.adapter, f"{self.slot}_road_event_tiles").inspect(self.required)
+            loaded = coverage.loaded
+            if self.stalled(now):
+                state = "stalled"
+            elif coverage.state == "partial":
+                state = "partial"
+            elif (coverage.version and self.last_full_batch and coverage.version < self.last_full_batch[0]) or (
+                    self.current_generation and coverage.version == self.version
+                    and datetime.now(timezone.utc) - self.current_generation > ROAD_EVENT_MAX_AGE):
+                state = "stale"
+            elif self.window_issue or self.unavailable_since is not None:
+                state = "loading"
+            elif self.current_generation is None or self.last_full_batch != (coverage.version, coverage.revision):
+                state = "loading"
+            else:
+                state = "full"
+        return {"loaded": loaded, "required": len(self.required), "state": state,
+                "last_full_at": self.last_full_at,
+                "version": self.last_full_batch[0] if self.last_full_batch else None}
+
+    def recover_stalled(self, now):
+        """Retire only this page if no *full* observation made progress."""
+        self.adapter.check_halted()
+        page = self.background.page
+        if page is None or not self.stalled(now):
+            return False
+        if not page.is_closed() and page.url != "about:blank":
+            try:
+                self.adapter.check_access(page)
+            except PlaywrightError:
+                self.adapter.check_halted()
+        elapsed = now - self.waiting_for_full_since
+        LOG.warning("sector_watchdog view=%s without_frame_s=%.1f", self.name, elapsed)
+        self._retry("watchdog_no_full", waited=now - self.navigated_at)
+        return True
 
     def recover_reader(self):
         # A failed card read can leave a balloon covering the map. Retire
@@ -188,6 +243,7 @@ class SectorWatch:
                 if generation is not None and (batch or reason == "stale_version"):
                     if batch and batch[0] != self.version:
                         # The browser already advanced. Inspect those pixels before reloading.
+                        self.refresh_requested_at = None
                         self.next_at = now
                         return None
                     cause = reason or self._refresh_reason(generation, now)
@@ -212,6 +268,7 @@ class SectorWatch:
         city = self.source.road_event_generation
         if city is not None and (self.latest_city_generation is None or city > self.latest_city_generation):
             self.latest_city_generation = city
+            self.latest_city_at = now
         if now < self.next_at and not (allow_action and self.navigation_wait_since(now) is not None):
             return None
         page = self.background.page
@@ -301,17 +358,12 @@ class SectorWatch:
     def _refresh_reason(self, generation, now):
         clock = self.source.layer_clock
         if clock is not None:
+            if (self.adapter.independent_views and self.refresh_version is None
+                    and clock.wait_for_sector(self.name, generation, self.latest_city_generation,
+                                              self.latest_city_at, now, ROAD_EVENT_REFRESH_SECONDS)):
+                return None
             peer_at = clock.catching_up(self.name, generation, now)
             if peer_at is not None:
-                # Five healthy tabs used to reload on the first new tile of
-                # another tab. Let the map's own update arrive first. Only
-                # defer a full navigation, never vector reads or screenshots.
-                if (self.adapter.independent_views and self.name in clock.views
-                        and not self.refresh_version and self.navigated_at is not None
-                        and (max(clock.samples) - generation).total_seconds() <= 60
-                        and now - peer_at < ROAD_EVENT_REFRESH_SECONDS
-                        and now - self.navigated_at < 3 * ROAD_EVENT_REFRESH_SECONDS):
-                    return None
                 return "newer_peer"
             if clock.painting(self.name, generation, now):
                 return None
@@ -354,6 +406,10 @@ class SectorWatch:
             self.close()
             return
         self.navigated_at = monotonic()
+        # A reload is not proof of recovery. Refreshes cannot reset this
+        # deadline while the page only produces partial or invalid frames.
+        if self.waiting_for_full_since is None:
+            self.waiting_for_full_since = self.navigated_at
         self.awaiting_frame_since = None
         self.partial_since = None
         self.last_wait_log = None
@@ -498,14 +554,16 @@ class SectorWatch:
                      "loaded": len(self.required), "required": len(self.required), "pending": 0, "failed": 0}
             self.archive.observe(snapshot, self.name, generation, layer, hits, ())
         age = (datetime.fromisoformat(observed_at) - generation).total_seconds()
-        self._record_frame(captured_at, batch, len(hits), age)
+        self._record_frame(captured_at, observed_at, batch, len(hits), age)
         return SectorFrame(page, region, snapshot, batch, hits, self.detector)
 
-    def _record_frame(self, captured_at, batch, count, age):
+    def _record_frame(self, captured_at, observed_at, batch, count, age):
         gap = None if self.last_frame_at is None else captured_at - self.last_frame_at
         if gap is not None:
             self.longest_gap = max(self.longest_gap, gap)
         self.last_frame_at = captured_at
+        self.waiting_for_full_since = captured_at
+        self.last_full_at, self.last_full_batch = observed_at, batch
         self.awaiting_frame_since = self.recovery_since = None
         self.frames += 1
         self.retry_seconds = RETRY_SECONDS
@@ -546,6 +604,10 @@ class SectorGroup:
         self.first_center_attempt = None
         self.boundary_view = None
         self.boundary_until = 0.0
+
+    def health(self):
+        now = monotonic()
+        return {name: view.health(now) for name, view in self.views.items()}
 
     def prefer_boundary_view(self, event):
         """Break ties among already due views for a newly confirmed city ID."""

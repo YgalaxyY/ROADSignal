@@ -9,11 +9,11 @@ from urllib.parse import urlsplit
 from experiments.traffic_canvas.probe import Location, trfev_from_url
 
 from .detail_preview import DetailPreviewStepper
-from .geo import distance_m, verified_overview_location
-from .history import MAX_DETAIL_ATTEMPTS, same_covered_area
+from .geo import verified_overview_location
+from .history import MAX_DETAIL_ATTEMPTS, MAX_REFINEMENT_ATTEMPTS, same_covered_area
 from .live_profile import Camera, is_krasnodar_traffic_page
 from .yandex import (
-    DETAIL_PROJECTION_MARGIN_M, ROAD_EVENT_MAX_AGE, ROAD_EVENT_REFRESH_SECONDS, SECTOR_ZOOMS,
+    ROAD_EVENT_MAX_AGE, ROAD_EVENT_REFRESH_SECONDS, SECTOR_ZOOMS,
     camera_from_url, matches_camera,
 )
 
@@ -28,14 +28,23 @@ class _Job:
     expires: float
     queued_at: float
     attempts: int = 0
+    attempt_limit: int = MAX_DETAIL_ATTEMPTS
     ready_at: float = 0.0
     hint: Location | None = None
     finished: bool = False
+    resolved: bool = False
     prepared_view: dict | None = None
     attempted_view: dict | None = None
 
     def target(self):
-        return {**self.event, "location": asdict(self.hint)} if self.hint is not None else self.event
+        if self.hint is not None:
+            return {**self.event, "location": asdict(self.hint)}
+        location = self.event.get("location") or {}
+        if location.get("method") == "map_overview_projection":
+            # A stored street label can keep its original, less precise city
+            # coordinates. Aim the camera at the current confirmed sector pin.
+            return {**self.event, "location": {**location, "coordinates": self.event["overview_point"]}}
+        return self.event
 
     def cooldown_record(self):
         # A newer city frame may have arrived while zooming in from a sector.
@@ -160,47 +169,71 @@ class SectorRefinement:
             return False
         expires = now + ROAD_EVENT_MAX_AGE.total_seconds() - age
         job = self.jobs.get(identifier)
+        restoring_budget = False
         if job is None and self.state is not None:
-            # A restart or eviction must not grant three more attempts at the same target.
-            saved = self.state.refinement_cooldown(identifier)
+            saved = self.state.refinement_budget(identifier)
             if saved is not None:
-                remaining, previous = saved
-                remaining = min(remaining, ROAD_EVENT_MAX_AGE.total_seconds())
-                job = _Job(previous, now + remaining, now, attempts=MAX_DETAIL_ATTEMPTS, finished=True)
-                if len(self.jobs) < MAX_QUEUED:
-                    self.jobs[identifier] = job
-                LOG.info("sector_refinement_cooldown_restored trfev=%s remaining_s=%.2f", identifier, remaining)
+                if saved.status == "resolved":
+                    return False
+                job = _Job(saved.previous, expires, now, attempts=saved.attempts, attempt_limit=saved.attempt_limit,
+                           ready_at=now + min(saved.retry_in, ROAD_EVENT_REFRESH_SECONDS),
+                           finished=saved.status == "exhausted", attempted_view=saved.previous)
+                restoring_budget = True
         if job is not None:
-            # The sector can see a newer layer before the city. Keep that lower bound for the close-up.
             previous_version = datetime.fromisoformat(job.event["road_event_generation"])
-            if version < previous_version or (
-                    version == previous_version and observed <= datetime.fromisoformat(job.event["observed_at"])):
+            previous_observed = datetime.fromisoformat(job.event["observed_at"])
+            if job.resolved or version < previous_version or observed < previous_observed:
                 return False
-            if not job.finished:
-                job.expires = expires
-                job.event = event
-                return True
-            # A newer, tighter view can justify retrying an exhausted target.
-            # Do not let a one-pixel shift or an older layer reset the attempt budget.
-            old, new = job.event["overview_point"], event["overview_point"]
             zoom = event["map_observation"]["zoom"]
             previous_zoom = job.event["map_observation"]["zoom"]
-            if job.attempts < MAX_DETAIL_ATTEMPTS or zoom < previous_zoom or (zoom == previous_zoom and distance_m(
-                    (old["latitude"], old["longitude"]), (new["latitude"], new["longitude"])
-            ) <= DETAIL_PROJECTION_MARGIN_M):
+            if job.finished:
+                # Another timestamp, a shifted pin or a different window at the same
+                # zoom is not better evidence. Allow only one tighter recentering pair.
+                if (zoom <= previous_zoom or observed <= previous_observed
+                        or job.attempts >= MAX_REFINEMENT_ATTEMPTS
+                        or all(round(job.event["overview_point"][key], 8) == round(event["overview_point"][key], 8)
+                               for key in ("latitude", "longitude"))):
+                    return False
+                # A rejected center at z17 can end the first series early.
+                # Use its remainder before granting any extra navigations.
+                limit = job.attempt_limit if job.attempts < job.attempt_limit else MAX_REFINEMENT_ATTEMPTS
+                self.discard(identifier)
+                job = _Job(event, expires, now, attempts=job.attempts, attempt_limit=limit)
+            elif zoom < previous_zoom or (not restoring_budget and version == previous_version
+                                          and observed == previous_observed and zoom == previous_zoom):
                 return False
-            self.discard(identifier)
+            else:
+                job.expires = expires
+                job.event = event
+                if not restoring_budget:
+                    return True
         if len(self.jobs) >= MAX_QUEUED:
             finished = next((key for key, job in self.jobs.items() if job.finished), None)
             if finished is None:
                 LOG.warning("sector_refinement_queue_full trfev=%s", identifier)
                 return False
             self.discard(finished)
-        if job is not None and self.state is not None:
-            self.state.clear_refinement_cooldown(identifier)
-        self.jobs[identifier] = _Job(event, expires, now)
-        LOG.info("live_boundary_refinement_queued trfev=%s zoom=%s", identifier, event["map_observation"]["zoom"])
+        job = job or _Job(event, expires, now)
+        self.jobs[identifier] = job
+        LOG.info("live_boundary_refinement_queued trfev=%s zoom=%s spent=%d limit=%d",
+                 identifier, event["map_observation"]["zoom"], job.attempts, job.attempt_limit)
         return True
+
+    def _finish(self, job, reason, *, resolved=False, terminal=False):
+        self._release()
+        identifier = job.event["trfev"]
+        job.resolved = resolved
+        job.finished = resolved or terminal or job.attempts >= job.attempt_limit
+        status = "resolved" if resolved else "exhausted" if job.finished else "pending"
+        delay = 0 if job.finished else ROAD_EVENT_REFRESH_SECONDS
+        if self.state is not None and job.attempts:
+            self.state.finish_refinement_attempt(identifier, job.attempts, status, reason, delay)
+        if job.finished:
+            job.event = job.cooldown_record()
+            job.hint = job.attempted_view = job.prepared_view = None
+            LOG.info("sector_refinement_%s trfev=%s attempts=%d limit=%d attempted_zoom=%s reason=%s",
+                     status, identifier, job.attempts, job.attempt_limit, job.event["map_observation"]["zoom"], reason)
+        job.ready_at = monotonic() + delay
 
     def step(self, *, allow_action, stop_event=None, on_location):
         if stop_event is not None and stop_event.is_set():
@@ -224,6 +257,14 @@ class SectorRefinement:
         if not self.delivery_waiting:
             if waiting is False:
                 self.discard(identifier)
+            else:
+                # The delivery queue can be temporarily unavailable. Never pin the
+                # shared close-up page or block another eligible ID in the meantime.
+                if self.stepper.navigated_at is None:
+                    self._release()
+                    job.ready_at = now + 1
+                else:
+                    self._finish(job, "delivery_unavailable")
             return False
 
         # The stepper prepares its target before an action slot is available.
@@ -232,27 +273,42 @@ class SectorRefinement:
             job.prepared_view = job.event
 
         def begin_attempt():
-            if (job.attempts >= MAX_DETAIL_ATTEMPTS or monotonic() >= job.expires
+            if (job.attempts >= job.attempt_limit or monotonic() >= job.expires
                     or (stop_event is not None and stop_event.is_set())
                     or (self.first_delivery_pending is not None and self.first_delivery_pending(identifier) is not True)):
                 return False
-            job.attempts += 1
             if job.hint is None and job.prepared_view is not None:
                 if (job.attempted_view is None or job.prepared_view["map_observation"]["zoom"]
                         >= job.attempted_view["map_observation"]["zoom"]):
                     job.attempted_view = job.prepared_view
+            if self.state is not None and not self.state.begin_refinement_attempt(
+                    job.cooldown_record(), job.attempts, job.attempt_limit, ROAD_EVENT_REFRESH_SECONDS):
+                return False
+            job.attempts += 1
             self.navigation_ready_at = None
             LOG.info("sector_refinement_action_slot trfev=%s attempt=%d queued_s=%.2f",
                      identifier, job.attempts, monotonic() - job.queued_at)
-            return True
+            return job.attempts
 
         result = self.stepper.step(job.target(), allow_action=allow_action, allow_setup=True, allow_capture=True,
                                    begin_attempt=begin_attempt, stop_event=stop_event)
         if result.state == "waiting":
+            if result.reason == "location_window_setup":
+                self._finish(job, result.reason)
+                return False
+            if (self.navigation_ready_at is not None and self.stepper.navigated_at is None
+                    and monotonic() - self.navigation_ready_at >= 2 * ROAD_EVENT_REFRESH_SECONDS):
+                LOG.warning("sector_refinement_slot_stalled trfev=%s reason=%s", identifier, result.reason)
+                self._finish(job, "navigation_slot_stalled")
+                return False
             if self.awaiting_navigation and self.navigation_ready_at is None:
                 self.navigation_ready_at = monotonic()
                 LOG.info("sector_refinement_navigation_ready trfev=%s queued_s=%.2f",
                          identifier, self.navigation_ready_at - job.queued_at)
+            return False
+        if result.reason == "attempt_ineligible":
+            # A stale queue must not overwrite the result of a newer attempt.
+            self.discard(identifier)
             return False
         location = result.location
         if result.state == "done" and location is not None:
@@ -266,26 +322,15 @@ class SectorRefinement:
                     raise
                 LOG.info("sector_refinement_centered trfev=%s accuracy_m=%.1f accepted=%s",
                          identifier, location.accuracy_m, bool(accepted))
-                if accepted or self.stepper.target.camera.zoom >= 17 or job.attempts >= MAX_DETAIL_ATTEMPTS:
-                    job.finished = True
-                    self._release()
+                if accepted or self.stepper.target.camera.zoom >= 17 or job.attempts >= job.attempt_limit:
+                    self._finish(job, "accepted" if accepted else "center_rejected",
+                                 resolved=bool(accepted), terminal=True)
                     return bool(accepted)
-            if job.attempts < MAX_DETAIL_ATTEMPTS:
+            if job.attempts < job.attempt_limit:
                 # An off-center pixel proposes the next camera. It never directly authorizes a boundary notification.
                 job.hint = location
                 if self.stepper.recenter_location(job.target()):
                     LOG.info("sector_refinement_recentering trfev=%s attempt=%d", identifier, job.attempts)
                     return False
-        self._release()
-        job.finished = job.attempts >= MAX_DETAIL_ATTEMPTS
-        if job.finished and result.reason == "timeout:selected_marker_unverified":
-            # Keep only a suppression record. A new attempt still requires a fresh observation.
-            job.expires = monotonic() + ROAD_EVENT_MAX_AGE.total_seconds()
-            job.event = job.cooldown_record()
-            job.attempted_view = job.prepared_view = None
-            if self.state is not None:
-                self.state.save_refinement_cooldown(job.event, ROAD_EVENT_MAX_AGE.total_seconds())
-            LOG.info("sector_refinement_exhausted trfev=%s retry_after_s=%d attempted_zoom=%s",
-                     identifier, ROAD_EVENT_MAX_AGE.total_seconds(), job.event["map_observation"]["zoom"])
-        job.ready_at = monotonic() + ROAD_EVENT_REFRESH_SECONDS
+        self._finish(job, result.reason or ("uncentered" if location is not None else result.state))
         return False

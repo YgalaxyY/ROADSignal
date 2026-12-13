@@ -11,6 +11,11 @@ from .yandex import ROAD_EVENT_MAX_AGE
 
 
 LOG = logging.getLogger(__name__)
+# Spread only optional reloads of healthy pages across one generation.
+# Existing vector reads, cards, missing windows and photos keep their turns.
+RELOAD_SPACING_SECONDS = 10
+MAX_RELOAD_DEFERRAL_SECONDS = 60
+MAX_PASSIVE_DELAY_SECONDS = 30
 
 
 class WindowSchedule:
@@ -19,6 +24,7 @@ class WindowSchedule:
         self.group = group
         self.stop_event = stop_event
         self.adapter = source.controller.adapter
+        self.next_routine_reload = 0.0
         self.readers = {name: SectorCardReader(source) for name in group.views}
         self.adapter.independent_views = True
         LOG.info("window_schedule independent=%s per_view_interval_ms=%d",
@@ -62,20 +68,38 @@ class WindowSchedule:
                 self._read(view)
         if not self._active():
             return
-        busy = {name for name, reader in self.readers.items()
-                if reader.busy or self.source.tile_priority_pending(name)}
         now = monotonic()
+        busy = set()
+        recovered = False
+        for name, watch in self.group.views.items():
+            reader = self.readers[name]
+            # At most one replacement per step. After a sleep/wake cycle
+            # other pages still get a chance to deliver their own frames.
+            if not recovered and watch.stalled(now) and watch.recover_stalled(now):
+                reader.reset()
+                recovered = True
+            if reader.busy or (watch.navigated_at is not None and self.source.tile_priority_pending(name)):
+                busy.add(name)
+            elif (watch.navigated_at is not None and watch.refresh_requested_at is not None
+                  and now < self.next_routine_reload
+                  and now - watch.refresh_requested_at < MAX_RELOAD_DEFERRAL_SECONDS
+                  and watch.unavailable_since is None
+                  and not (self.group.boundary_view is watch and now < self.group.boundary_until)):
+                busy.add(name)
         view = self.group._target(now, exclude=busy)
         if view is not None:
             before = self.adapter.last_window_action(view.slot)
             due = view.navigation_wait_since(now)
+            refreshing = view.navigated_at is not None
             if view.background.page is None:
                 # Do not transfer a prior page's checked icons to its replacement.
                 self.readers[view.name].reset()
-            view.tick(allow_action=True, allow_frame=False, refresh_only=view.navigated_at is not None,
+            view.tick(allow_action=True, allow_frame=False, refresh_only=refreshing,
                       stop_event=self.stop_event)
             after = self.adapter.last_window_action(view.slot)
             if before != after:
+                if refreshing:
+                    self.next_routine_reload = after + RELOAD_SPACING_SECONDS
                 self.group._navigation_used(after, view)
                 LOG.info("sector_window_action view=%s waited_s=%.2f", view.name, now - due if due else 0)
         self._capture(idle=False)
@@ -102,7 +126,11 @@ class WindowSchedule:
                and not self.readers[view.name].busy and now >= view.next_at]
         if not due:
             return False
-        view = min(due, key=lambda v: (not self.source.tile_priority_pending(v.name), v.next_at))
+        # A steady stream of priority markers in one district must not
+        # starve passive observations of every other district indefinitely.
+        overdue = [view for view in due if now - view.next_at >= MAX_PASSIVE_DELAY_SECONDS]
+        view = (min(overdue, key=lambda v: v.next_at) if overdue else
+                min(due, key=lambda v: (not self.source.tile_priority_pending(v.name), v.next_at)))
         frame = view.tick(allow_action=False, allow_frame=True, stop_event=self.stop_event)
         if frame is not None:
             reader = self.readers[view.name]

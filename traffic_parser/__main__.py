@@ -563,6 +563,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 "application_ready": snapshot.application_ready, "data_freshness": snapshot.data_freshness,
                 "camera": snapshot.camera, "source_error": snapshot.error,
                 "road_event_layer": road_event_layer,
+                "sector_health": detail_jobs.sector.health() if detail_jobs and detail_jobs.sector else {},
                 "candidates": [asdict(hit) for hit in source.candidates], "cached_candidates": cached_candidates,
                 "deferred_candidates": deferred_candidates,
                 "outside_candidates": outside_candidates, "rejected": source.rejected,
@@ -629,7 +630,10 @@ def run_diagnostic_pilot(source, detector, cycle_config, state_path, output_dire
         elif record["kind"] == "cycle":
             reobserved = record["reobserved"]
             camera = record["camera"]
-            output({**record, "camera": {key: value for key, value in camera.items() if key != "url"} if camera else None})
+            public = {key: value for key, value in record.items()
+                      if key not in {"camera", "observed_ids", "removed_ids"}}
+            public["camera"] = {key: value for key, value in camera.items() if key != "url"} if camera else None
+            output(public)
         else:
             output(record)
 

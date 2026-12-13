@@ -37,14 +37,15 @@ class CityOverviewArchive:
         if sector is not None:
             self.directory /= sector
         self.max_bytes = MAX_SECTOR_BYTES if sector else MAX_BYTES
-        self.zooms = (13, 15) if sector else (11, 12)
+        self.zooms = (13, 14, 15) if sector else (11, 12)
+        self.sector = sector
         self.marker_log = f"sector_marker_positions sector={sector}" if sector else "city_marker_positions"
         self.log_context = f" sector={sector}" if sector else ""
         self.previous = None
         self.last_queued_at = None
         self.skipped_enqueues = 0
         self.oversized_frames = 0
-        self.queue = Queue(maxsize=3)
+        self.queue = Queue(maxsize=1 if sector else 3)
         self.stopping = Event()
         self.files = None
         self.total_bytes = 0
@@ -96,7 +97,11 @@ class CityOverviewArchive:
                      self.marker_log, snapshot.observed_at, generation.isoformat(), camera["zoom"],
                      ",".join(f"{x}:{y}" for x, y in frame.positions) or "-",
                      ",".join(f"{hit.x}:{hit.y}" for hit in selected) or "-")
-        if changes:
+        if self.sector and changes == ["generation"]:
+            # At a normal minute rollover with identical geometry and icons
+            # one full frame suffices. Keep both sides of any visible change.
+            batch = ((frame, changes),)
+        elif changes:
             batch = ((previous, ["before_change"]), (frame, changes))
         elif self.last_queued_at is None:
             batch = ((frame, ["first_frame"]),)

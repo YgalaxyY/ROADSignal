@@ -9,7 +9,7 @@ from pathlib import Path
 from statistics import median
 
 from .delivery import first_delivery_timing
-from .live_report import delivery_deadlines, open_read_only, parser_events
+from .live_report import delivery_deadlines, open_read_only, parser_events, report_event_id, table_columns
 from .ui import KRASNODAR_TIME, parse_time
 
 
@@ -104,33 +104,72 @@ def id_views(event, first, end):
     return min(origins, default=(None, None))[1], None, reads
 
 
+def timeline(key, event, first, row, end):
+    """Keep local observations distinct from Telegram's whole-second publication time."""
+    _, sent, message, edited, kind, queued, attempt, last_attempt = row
+    signal = event.get("vector_signal") or {}
+    timing = first_delivery_timing(event, parse_time(sent), parse_time(message))
+    stamps = [("карточка", timing["card_minute"])]
+    stamps.extend((label, signal.get(column)) for label, column in (
+        ("запрос", "request_started_at"), ("отправлен", "request_sent_at"),
+        ("ответ", "response_started_at"), ("загружен", "response_finished_at"),
+        ("заголовки в Python", "headers_received_at"), ("обработчик", "received_at"),
+        ("чтение", "read_started_at"), ("декодирование", "decode_started_at"),
+        ("декодирован", "decoded_at")))
+    stamps.extend([("учёт ID", first.isoformat()), ("очередь", queued), ("резерв", attempt)])
+    if last_attempt and last_attempt != attempt:
+        stamps.append(("повтор", last_attempt))
+    stamps.extend([("Telegram", message), ("квитанция", sent),
+                   ("фото", edited or (sent if kind == "photo" else None))])
+    pieces = []
+    for label, value in stamps:
+        stamp = parse_time(value)
+        if stamp is None or stamp >= end:
+            continue
+        pattern = "%H:%M" if label == "карточка" else "%H:%M:%S" if label == "Telegram" else "%H:%M:%S.%f"
+        pieces.append(label + " " + stamp.astimezone(KRASNODAR_TIME).strftime(pattern)[:12])
+    if timing["card_delay_min_s"] is not None:
+        pieces.append(f'от карточки {timing["card_delay_min_s"]}–{timing["card_delay_max_s"]} с')
+    return f"{report_event_id(key)} · {signal.get('timing_source') or 'без сетевых меток'} · " + " · ".join(pieces)
+
+
 def delivery_lines(db, events, end):
     times, totals, verdicts, views = defaultdict(list), Counter(), Counter(), Counter()
+    traces = []
+    columns = table_columns(db, "telegram_deliveries")
+    extra = ", ".join(name if name in columns else "NULL"
+                      for name in ("queued_at", "first_attempt_at", "last_attempt_at"))
     for key, (first, event) in events.items():
         view, signal, reads = id_views(event, first, end)
         views[view] += 1
         if BASE.intersection(reads) and {"north", "south"}.intersection(reads):
             best_base = min(reads[name] for name in BASE.intersection(reads))
             times["lead"].append((best_base - min(reads.values())).total_seconds())
-        rows = db.execute("""
-            SELECT status, sent_at, telegram_message_at, message_details_at, message_kind
+        rows = db.execute(f"""
+            SELECT status, sent_at, telegram_message_at, message_details_at, message_kind, {extra}
             FROM telegram_deliveries WHERE event_key = ? AND observed_only = 0
         """, (key,)).fetchall()
         totals["assigned"] += len(rows)
         published, texts = [], []
-        for status, sent, message, edited, kind in rows:
+        earliest = None
+        for row in rows:
+            status, sent, message, edited, kind = row[:5]
             receipt, post, photo = map(parse_time, (sent, message, edited))
             if status != "sent" or not receipt or receipt >= end:
                 continue
             totals["sent"] += 1
             if post and post < end:
                 published.append(first_delivery_timing(event, receipt, post))
+                if earliest is None or (post, receipt) < earliest[:2]:
+                    earliest = (post, receipt, row)
             if kind == "text" or photo:
                 texts.append(receipt)
                 if photo and receipt <= photo < end:
                     times["photo"].append((photo - receipt).total_seconds())
             elif kind == "photo":
                 totals["photo_first"] += 1
+        if earliest:
+            traces.append((first, timeline(key, event, first, earliest[2], end)))
         totals["texts"] += len(texts)
         totals["published"] += bool(published)
         totals["no_task"] += not rows
@@ -164,6 +203,9 @@ def delivery_lines(db, events, end):
     lines.extend([f"Вектор → первый ответ API за текст · {seconds(times['vector'])}",
                   f"Учёт ID → первый ответ API за текст · {seconds(times['id'])}",
                   f"Текст → фото в том же чате по квитанциям API · {seconds(times['photo'])}"])
+    if traces:
+        lines.append("Последние 10 публикаций · первый чат · время МСК · резерв до вызова Telegram")
+        lines.extend(line for _, line in sorted(traces)[-10:])
     return lines
 
 

@@ -25,6 +25,7 @@ from traffic_parser.sector_plan import SECTOR_MODES, sector_profiles
 
 from .bot import TelegramHandlers, log_update_error, show_id, telegram_id
 from .live import PHOTO_PILOT_CYCLES, LiveBrowserStartupError, LiveMonitor, ManagedLiveExit
+from .managed_runtime import run_managed
 from .publication_monitor import PublicationMonitor
 from .publications import load_sources
 from .storage import TelegramStore
@@ -309,7 +310,10 @@ def main():
                                              "identify" if args.identify else "live" if live_args
                                              else "publications" if publications is not None else "offline")
             try:
-                app.run_polling(allowed_updates=updates, bootstrap_retries=0)
+                if managed_live and monitor.complete_alerts and monitor.profile.overview is not None:
+                    asyncio.run(run_managed(app, monitor, args.managed_stop_file, updates))
+                else:
+                    app.run_polling(allowed_updates=updates, bootstrap_retries=0)
             except Exception as error:
                 # The outer handlers run after the pilot log has been detached.
                 # Keep only exception types here. URLs may include the bot token.

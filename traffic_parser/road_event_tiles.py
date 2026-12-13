@@ -4,10 +4,11 @@ import math
 import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
-from playwright.sync_api import Request, Response
+from playwright.sync_api import Error as PlaywrightError, Request, Response
 
 from experiments.traffic_canvas.coverage import Bounds
 
@@ -44,11 +45,69 @@ class RoadEventCoverage:
     failure_reasons: tuple[tuple[str, int], ...] = ()
 
 
+@dataclass(frozen=True)
+class TileTiming:
+    """Browser resource times and the local callbacks on the same UTC axis."""
+
+    finished_monotonic: float
+    received: float
+    headers: float
+    started: float
+    first_byte: float
+    ended: float
+    sent: float | None = None
+    source: str = "callbacks"
+
+    @classmethod
+    def capture(cls, request, started, headers, finished):
+        received = time.time()
+        headers_at = received - (finished - headers)
+        # Playwright's local property is complete at requestfinished. Only
+        # startTime is Unix ms. All other fields are offsets in ms, or -1.
+        try:
+            timing = request.timing
+            start = timing["startTime"] / 1000
+            first = start + timing["responseStart"] / 1000
+            end = start + timing["responseEnd"] / 1000
+            sent = start + timing.get("requestStart", -1) / 1000
+            if 0 < start <= first <= end <= received:
+                return cls(finished, received, headers_at, start, first, end,
+                           sent if start <= sent <= first else None, "browser")
+        except (AttributeError, KeyError, TypeError, OverflowError, PlaywrightError):
+            pass
+        return cls(finished, received, headers_at, received - (finished - started), headers_at, received)
+
+    def fields(self, **local_times):
+        # Anchor local work to requestfinished so wall-clock corrections
+        # cannot reorder the stages. Format only on a summary or a hit.
+        times = {"request_started_at": self.started, "request_sent_at": self.sent,
+                 "response_started_at": self.first_byte, "response_finished_at": self.ended,
+                 "headers_received_at": self.headers, "received_at": self.received}
+        times.update((name, self.received + (value - self.finished_monotonic))
+                     for name, value in local_times.items())
+        return {"timing_source": self.source,
+                **{name: datetime.fromtimestamp(value, timezone.utc).isoformat()
+                   for name, value in times.items() if value is not None}}
+
+
+@dataclass
+class _VectorTransfer:
+    key: RoadEventTile
+    version: str
+    started: float
+    headers: float = 0.0
+    response: Response | None = None
+    rejection: str = "missing_response"
+
+
 @dataclass
 class _TileTransfer:
     revision: int
     request: Request | None
     version: str | None
+    started: float
+    headers: float = 0.0
+    timing: TileTiming | None = None
     state: Literal["loading", "complete", "failed"] = "loading"
     valid_response: bool = False
     response_summary: str | None = None
@@ -118,10 +177,13 @@ class RoadEventTiles:
         # A vector response never counts towards PNG coverage or removals.
         self.watch_vectors = False
         self._vectors = {}
-        self._vector_requests = {}
+        self._vector_requests: dict[Request, _VectorTransfer] = {}
         self.ready_vectors = OrderedDict()
+        self.vector_counts = Counter()
 
     def clear_vectors(self):
+        if self._vector_requests or self.ready_vectors:
+            self.vector_counts["abandoned"] += len(self._vector_requests) + len(self.ready_vectors)
         self._vectors.clear()
         self._vector_requests.clear()
         self.ready_vectors.clear()
@@ -141,10 +203,13 @@ class RoadEventTiles:
             tile = _tile_request(request, vector=True)
             if tile and tile[0] in self.watch_images and tile[1]:
                 key, version = tile
-                self.ready_vectors.pop(key, None)
-                self._vector_requests.pop(self._vectors.get(key), None)
+                queued = self.ready_vectors.pop(key, None)
+                pending = self._vector_requests.pop(self._vectors.get(key), None)
+                if queued or pending:
+                    self.vector_counts["superseded"] += 1
                 self._vectors[key] = request
-                self._vector_requests[request] = (key, version, None)
+                self._vector_requests[request] = _VectorTransfer(key, version, time.monotonic())
+                self.vector_counts["started"] += 1
             return
         tile = _tile_request(request)
         if tile is None:
@@ -157,19 +222,27 @@ class RoadEventTiles:
             self.ready_images.pop(expired, None)
             self._forget(oldest)
         self._revision += 1
-        transfer = _TileTransfer(self._revision, request, version)
+        transfer = _TileTransfer(self._revision, request, version, time.monotonic())
         self._tiles[key] = transfer
         self._pending[request] = transfer
 
     def response_received(self, response: Response) -> None:
         vector = self._vector_requests.get(response.request)
         if vector is not None:
+            vector.headers = time.monotonic()
             mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
-            if response.status == 200 and mime == "application/x-protobuf" and not response.from_service_worker:
-                self._vector_requests[response.request] = (*vector[:2], response)
+            if response.from_service_worker:
+                vector.rejection = "service_worker"
+            elif response.status != 200:
+                vector.rejection = "no_content" if response.status == 204 else "http_error"
+            elif mime != "application/x-protobuf":
+                vector.rejection = "unexpected_type"
+            else:
+                vector.response = response
             return
         transfer = self._pending.get(response.request)
         if transfer is not None:
+            transfer.headers = time.monotonic()
             content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
             # The map's renderer returns successful 204 image responses for empty tiles.
             transfer.valid_response = (
@@ -188,9 +261,13 @@ class RoadEventTiles:
     def _finish(self, request: Request, *, completed: bool) -> None:
         vector = self._vector_requests.pop(request, None)
         if vector is not None:
-            key, version, response = vector
-            if completed and response is not None and self._vectors.get(key) is request:
-                self.ready_vectors[key] = (version, response, time.monotonic())
+            if not completed:
+                self.vector_counts["failed"] += 1
+            elif vector.response is None:
+                self.vector_counts[vector.rejection] += 1
+            elif self.vector_current(vector.key, request):
+                timing = TileTiming.capture(request, vector.started, vector.headers, time.monotonic())
+                self.ready_vectors[vector.key] = (vector.version, vector.response, timing)
             return
         transfer = self._pending.pop(request, None)
         if transfer is not None:
@@ -206,6 +283,9 @@ class RoadEventTiles:
             if self.watch_images and transfer.state == "complete" and transfer.version:
                 tile = _tile_request(request)
                 if tile and tile[0] in self.watch_images:
+                    if transfer.image is not None:
+                        transfer.timing = TileTiming.capture(request, transfer.started, transfer.headers,
+                                                             transfer.finished_at)
                     self.ready_images[tile[0]] = transfer
                     return
             transfer.image = None

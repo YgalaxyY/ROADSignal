@@ -131,6 +131,9 @@ class TelegramStore:
                     ("telegram_message_at", "TEXT"),
                     ("observed_only", "INTEGER NOT NULL DEFAULT 0 CHECK (observed_only IN (0, 1))"),
                     ("initial_text", "INTEGER NOT NULL DEFAULT 0 CHECK (initial_text IN (0, 1))"),
+                    ("queued_at", "TEXT"),
+                    ("first_attempt_at", "TEXT"),
+                    ("last_attempt_at", "TEXT"),
                     ("message_id", "INTEGER"),
                     ("message_kind", "TEXT CHECK (message_kind IN ('photo', 'text'))"),
                     ("message_event_status", "TEXT CHECK (message_event_status IN ('ACTIVE', 'REMOVED'))"),
@@ -506,10 +509,10 @@ class TelegramStore:
             """, (event_key, payload)).rowcount
             if inserted:
                 db.execute("""
-                    INSERT INTO telegram_deliveries (event_key, chat_id, status, initial_text)
-                    SELECT ?, chat_id, 'pending', ? FROM telegram_recipients
+                    INSERT INTO telegram_deliveries (event_key, chat_id, status, initial_text, queued_at)
+                    SELECT ?, chat_id, 'pending', ?, ? FROM telegram_recipients
                     WHERE active = 1 AND (? IS NULL OR chat_id = ?)
-                """, (event_key, int(initial_text and live), recipient_id, recipient_id))
+                """, (event_key, int(initial_text and live), utc_now(), recipient_id, recipient_id))
             elif initial_text and live:
                 # Catch-up remains gated by the current scan, including after a restart.
                 return bool(db.execute("""
@@ -646,7 +649,9 @@ class TelegramStore:
         with self.connection() as db:
             # A crash while any send is in flight leaves its outcome unknown.
             changed = db.execute("""
-                UPDATE telegram_deliveries SET attempts = attempts + 1, status = 'failed', last_error = 'delivery_unconfirmed'
+                UPDATE telegram_deliveries SET attempts = attempts + 1, status = 'failed', last_error = 'delivery_unconfirmed',
+                    first_attempt_at = CASE WHEN attempts = 0 THEN :stamp ELSE first_attempt_at END,
+                    last_attempt_at = :stamp
                 WHERE event_key = :event_key AND chat_id = :chat_id AND (status = 'pending' OR (:include_failed AND status = 'failed'))
                 AND last_error IS NOT 'delivery_unconfirmed' AND (NOT :single_attempt OR attempts = 0 OR retry_not_before IS NOT NULL)
                 AND coalesce(retry_not_before, 0) <= :now
@@ -658,7 +663,7 @@ class TelegramStore:
                     AND (:event_key NOT GLOB 'live:*' OR live_restriction IS NULL)
                 )
             """, {"event_key": event_key, "chat_id": chat_id, "single_attempt": single_attempt,
-                  "include_failed": include_failed, "now": time.time()}).rowcount
+                  "include_failed": include_failed, "now": time.time(), "stamp": utc_now()}).rowcount
         return changed == 1
 
     def defer_delivery(self, reason: str, *, retry_after: int | None = None,

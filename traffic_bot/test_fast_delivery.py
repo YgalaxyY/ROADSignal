@@ -19,6 +19,7 @@ from traffic_parser.history import ParserState
 from .delivery import Delivery
 from .health import MonitorHealth
 from .live import LiveDeliveryQueue
+from .monitor_status import diagnostics
 from .storage import TelegramStore
 
 
@@ -45,6 +46,7 @@ class FirstTextTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_slow_chat_cannot_block_peers_or_duplicate_initial_text(self):
         self.add_event("first")
+        self.assertIn("текст готов · 3", "\n".join(diagnostics(self.store, self.delivery)))
         seen, release, others = [], asyncio.Event(), asyncio.Event()
 
         async def send_message(chat_id, **kwargs):
@@ -66,6 +68,14 @@ class FirstTextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len({text for _, text in seen}), 1)
         self.assertEqual(await self.delivery.send(bot, early=True), (0, 0))
         self.assertEqual(len(seen), 3)
+        with self.store.connection() as db:
+            rows = db.execute("SELECT queued_at, first_attempt_at, last_attempt_at, sent_at "
+                              "FROM telegram_deliveries").fetchall()
+        self.assertEqual(len(rows), 3)
+        for queued, first, last, sent in rows:
+            self.assertLessEqual(queued, first)
+            self.assertEqual(first, last)
+            self.assertLessEqual(last, sent)
 
     async def test_media_in_flight_does_not_hold_next_text(self):
         self.add_event("first")

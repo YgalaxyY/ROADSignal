@@ -57,22 +57,29 @@ class VectorAlerts:
 
     def receive(self, view):
         tracker = view.tracker
-        key, (version, response, finished) = tracker.ready_vectors.popitem(last=False)
+        key, (version, response, timing) = tracker.ready_vectors.popitem(last=False)
+        finished = timing.finished_monotonic
         slot = (view.name, key)
         self.waiting.pop(slot, None)
         try:
             generation = datetime.strptime(version, "%Y.%m.%d.%H.%M.%S").replace(tzinfo=timezone.utc)
             if not self._fresh(slot, generation, finished):
+                tracker.vector_counts["stale"] += 1
                 view.vector_outcomes[key] = version + "/stale"
                 return
+            read_started = monotonic()
             data = response.body()
             self.source.controller.adapter.check_halted()
             if not tracker.vector_current(key, response.request):
+                tracker.vector_counts["superseded"] += 1
                 view.vector_outcomes[key] = version + "/superseded"
                 return
+            decode_started = monotonic()
             events = decode_events(data)
+            decoded = monotonic()
         except (ValueError, PlaywrightError) as error:
             self.source.controller.adapter.check_halted()
+            tracker.vector_counts["invalid"] += 1
             view.vector_outcomes[key] = "invalid"
             self.errors += 1
             if self.errors <= 3 or self.errors % 100 == 0:
@@ -81,6 +88,7 @@ class VectorAlerts:
         # East and west request some of the same z13 tiles, but have
         # different bounds and independent request lifetimes. One window
         # cannot supersede the other's pending observation.
+        tracker.vector_counts["positive" if events else "empty"] += 1
         self.latest[slot] = generation
         view.vector_outcomes[key] = f"{version}/{len(events)}"
         # A seen ID still matters to a waiting photo. Keep at most one
@@ -89,19 +97,24 @@ class VectorAlerts:
             self.positives[slot] = (generation, frozenset(e.identifier for e in events))
         else:
             self.positives.pop(slot, None)
-        now = datetime.now(timezone.utc)
-        elapsed = monotonic() - finished
-        if generation > self.last_layer.get(view.name, datetime.min.replace(tzinfo=timezone.utc)):
+        first = generation > self.last_layer.get(view.name, datetime.min.replace(tzinfo=timezone.utc))
+        if not first and not events:
+            return
+        elapsed = decoded - finished
+        tile = f"{key.z}/{key.x}/{key.y}"
+        fields = timing.fields(read_started_at=read_started, decode_started_at=decode_started, decoded_at=decoded)
+        times = " ".join(f"{name}={value}" for name, value in fields.items())
+        if first:
             self.last_layer[view.name] = generation
-            self.clock.observe(view.name, generation, finished, (now - generation).total_seconds() - elapsed)
-            LOG.info("vector_layer view=%s version=%s age_at_receipt_s=%.2f read_ms=%d",
-                     view.name, version, (now - generation).total_seconds() - elapsed, round(1000 * elapsed))
+            age = timing.received - generation.timestamp()
+            self.clock.observe(view.name, generation, finished, age)
+            LOG.info("vector_layer view=%s version=%s age_at_receipt_s=%.2f read_ms=%d tile=%s count=%d %s",
+                     view.name, version, age, round(1000 * elapsed), tile, len(events), times)
         if not events:
             return
-        signal = {"view": view.name, "version": version, "zoom": key.z,
-                  "received_at": (now - timedelta(seconds=elapsed)).isoformat(), "decoded_at": now.isoformat()}
-        LOG.info("vector_accident view=%s version=%s count=%d read_ms=%d tile=%d/%d/%d ids=%s",
-                 view.name, version, len(events), round(1000 * elapsed), key.z, key.x, key.y,
+        signal = {"view": view.name, "version": version, "zoom": key.z, "tile": tile, **fields}
+        LOG.info("vector_accident view=%s version=%s count=%d read_ms=%d tile=%s %s ids=%s",
+                 view.name, version, len(events), round(1000 * elapsed), tile, times,
                  ",".join(e.identifier[:13] for e in events))
         self.waiting[slot] = (view, response.request, generation, finished, signal, events)
 

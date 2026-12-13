@@ -54,6 +54,9 @@ class ViewReportTests(unittest.TestCase):
         self.assertIn("медиана 3.00 с", text)
         self.assertIn("медиана 1.00 с", text)
         self.assertIn("медиана 60.00 с", text)
+        self.assertIn("карточка 23:59", text)
+        self.assertIn("Telegram 23:59:10", text)
+        self.assertIn("фото 00:00:10", text)
         self.assertIn("2/3 · без записи 1", text)
         self.assertEqual(self.path.read_bytes(), before)
 

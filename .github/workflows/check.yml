@@ -38,6 +38,24 @@ jobs:
                       "experiments.traffic_canvas.monitor", "traffic_parser.canvas"}
           if loaded := optional.intersection(sys.modules):
               sys.exit(f"Engineering modules loaded during LIVE startup: {sorted(loaded)}")
+      - name: Check delivery, window recovery, timing and map pause without network
+        run: |
+          python -m unittest \
+            traffic_bot.test_watchdog \
+            traffic_bot.test_alerts \
+            traffic_bot.test_fast_delivery \
+            traffic_bot.test_view_report \
+            traffic_bot.test_managed_runtime \
+            traffic_parser.test_detail_photo \
+            traffic_parser.test_initial_coverage \
+            traffic_parser.test_six_profiles \
+            traffic_parser.test_window_schedule \
+            traffic_parser.test_tile_timing \
+            traffic_parser.test_sector_refine \
+            traffic_bot.test_bot.TelegramBotTests.test_map_recovery_requires_owner_confirmation_for_current_pause \
+            traffic_bot.test_bot.TelegramBotTests.test_map_resume_reserves_one_worker_and_keeps_restriction \
+            traffic_bot.test_bot.TelegramBotTests.test_map_pause_read_error_keeps_stop_watcher_and_does_not_restart_map \
+            traffic_bot.test_bot.TelegramBotTests.test_admin_start_status_and_callback
       - name: Validate the shipped map profiles and Telegram configuration
         env:
           TELEGRAM_ADMIN_ID: "1"

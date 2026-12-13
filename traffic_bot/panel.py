@@ -5,6 +5,7 @@ import sqlite3
 
 from .delivery import engineering_replay_available, event_place
 from .map_pause import pause_button, pause_summary
+from .monitor_status import diagnostics, window_status
 from .ui import (
     EVENT_TITLES, OSM_DATA_CREDIT, PAGE_SIZE, SUBSCRIPTION, admin_menu, back, button,
     display_time, field, keyboard, paging, short_text, today_utc,
@@ -25,7 +26,8 @@ def source_can_read(phase, cycle):
 
 
 def source_is_ready(phase, cycle):
-    return source_can_read(phase, cycle) and cycle.get("data_freshness") == "confirmed"
+    return (source_can_read(phase, cycle) and cycle.get("data_freshness") == "confirmed"
+            and all(healthy for _, healthy, _ in window_status(cycle)))
 
 
 def source_status(phase, cycle):
@@ -48,6 +50,8 @@ def source_status(phase, cycle):
         return "🟡 Данные дорожного слоя устарели"
     if cycle.get("status") == "degraded":
         return "🟡 Кадр доступен, цикл завершён с ошибками"
+    if waiting := [name for name, healthy, _ in window_status(cycle) if not healthy]:
+        return "🟡 Ждём свежий полный кадр · " + ", ".join(waiting)
     if source_is_ready(phase, cycle):
         return "🟢 Чтение работает"
     return "🟡 Чтение доступно, свежесть не подтверждена"
@@ -58,7 +62,7 @@ def freshness(phase, cycle):
         return "Нет подтверждения"
     if cycle.get("data_freshness") == "stale":
         return "Устарела"
-    return "Подтверждена" if cycle.get("data_freshness") == "confirmed" else "Не подтверждена"
+    return "Подтверждена" if source_is_ready(phase, cycle) else "Не подтверждена"
 
 
 def last_success(store, cycle):
@@ -71,7 +75,8 @@ def last_success(store, cycle):
     return display_time(last, date=True)
 
 
-def system_view(view, store, mode, phase, cycle, *, owner_id, owner_only, note=None, can_resume_map=False):
+def system_view(view, store, mode, phase, cycle, *, owner_id, owner_only, note=None, can_resume_map=False,
+                delivery=None):
     sending = store.sending_enabled()
     sending_text = "Включена" if sending else "Приостановлена"
     if sending and not store.delivery_ready():
@@ -115,6 +120,11 @@ def system_view(view, store, mode, phase, cycle, *, owner_id, owner_only, note=N
             f"Отклонено · {recipients.get('declined', 0)}",
             "", f"Доставлено сегодня · {sent_today}   В очереди · {counts.get('pending', 0)}",
         ]
+        if windows := window_status(cycle):
+            if phase == "running" and not restriction:
+                lines.append(f"Свежих полных окон · {sum(ok for _, ok, _ in windows)}/{len(windows)}")
+            if view == "status":
+                lines.extend(text for _, _, text in windows)
         if view == "home":
             if counts.get("failed") or counts.get("unconfirmed"):
                 lines.extend((errors, no_receipt, "Подробности в разделе «Диагностика»."))
@@ -158,6 +168,10 @@ def system_view(view, store, mode, phase, cycle, *, owner_id, owner_only, note=N
             lines.append(f"Карточек с ошибкой в последнем цикле · {cycle['read_errors']}")
         if duration := cycle.get("ms", {}).get("total"):
             lines.append(f"Длительность последнего цикла · {duration} мс")
+        if windows := window_status(cycle):
+            lines.extend(("", "<b>Окна · фрагменты и возраст данных</b>"))
+            lines.extend(text for _, _, text in windows)
+        lines.extend(diagnostics(store, delivery))
         lines.extend(("", errors, no_receipt))
         if counts.get("unconfirmed"):
             lines.append("Сверьте сообщения в указанных чатах. Telegram мог уже принять отправку, повтор заблокирован.")

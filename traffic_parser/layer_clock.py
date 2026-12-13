@@ -1,4 +1,4 @@
-"""Use first *received* road layers to schedule the four existing views.
+"""Use first *received* road layers to schedule the live views.
 
 The version labels a batch, not the creation time of any individual event.
 No inference about visibility or removal may depend on these timers.
@@ -61,6 +61,24 @@ class LayerClock:
     def painting(self, view, png, now):
         received = self.views.get(view)
         return bool(received and png and received[0] > png and now < received[1] + PAINT_GRACE)
+
+    def wait_for_sector(self, view, generation, city, city_at, now, grace):
+        """A single newer batch can arrive naturally. A second one ends the grace.
+
+        Time starts at the earliest sighting of that batch, never at the most
+        recent probe. A slow or absent vector response cannot restart the wait.
+        """
+        if view not in self.views:
+            return False
+        newest = max(self.samples, default=generation)
+        if city is not None:
+            newest = max(newest, city)
+        if not 0 < (newest - generation).total_seconds() <= 60:
+            return False
+        seen = self.samples.get(newest, (None,))[0]
+        if city == newest and city_at is not None:
+            seen = min(seen, city_at) if seen is not None else city_at
+        return seen is not None and now - seen < grace
 
     def followed(self, view, generation):
         """A peer-triggered reload already targeted this generation or a later one."""

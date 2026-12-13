@@ -58,6 +58,14 @@ class _Image:
     version: str
     digest: bytes
     grey: np.ndarray
+    changed_edges: frozenset
+
+
+def _changed_edges(last, grey):
+    """Only a strip used in a neighbour's padding can change that patch."""
+    strips = {-1: slice(0, PAD), 0: slice(None), 1: slice(-PAD, None)}
+    return frozenset((dx, dy) for dx, x in strips.items() for dy, y in strips.items()
+                     if (dx or dy) and (last is None or not np.array_equal(last.grey[y, x], grey[y, x])))
 
 
 @dataclass
@@ -106,24 +114,37 @@ class _Camera:
         self.counts = Counter()
         self.report_at = 0.0
 
-    def _find(self, key, version):
+    def _find(self, key, version, *, seams_only=False):
         # Re-evaluate the seam from either side when the second half arrives.
         # Don't combine different layers or pixels from a previous navigation.
-        patch = np.full((SIDE + 2 * PAD,) * 2, 242, np.uint8)
+        neighbours = {}
         for dy in (-1, 0, 1):
             for dx in (-1, 0, 1):
                 other = RoadEventTile(key.x + dx, key.y + dy, key.z)
                 image = self.images.get(other)
-                if (not image or image.version != version
-                        or not self.tracker.is_current(other, image.revision)):
-                    continue
-                x, y = dx * SIDE + PAD, dy * SIDE + PAD
-                left, top = max(x, 0), max(y, 0)
-                right, bottom = min(x + SIDE, len(patch)), min(y + SIDE, len(patch))
-                patch[top:bottom, left:right] = image.grey[top-y:bottom-y, left-x:right-x]
+                if image and image.version == version and self.tracker.is_current(other, image.revision):
+                    neighbours[dx, dy] = image
+        if seams_only:
+            seams = [(dx, dy) for (dx, dy), image in neighbours.items() if (-dx, -dy) in image.changed_edges]
+            if not seams:
+                return ()
+        patch = np.full((SIDE + 2 * PAD,) * 2, 242, np.uint8)
+        for (dx, dy), image in neighbours.items():
+            x, y = dx * SIDE + PAD, dy * SIDE + PAD
+            left, top = max(x, 0), max(y, 0)
+            right, bottom = min(x + SIDE, len(patch)), min(y + SIDE, len(patch))
+            patch[top:bottom, left:right] = image.grey[top-y:bottom-y, left-x:right-x]
+
+        def touches(position, direction):
+            if not direction:
+                return True
+            edge = PAD if direction < 0 else PAD + SIDE
+            return abs(position - edge) <= PAD // 2
+
         return tuple((key.x * SIDE + h.x - PAD - self.cx, key.y * SIDE + h.y - PAD - self.cy)
                      for h in self.detector(patch)
-                     if PAD // 2 <= h.x < SIDE + PAD * 1.5 and PAD // 2 <= h.y < SIDE + PAD * 1.5)
+                     if PAD // 2 <= h.x < SIDE + PAD * 1.5 and PAD // 2 <= h.y < SIDE + PAD * 1.5
+                     and (not seams_only or any(touches(h.x, dx) and touches(h.y, dy) for dx, dy in seams)))
 
     def advance(self):
         key, transfer = self.tracker.ready_images.popitem(last=False)
@@ -141,19 +162,28 @@ class _Camera:
             self.counts["empty"] += 1
             return
         try:
+            read_started = monotonic()
             data = response.body()
             if not self.tracker.is_current(key, transfer.revision):
                 return
             digest = hashlib.blake2s(data, digest_size=16).digest()
             last = self.images.get(key)
             if last and digest == last.digest:
-                self.images[key] = _Image(transfer.revision, transfer.version, digest, last.grey)
+                decode_started = None
+                # The changed half may have arrived first, when this tile
+                # was still from the old version. Reuse pixels and check
+                # just those seams, without promoting old interior icons.
+                edges = last.changed_edges if last.version == transfer.version else frozenset()
+                self.images[key] = _Image(transfer.revision, transfer.version, digest, last.grey, edges)
                 self.counts["same"] += 1
-                return
-            grey = _decode(data)
-            self.images[key] = _Image(transfer.revision, transfer.version, digest, grey)
-            self.counts["changed"] += 1
-            hits = self._find(key, transfer.version)
+                hits = self._find(key, transfer.version, seams_only=True)
+            else:
+                decode_started = monotonic()
+                grey = _decode(data)
+                decoded = monotonic()
+                self.images[key] = _Image(transfer.revision, transfer.version, digest, grey, _changed_edges(last, grey))
+                self.counts["changed"] += 1
+                hits = self._find(key, transfer.version)
         except (PlaywrightError, ValueError, cv.error) as error:
             self.counts["errors"] += 1
             self.images.pop(key, None)
@@ -167,11 +197,14 @@ class _Camera:
             points = tuple((x, y + self.offset_y) for x, y in hits)
             self.hints[key] = _Hint(transfer.revision, transfer.version, transfer.finished_at,
                                     detected, detected_at, points, frozenset(p for p in points if self._new_position(p)))
+            decode_times = {} if decode_started is None else dict(decode_started_at=decode_started, decoded_at=decoded)
+            fields = transfer.timing.fields(read_started_at=read_started, **decode_times)
             LOG.info("tile_candidate view=%s version=%s revision=%d count=%d read_ms=%d center_offsets=%s "
-                     "offset_y=%d detected_at=%s tile=%d/%d/%d last_vector=%s",
+                     "offset_y=%d detected_at=%s tile=%d/%d/%d last_vector=%s reused=%s %s",
                      self.name, transfer.version, transfer.revision, len(hits),
                      round(1000 * (detected - transfer.finished_at)), _positions(hits), self.offset_y, detected_at,
-                     key.z, key.x, key.y, self.vector_outcomes.get(key, "unread"))
+                     key.z, key.x, key.y, self.vector_outcomes.get(key, "unread"),
+                     decode_started is None, " ".join(f"{k}={v}" for k, v in fields.items()))
 
     def _new_position(self, point):
         # A first load establishes a reference. A repaint of a tile with
@@ -305,9 +338,12 @@ class _Camera:
         return priority
 
     def report(self, now):
-        if self.counts and now >= self.report_at:
-            LOG.info("tile_detection view=%s changed=%d identical=%d empty=%d candidates=%d errors=%d",
-                     self.name, *(self.counts[k] for k in ("changed", "same", "empty", "hits", "errors")))
+        vectors = self.tracker.vector_counts
+        if (self.counts or vectors) and now >= self.report_at:
+            LOG.info("tile_detection view=%s changed=%d identical=%d empty=%d candidates=%d errors=%d "
+                     "vector_counts=%s", self.name,
+                     *(self.counts[k] for k in ("changed", "same", "empty", "hits", "errors")),
+                     ",".join(f"{name}:{count}" for name, count in sorted(vectors.items())) or "-")
             self.report_at = now + 30
 
 
