@@ -1,7 +1,7 @@
 """Early visual hints from trfe PNGs already fetched by each live map.
 
-Only the ordinary screenshot and a public card can establish an event. No
-images are persisted and no request is replayed if Chrome has evicted a body.
+Pixels alone do not identify an event. No images are persisted and no
+request is replayed if Chrome has evicted a body.
 """
 
 import hashlib
@@ -86,15 +86,21 @@ def _near(point, other):
 class _Camera:
     def __init__(self, name, tracker, profile, detector):
         self.name, self.tracker, self.detector = name, tracker, detector
+        self.bounds = profile.overview
         tracker.watch_images = tiles_covering(profile.overview, int(profile.camera.zoom))
         side = 2 ** int(profile.camera.zoom)
         self.cx = (profile.camera.longitude + 180) * side * SIDE / 360
         self.cy = fractional_row(profile.camera.latitude, side) * SIDE
         self.offset_y = ICON_OFFSET_Y.get(int(profile.camera.zoom), 0)
         self.images = {}
+        self.vector_matches = {}
         self.hints = {}
-        self.recent_frames = deque(maxlen=2)
+        # Keep the union of positions in two successive layers. A redraw
+        # may be blank for several frames, even after transport completed.
+        self.recent_layers = deque(maxlen=2)
+        self.initial_empty = None
         self.first_reads = {}
+        self.used = {}
         self.layer = None
         self.last_layer_revision = None
         self.counts = Counter()
@@ -118,6 +124,27 @@ class _Camera:
         return tuple((key.x * SIDE + h.x - PAD - self.cx, key.y * SIDE + h.y - PAD - self.cy)
                      for h in self.detector(patch)
                      if PAD // 2 <= h.x < SIDE + PAD * 1.5 and PAD // 2 <= h.y < SIDE + PAD * 1.5)
+
+    def vector_pixel(self, key, version, event):
+        image = self.images.get(key)
+        if not image or image.version != version or not self.tracker.is_current(key, image.revision):
+            return False
+        # The public road-event pin is anchored at the bottom of its
+        # glyph. The vector point is 13 CSS pixels below the PNG centre.
+        xy = (key.x * SIDE + event.x - self.cx, key.y * SIDE + event.y - 13 - self.cy)
+        # A seam may be completed by another transfer. Do not re-run the
+        # detector on unchanged pixels on every polling tick.
+        revisions = tuple(tile.revision for other, tile in self.images.items()
+                          if abs(other.x - key.x) <= 1 and abs(other.y - key.y) <= 1
+                          and tile.version == version and self.tracker.is_current(other, tile.revision))
+        if self.vector_matches.get(key, (None,))[0] != revisions:
+            try:
+                hits = self._find(key, version)
+            except (ValueError, cv.error):
+                hits = ()
+                self.counts["errors"] += 1
+            self.vector_matches[key] = revisions, hits
+        return sum(_near(xy, point) for point in self.vector_matches[key][1]) == 1
 
     def advance(self):
         key, transfer = self.tracker.ready_images.popitem(last=False)
@@ -169,8 +196,28 @@ class _Camera:
     def _new_position(self, point):
         # A first load establishes a reference. A repaint of a tile with
         # several icons must not promote all of its already visible markers.
-        return bool(self.recent_frames) and not any(
-            _near(point, old) for frame in self.recent_frames for old in frame)
+        return bool(self.recent_layers) and not any(
+            _near(point, old) for _, layer in self.recent_layers for old in layer)
+
+    def mark_used(self, position):
+        """Consume the ordering hint at click time, including on a failed read."""
+        self.used[position] = monotonic()
+        for pos in tuple(self.first_reads):
+            if _near(pos, position):
+                del self.first_reads[pos]
+
+    def _remember_frame(self, version, revisions, offsets):
+        if not self.recent_layers and not offsets:
+            # Do not promote startup icons after a blank first paint. An
+            # empty reference must stay unchanged for a full hint interval.
+            if self.initial_empty is None or self.initial_empty[0] != revisions:
+                self.initial_empty = revisions, monotonic()
+                return
+            if monotonic() - self.initial_empty[1] < HINT_TTL:
+                return
+        if not self.recent_layers or self.recent_layers[-1][0] != version:
+            self.recent_layers.append((version, set()))
+        self.recent_layers[-1][1].update(offsets)
 
     def _expire(self, now):
         # Keep passive comparisons longer than scheduling priority. The
@@ -197,6 +244,11 @@ class _Camera:
         box = snapshot.camera["capture_box_css"]
         cx, cy = box["width"] / 2, box["height"] / 2
         visible = {(hit.x, hit.y) for hit in hits}
+        coverage = self.tracker.inspect(self.tracker.watch_images)
+        full = (coverage.state == "complete" and coverage.version == version
+                and coverage.revision == revisions)
+        self.used = {pos: at for pos, at in self.used.items() if now - at < COMPARISON_TTL}
+        unread = {pos for pos in visible if not any(_near(pos, old) for old in self.used)}
         current = [(key, hint) for key, hint in self.hints.items()
                    if hint.version == version and hint.revision in revisions
                    and hint.detected <= snapshot.captured_monotonic]
@@ -213,10 +265,14 @@ class _Camera:
         # A browser action may still be cooling down when the first matching
         # frame arrives. Carry only the ordering hint across consecutive
         # frames of the same tile, never an identity or a click coordinate.
-        self.first_reads = {pos: proof for pos, proof in self.first_reads.items()
-                            if pos in visible and proof[0] == version and proof[1] in revisions
-                            and now - proof[2] < COMPARISON_TTL}
-        priority = set(self.first_reads)
+        # A local sector observation cannot prove that other positions
+        # disappeared. Only a full view replaces its ordering history.
+        if full:
+            self.first_reads = {pos: proof for pos, proof in self.first_reads.items()
+                                if pos in unread and proof[0] == version
+                                and (proof[1] == revisions or proof[1] in revisions)
+                                and now - proof[2] < COMPARISON_TTL}
+        priority = set(self.first_reads) if full else set()
         for key, hint in current:
             del self.hints[key]
             local = set()
@@ -233,8 +289,8 @@ class _Camera:
                     ambiguous += 1
                 else:
                     local.add(options[0])
-                    if (hint.timely(now) and point in hint.new_points
-                            and self._new_position(point)):
+                    if (hint.timely(now) and point in hint.new_points and options[0] in unread
+                            and options[0] not in self.first_reads and self._new_position(point)):
                         priority.add(options[0])
                         self.first_reads[options[0]] = (version, hint.revision, hint.detected)
             # A verified layer can still be blank while Chrome paints it.
@@ -251,7 +307,21 @@ class _Camera:
                 hint.points = tuple(missing)
                 hint.compared = True
                 self.hints[key] = hint
-        self.recent_frames.append(tuple((x - cx, y - cy) for x, y in visible))
+        if full:
+            # Chrome can render before the PNG queue drains. Give a genuinely
+            # new screen position the same bounded first read immediately.
+            # Only actual hits qualify. Never invent identity or a click from
+            # a projected point, or renew the deadline on a repeat frame.
+            offsets = {pos: (pos[0] - cx, pos[1] - cy) for pos in visible}
+            fresh = {pos for pos in unread - priority if self._new_position(offsets[pos])
+                     and not any(other != pos and _near(pos, other) for other in visible)}
+            if fresh:
+                for pos in fresh:
+                    self.first_reads[pos] = (version, revisions, now)
+                priority.update(fresh)
+                LOG.info("frame_first_priority view=%s version=%s frame=%s positions=%s",
+                         self.name, version, snapshot.observed_at, _positions(sorted(fresh)))
+            self._remember_frame(version, revisions, offsets.values())
         return priority
 
     def report(self, now):
@@ -272,19 +342,31 @@ class TileDetection:
                 tracker = getattr(self.adapter, f"{view.slot}_road_event_tiles")
                 self.views[name] = _Camera(name, tracker, view.profile, view.detector)
         self.rotation = deque(self.views.values())
+        self.vectors = None
+
+    def enable_vectors(self, vectors):
+        self.vectors = vectors
+        for view in self.rotation:
+            view.tracker.watch_vectors = True
 
     def has_images(self):
-        return any(view.tracker.ready_images for view in self.rotation)
+        return any(view.tracker.ready_vectors or view.tracker.ready_images for view in self.rotation)
 
     def poll(self):
         end = monotonic() + DRAIN_SECONDS
         while self.has_images() and monotonic() < end:
             view = self.rotation[0]
             self.rotation.rotate(-1)
-            if view.tracker.ready_images:
+            if self.vectors and view.tracker.ready_vectors:
+                self.adapter.check_halted()
+                self.vectors.receive(view)
+                self.adapter.check_halted()
+            elif view.tracker.ready_images:
                 self.adapter.check_halted()
                 view.advance()
                 self.adapter.check_halted()
+        if self.vectors and self.vectors.waiting:
+            self.vectors.flush()
         now = monotonic()
         for view in self.rotation:
             view.report(now)
@@ -295,6 +377,10 @@ class TileDetection:
 
     def close(self):
         for view in self.rotation:
+            view.tracker.watch_vectors = False
+            view.tracker.clear_vectors()
             view.tracker.watch_images = frozenset()
             view.tracker.ready_images.clear()
             view.images.clear()
+            view.vector_matches.clear()
+        self.vectors = None

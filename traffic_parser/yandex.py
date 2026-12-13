@@ -32,7 +32,7 @@ from .live_profile import (
     is_krasnodar_traffic_page,
 )
 from .osm_roads import OsmRoads
-from .road_event_tiles import RoadEventTiles, tiles_covering
+from .road_event_tiles import RoadEventTiles, fractional_row, tiles_covering
 
 
 CARD_ERROR = {"status": "card_error", "trfev": None, "card": None}
@@ -421,7 +421,7 @@ class YandexMapAdapter:
             context.on("requestfailed", tiles.request_failed)
 
     def observe_road_event_request(self, request):
-        if request.resource_type not in ("document", "image"):
+        if request.resource_type not in ("document", "image", "xhr", "fetch"):
             return
         with suppress(PlaywrightError):
             frame = request.frame
@@ -2243,14 +2243,23 @@ class YandexMapsSource:
             previous = event["map_observation"]
             if previous["zoom"] != view.zoom and self.profile.overview is None:
                 return False
-            center = previous["center"]
-            old_x, old_y = project(center["longitude"], center["latitude"])
-            new_x, new_y = project(view.longitude, view.latitude)
-            scale = 2 ** (view.zoom - 15)
-            old_scale = 2 ** (previous["zoom"] - 15)
-            old_box, marker = previous["capture_box_css"], previous["marker_css"]
-            x = (old_x - new_x + (marker["x"] - old_box["width"] / 2) / old_scale) * scale + box["width"] / 2
-            y = (old_y - new_y + (marker["y"] - old_box["height"] / 2) / old_scale) * scale + box["height"] / 2
+            if previous.get("vector"):
+                # The signal has an anchor, no screenshot geometry. Project
+                # it only for the existing full-frame and public link checks.
+                point = event["overview_point"]
+                side = 2 ** view.zoom
+                x = (point["longitude"] - view.longitude) * side * 256 / 360 + box["width"] / 2
+                y = (fractional_row(point["latitude"], side) - fractional_row(view.latitude, side)) * 256
+                y += box["height"] / 2
+            else:
+                center = previous["center"]
+                old_x, old_y = project(center["longitude"], center["latitude"])
+                new_x, new_y = project(view.longitude, view.latitude)
+                scale = 2 ** (view.zoom - 15)
+                old_scale = 2 ** (previous["zoom"] - 15)
+                old_box, marker = previous["capture_box_css"], previous["marker_css"]
+                x = (old_x - new_x + (marker["x"] - old_box["width"] / 2) / old_scale) * scale + box["width"] / 2
+                y = (old_y - new_y + (marker["y"] - old_box["height"] / 2) / old_scale) * scale + box["height"] / 2
         except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
             return False
         margin = OVERVIEW_MARKER_SEPARATION_CSS
@@ -2550,8 +2559,8 @@ class YandexMapsSource:
 
             def read_order(hit):
                 position = hit.x, hit.y
-                return (not needs_first_read(hit) or priority_hints.get(position, 0) > 0, position in startup_positions,
-                        position not in tile_hits, last_attempt(hit))
+                return (not needs_first_read(hit), position not in tile_hits,
+                        priority_hints.get(position, 0) > 0, position in startup_positions, last_attempt(hit))
 
             selected.sort(key=read_order)
             hidden = self.parked_unread_positions(now) if partial else set()
@@ -2798,6 +2807,10 @@ class YandexMapsSource:
         overview = self.inspect_road_event_layer(overview, image)
         self.watch_incomplete_overview(overview)
         self.snapshot = overview
+        # A capture can wait for a layer. Drain completed transfers before
+        # the next detector pass, card click or maintenance navigation.
+        if self.tile_detection is not None and self.tile_detection.has_images():
+            self.tile_detection.poll()
 
         def read_card(x, y, before_close=None):
             position = x, y
@@ -2809,6 +2822,8 @@ class YandexMapsSource:
             try:
                 if self.paced_selection:
                     self.last_city_attempt = self.overview_attempt_times[position] = time.monotonic()
+                    if self.tile_detection is not None:
+                        self.tile_detection.views["city"].mark_used(position)
                     self.overview_pending_order.pop(position, None)
                     self.overview_refresh_reservation = None
                     if fingerprint is not None and overview.camera.get("overview_projection_verified"):

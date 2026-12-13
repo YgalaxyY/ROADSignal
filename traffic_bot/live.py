@@ -672,6 +672,7 @@ class LiveMonitor:
                                   first_delivery_pending=first_delivery_pending if fast_overview_enabled else None,
                                   photo_location=photo_location if fast_overview_enabled else None,
                                   sector_profile=self.sector_profile, sector_needs_location=sector_needs_location,
+                                  vector_alerts=self.handlers.owner_only and fast_overview_enabled and self.managed,
                                   save_sector_reference=self.handlers.owner_only and self.sector_profile is not None)
                 finally:
                     adapter.persist_restriction()

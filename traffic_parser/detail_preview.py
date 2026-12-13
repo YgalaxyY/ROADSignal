@@ -46,6 +46,7 @@ class DetailStep:
     preview: bytes | None = None
     location: Location | None = None
     reason: str | None = None
+    card_time: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,7 @@ class _Photo:
     camera: Camera
     projection: bool
     submitted_at: float
+    card_time: tuple[str, str] | None = None
 
 
 def _matched_hit(detector, image, geometry, clip=None):
@@ -530,6 +532,10 @@ class DetailPreviewStepper(BackgroundMapPage):
                 self.confirmed_location = location
 
     def _start_photo(self, png, geometry, camera, projection, captured_at):
+        # Both card reads agreed on the ID and fields. Timestamp this read
+        # before the asynchronous encoder can delay collection of its result.
+        shown = geometry["card"].get("shown_time")
+        card_time = (shown, datetime.now(timezone.utc).isoformat()) if shown else None
         self.adapter.check_access(self.page)
         neighbors = False
         if self.neighbor_reader is not None:
@@ -551,7 +557,7 @@ class DetailPreviewStepper(BackgroundMapPage):
             LOG.warning("background_marker_encoder_unavailable error=%s", type(error).__name__)
             self.shutdown_encoder()
             return DetailStep("failed", reason="encoder_unavailable")
-        self.photo = _Photo(job, geometry, camera, projection, submitted_at)
+        self.photo = _Photo(job, geometry, camera, projection, submitted_at, card_time)
         LOG.info("background_marker_photo_submitted trfev=%s neighbors=%s capture_and_verify_s=%.3f",
                  self.target.identifier, neighbors, submitted_at - captured_at)
         return self._wait("photo_processing")
@@ -580,7 +586,7 @@ class DetailPreviewStepper(BackgroundMapPage):
         LOG.info("background_marker_preview_ready trfev=%s zoom=%g proof=%s worker_s=%.3f submitted_to_ready_s=%.3f",
                  target.identifier, target.camera.zoom, "public_card_and_marker" if hit is not None else "public_card",
                  elapsed, time.monotonic() - photo.submitted_at)
-        return DetailStep("done", preview, self.confirmed_location or target.location)
+        return DetailStep("done", preview, self.confirmed_location or target.location, card_time=photo.card_time)
 
     def _capture(self, deadline, stop_event, on_location):
         if self.discarded is not None:

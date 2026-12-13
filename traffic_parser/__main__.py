@@ -33,6 +33,7 @@ from .live_profile import VIEW_MIN_INTERVAL_MS, LiveProfile
 from .overview_archive import CityOverviewArchive
 from .sector_refine import MAX_QUEUED
 from .tile_detection import TileDetection
+from .vector_alerts import VectorAlerts
 from .sources import CITY_SCENARIO, DEFAULT_REPLAY_MANIFEST, PILOT, REPLAY_RECORDING_DIR, pilot_steps, plan_report
 from .yandex import ROAD_EVENT_MAX_AGE, YandexMapAdapter, YandexMapsSource
 
@@ -100,7 +101,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
         max_errors=5, diagnostic_limit=40, startup_ms=None, stop_event=None, quiet_first_pass=False,
         on_reobserved=None, retry_pending_details=None, force_reobserve=None, on_confirmed=None,
         fast_overview_preview=None, waiting_detail_ids=None, photo_location=None, sector_profile=None,
-        sector_needs_location=None, save_sector_reference=False, first_delivery_pending=None, first_delivery_ready=None):
+        sector_needs_location=None, save_sector_reference=False, first_delivery_pending=None, first_delivery_ready=None,
+        vector_alerts=False):
     if output_directory is not None:
         output_directory.mkdir(parents=True, exist_ok=True)
     timings = source.timings
@@ -304,6 +306,16 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                                                         or (detail_jobs and detail_jobs.refinement and detail_jobs.refinement.due))
                               if paced_overview else False)
         if paced_overview and on_confirmed is not None:
+            if (vector_alerts and source.tile_detection is not None and detail_jobs is not None
+                    and source.overview_filter is not None and fast_overview_preview is not None):
+                def vector_ready():
+                    return (coverage_ready() and (stop_event is None or not stop_event.is_set())
+                            and (first_delivery_ready is None or first_delivery_ready()))
+
+                source.tile_detection.enable_vectors(VectorAlerts(
+                    source, state, processor, vector_ready, fast_overview_preview, detail_jobs))
+                LOG.info("vector_monitor_enabled views=%s", ",".join(source.tile_detection.views))
+
             def record_detail_card(reply, observation, location, preview):
                 if not coverage_ready() or state.has_seen(reply["trfev"]):
                     return False

@@ -23,6 +23,16 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def vector_received_at(signal):
+    if not isinstance(signal, dict):
+        return None
+    try:
+        when = datetime.fromisoformat(signal["received_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return when if when.tzinfo is not None else None
+
+
 def location_is_more_precise(previous, refined):
     overview = "map_overview_projection"
     map_estimates = ("map_center", "map_detail_projection", "public_card_footprint", overview)
@@ -395,17 +405,23 @@ class ParserState(SQLiteState):
                 WHERE trfev = ? AND attempts = ? AND last_result = 'started'
             """, (result, utc_now(), identifier, attempt))
 
-    def complete_detail_preview(self, identifier, image, *, location=None):
-        """Commit a verified close-up and its optional location together while the event is active."""
+    def complete_detail_preview(self, identifier, image, *, location=None, card_time=None):
+        """Commit a verified close-up, missing card time and location while the event is active."""
         self._validate_map_preview(image)
         with self.database:
             self.database.execute("BEGIN IMMEDIATE")
             started = self.database.execute("""
-                SELECT 1 FROM parser_detail_jobs j JOIN parser_events e USING (trfev)
+                SELECT e.payload FROM parser_detail_jobs j JOIN parser_events e USING (trfev)
                 WHERE e.trfev = ? AND e.status = 'ACTIVE' AND j.attempts > 0
             """, (identifier,)).fetchone()
             if started is None or not self._write_map_preview(identifier, image, "detail"):
                 return False
+            if card_time is not None:
+                event = json.loads(started[0])
+                if event.get("vector_signal") and not event["card"].get("shown_time"):
+                    event["card"]["shown_time"], event["card_time_read_at"] = card_time
+                    self.database.execute("UPDATE parser_events SET payload = ? WHERE trfev = ?",
+                                          (json.dumps(event, ensure_ascii=False), identifier))
             if location is not None:
                 location = self.record_observation_location(identifier, location)
                 self._fill_location("pending_notifications", identifier, location, prefer_location=prefer_refined_location)
@@ -433,7 +449,14 @@ class ParserState(SQLiteState):
             self.database.execute("UPDATE parser_events SET observations = ? WHERE trfev = ?", (count, identifier))
             return
         view = event.get("map_observation") or {}
-        if (view and event.get("origin") == "live" and event.get("observation_valid") is True
+        is_vector = view.get("vector") is True
+        # A transfer may be decoded after a newer one from another camera.
+        # Keep one coherent receipt, including its original version and view.
+        prior_received = vector_received_at(previous.get("vector_signal"))
+        received = vector_received_at(event.get("vector_signal"))
+        if prior_received and (not received or prior_received <= received):
+            event["vector_signal"] = previous["vector_signal"]
+        if (view and not is_vector and event.get("origin") == "live" and event.get("observation_valid") is True
                 and (event.get("area_id") or "").startswith("overview:")):
             name = view.get("sector") or ("detail" if view.get("detail_only") else "city")
             first_by_view = dict(previous.get("first_by_view") or {})
@@ -456,11 +479,10 @@ class ParserState(SQLiteState):
                 event["card_time_read_at"] = prior_read
         if previous.get("first_captured_at"):
             event["first_captured_at"] = previous["first_captured_at"]
-        elif (not previous or previous.get("observation_valid") is False) and (
-            event.get("observation_valid") is True and event.get("observed_at")
-        ):
+        elif (not is_vector and event.get("observation_valid") is True and event.get("observed_at")
+              and (not previous or prior_received or previous.get("observation_valid") is False)):
             event["first_captured_at"] = event["observed_at"]
-        if previous.get("first_captured_at"):
+        if is_vector or previous.get("first_captured_at"):
             event.pop("first_candidate_at", None)
         if "confirmed_at" in event and previous and previous.get("observation_valid") is not False:
             if "confirmed_at" in previous:

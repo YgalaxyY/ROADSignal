@@ -285,6 +285,8 @@ class SectorCardReader:
                  frame.snapshot.camera["sector_name"], hit.x, hit.y, sighting.first_at, frame.batch[0])
         self.phase = "read"
         self.adapter.perform_action(page, page.mouse.click, *point)
+        if self.source.tile_detection is not None:
+            self.source.tile_detection.views[frame.snapshot.camera["sector_name"]].mark_used((hit.x, hit.y))
         self.expires = time.monotonic() + self.source.card_timeout_ms / 1000
         return self._read(deadline, stop_event) if time.monotonic() < deadline else "waiting"
 

@@ -57,11 +57,12 @@ class _TileTransfer:
     image: Response | None = None
 
 
-def _tile_request(request: Request) -> tuple[RoadEventTile, str | None] | None:
-    if request.resource_type != "image":
+def _tile_request(request: Request, *, vector=False) -> tuple[RoadEventTile, str | None] | None:
+    if request.resource_type not in (("fetch", "xhr") if vector else ("image",)):
         return None
     url = urlsplit(request.url)
-    if url.scheme != "https" or url.netloc != ROAD_EVENT_TILE_HOST:
+    if (url.scheme != "https" or url.netloc != ROAD_EVENT_TILE_HOST
+            or (vector and url.path.rstrip("/") != "/2.x/tiles")):
         return None
     query = parse_qs(url.query, keep_blank_values=True)
     if query.get("l") != ["trfe"]:
@@ -114,8 +115,19 @@ class RoadEventTiles:
         self._pending: dict[Request, _TileTransfer] = {}
         self.watch_images: frozenset[RoadEventTile] = frozenset()
         self.ready_images: OrderedDict[RoadEventTile, _TileTransfer] = OrderedDict()
+        # A vector response never counts towards PNG coverage or removals.
+        self.watch_vectors = False
+        self._vectors = {}
+        self._vector_requests = {}
+        self.ready_vectors = OrderedDict()
+
+    def clear_vectors(self):
+        self._vectors.clear()
+        self._vector_requests.clear()
+        self.ready_vectors.clear()
 
     def reset(self) -> None:
+        self.clear_vectors()
         self._tiles.clear()
         self._pending.clear()
         self.ready_images.clear()
@@ -125,6 +137,15 @@ class RoadEventTiles:
             self._pending.pop(transfer.request, None)
 
     def request_started(self, request: Request) -> None:
+        if self.watch_vectors and request.resource_type in ("fetch", "xhr"):
+            tile = _tile_request(request, vector=True)
+            if tile and tile[0] in self.watch_images and tile[1]:
+                key, version = tile
+                self.ready_vectors.pop(key, None)
+                self._vector_requests.pop(self._vectors.get(key), None)
+                self._vectors[key] = request
+                self._vector_requests[request] = (key, version, None)
+            return
         tile = _tile_request(request)
         if tile is None:
             return
@@ -141,6 +162,12 @@ class RoadEventTiles:
         self._pending[request] = transfer
 
     def response_received(self, response: Response) -> None:
+        vector = self._vector_requests.get(response.request)
+        if vector is not None:
+            mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+            if response.status == 200 and mime == "application/x-protobuf" and not response.from_service_worker:
+                self._vector_requests[response.request] = (*vector[:2], response)
+            return
         transfer = self._pending.get(response.request)
         if transfer is not None:
             content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
@@ -159,6 +186,12 @@ class RoadEventTiles:
                 transfer.response_summary += "/service_worker"
 
     def _finish(self, request: Request, *, completed: bool) -> None:
+        vector = self._vector_requests.pop(request, None)
+        if vector is not None:
+            key, version, response = vector
+            if completed and response is not None and self._vectors.get(key) is request:
+                self.ready_vectors[key] = (version, response, time.monotonic())
+            return
         transfer = self._pending.pop(request, None)
         if transfer is not None:
             transfer.request = None
@@ -180,6 +213,9 @@ class RoadEventTiles:
     def is_current(self, key: RoadEventTile, revision: int) -> bool:
         transfer = self._tiles.get(key)
         return transfer is not None and transfer.revision == revision and transfer.state == "complete"
+
+    def vector_current(self, key, request):
+        return self._vectors.get(key) is request
 
     def request_finished(self, request: Request) -> None:
         self._finish(request, completed=True)

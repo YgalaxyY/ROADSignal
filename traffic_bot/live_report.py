@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import re
 import sqlite3
 from collections import Counter, defaultdict
@@ -143,6 +144,39 @@ def format_delay(timing):
     return f"{timing['card_delay_min_s']}–{timing['card_delay_max_s']} с"
 
 
+def vector_line(event, day, first_receipt):
+    signal = event.get("vector_signal")
+    if not isinstance(signal, dict):
+        return None
+    received = parse_time(signal.get("received_at"), require_offset=True)
+    if received is None:
+        return None
+    decoded = parse_time(signal.get("decoded_at"), require_offset=True)
+    labels = {"city": "город", "center": "центр", "west": "запад", "east": "восток"}
+    view = labels.get(str(signal.get("view")), "карта")
+    line = f"  Вектор · {view} · получение {format_time(received, day)}"
+    minute = event_card_minute(event)
+    if minute and received >= minute:
+        elapsed = (received - minute).total_seconds()
+        line += f" · от минуты карточки до получения {max(0, math.floor(elapsed) - 60)}–{math.ceil(elapsed)} с"
+    if decoded and decoded >= received:
+        line += f" · до распознавания ID {(decoded - received).total_seconds():.3f} с"
+    # Message.date is truncated to a whole second. An API receipt has its
+    # own higher-resolution clock and must not stand in for publication.
+    if first_receipt:
+        message = first_receipt.message_at
+        if message:
+            seconds = (message - received).total_seconds()
+            if seconds + 1 <= 0:
+                line += " · публикация до получения вектора"
+            else:
+                line += f" · от получения до публикации {max(0, seconds):.2f}–{seconds + 1:.2f} с"
+        api = first_receipt.received_at
+        if api and api >= received:
+            line += f" · до ответа API {(api - received).total_seconds():.3f} с"
+    return line
+
+
 def view_lines(event, day):
     """Compare only observations attributed to this ID, never nearby pixels."""
     views = event.get("first_by_view") or {}
@@ -234,6 +268,8 @@ def event_report(events, deliveries, day):
                      f"обычных {normal['sent']}/{assigned_count} · первая{label_suffix} {begin} · "
                      f"последняя{label_suffix} {end} · "
                      f"{delay} · пороги для первой публикации · {thresholds}{api}{note}")
+        if vector := vector_line(event, day, receipts[0] if receipts else None):
+            lines.append(vector)
         lines.extend(view_lines(event, day))
     return totals, publication_verdicts, api_verdicts, lines
 

@@ -637,7 +637,8 @@ class CityDetailJobs:
         if location is None:
             self.close_photo("location_rejected")
             return location_ready
-        saved = self.state.complete_detail_preview(identifier, result.preview, location=location)
+        saved = self.state.complete_detail_preview(identifier, result.preview, location=location,
+                                                   card_time=result.card_time)
         if saved:
             LOG.info("detail_preview_stored trfev=%s", identifier)
             self.event = self.attempt = self.photo_selected_at = self.photo_confirmed_at = None
