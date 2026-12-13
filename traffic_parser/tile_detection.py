@@ -93,6 +93,7 @@ class _Camera:
         self.cy = fractional_row(profile.camera.latitude, side) * SIDE
         self.offset_y = ICON_OFFSET_Y.get(int(profile.camera.zoom), 0)
         self.images = {}
+        self.vector_outcomes = {}
         self.hints = {}
         # Keep the union of positions in two successive layers. A redraw
         # may be blank for several frames, even after transport completed.
@@ -167,9 +168,10 @@ class _Camera:
             self.hints[key] = _Hint(transfer.revision, transfer.version, transfer.finished_at,
                                     detected, detected_at, points, frozenset(p for p in points if self._new_position(p)))
             LOG.info("tile_candidate view=%s version=%s revision=%d count=%d read_ms=%d center_offsets=%s "
-                     "offset_y=%d detected_at=%s",
+                     "offset_y=%d detected_at=%s tile=%d/%d/%d last_vector=%s",
                      self.name, transfer.version, transfer.revision, len(hits),
-                     round(1000 * (detected - transfer.finished_at)), _positions(hits), self.offset_y, detected_at)
+                     round(1000 * (detected - transfer.finished_at)), _positions(hits), self.offset_y, detected_at,
+                     key.z, key.x, key.y, self.vector_outcomes.get(key, "unread"))
 
     def _new_position(self, point):
         # A first load establishes a reference. A repaint of a tile with
@@ -326,6 +328,30 @@ class TileDetection:
         self.vectors = vectors
         for view in self.rotation:
             view.tracker.watch_vectors = True
+        self.adapter.drain_vectors = self.drain_vectors
+
+    def drain_vectors(self):
+        """Bounded positive-only work while Chrome is painting a map.
+
+        Stay on the Playwright owner thread and outside network callbacks.
+        No refresh, interaction, screenshot or negative observation here.
+        """
+        self.adapter.check_halted()
+        if not self.vectors or not self.vectors.ready():
+            return
+        deadline = monotonic() + DRAIN_SECONDS
+        while any(view.tracker.ready_vectors for view in self.rotation) and monotonic() < deadline:
+            view = self.rotation[0]
+            self.rotation.rotate(-1)
+            if view.tracker.ready_vectors:
+                self.adapter.check_halted()
+                self.vectors.receive(view)
+        if self.vectors.waiting:
+            page = self.adapter.page
+            if page is None or page.is_closed() or page.url == "about:blank":
+                return
+            self.adapter.check_access(page)
+            self.vectors.flush()
 
     def has_images(self):
         return any(view.tracker.ready_vectors or view.tracker.ready_images for view in self.rotation)
@@ -354,6 +380,8 @@ class TileDetection:
         return any(v.pending(now) for v in self.rotation if name is None or v.name == name)
 
     def close(self):
+        if self.vectors is not None:
+            self.adapter.drain_vectors = None
         for view in self.rotation:
             view.tracker.watch_vectors = False
             view.tracker.clear_vectors()

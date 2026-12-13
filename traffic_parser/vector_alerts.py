@@ -60,19 +60,23 @@ class VectorAlerts:
         try:
             generation = datetime.strptime(version, "%Y.%m.%d.%H.%M.%S").replace(tzinfo=timezone.utc)
             if not self._fresh(key, generation, finished):
+                view.vector_outcomes[key] = version + "/stale"
                 return
             data = response.body()
             self.source.controller.adapter.check_halted()
             if not tracker.vector_current(key, response.request):
+                view.vector_outcomes[key] = version + "/superseded"
                 return
             events = decode_events(data)
         except (ValueError, PlaywrightError) as error:
             self.source.controller.adapter.check_halted()
+            view.vector_outcomes[key] = "invalid"
             self.errors += 1
             if self.errors <= 3 or self.errors % 100 == 0:
                 LOG.warning("vector_skip view=%s error=%s count=%d", view.name, type(error).__name__, self.errors)
             return
         self.latest[key] = generation
+        view.vector_outcomes[key] = f"{version}/{len(events)}"
         now = datetime.now(timezone.utc)
         elapsed = monotonic() - finished
         if generation > self.last_layer.get(view.name, datetime.min.replace(tzinfo=timezone.utc)):
@@ -83,8 +87,8 @@ class VectorAlerts:
             return
         signal = {"view": view.name, "version": version, "zoom": key.z,
                   "received_at": (now - timedelta(seconds=elapsed)).isoformat(), "decoded_at": now.isoformat()}
-        LOG.info("vector_accident view=%s version=%s count=%d read_ms=%d ids=%s",
-                 view.name, version, len(events), round(1000 * elapsed),
+        LOG.info("vector_accident view=%s version=%s count=%d read_ms=%d tile=%d/%d/%d ids=%s",
+                 view.name, version, len(events), round(1000 * elapsed), key.z, key.x, key.y,
                  ",".join(e.identifier[:13] for e in events))
         self.waiting[slot] = (view, response.request, generation, finished, signal, events)
 

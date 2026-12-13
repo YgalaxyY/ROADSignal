@@ -278,6 +278,7 @@ class YandexMapAdapter:
         self.marker_lookup_host = None
         self.grid_projection_verified = False
         self.road_event_tiles = RoadEventTiles()
+        self.drain_vectors = None
         self.road_event_view_changed_at = 0.0
         self.road_event_view_waited_at = None
 
@@ -509,10 +510,33 @@ class YandexMapAdapter:
         session.send("Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": stage}
                                                    for stage in ("Request", "Response")]})
 
+    def _wait_visible(self, locator, timeout_ms):
+        if self.drain_vectors is None or timeout_ms <= 0:
+            return locator.wait_for(state="visible", timeout=timeout_ms)
+        deadline = time.monotonic() + timeout_ms / 1000
+        while True:
+            remaining_ms = max(1, math.ceil((deadline - time.monotonic()) * 1000))
+            try:
+                locator.wait_for(state="visible", timeout=min(250, remaining_ms))
+            except PlaywrightTimeout:
+                if time.monotonic() >= deadline:
+                    raise
+                self.drain_vectors()
+            else:
+                self.drain_vectors()
+                return
+
     def perform_action(self, page, operation, *args, **kwargs):
         self.check_halted()
         if self.last_action is not None:
             remaining = self.profile.min_interval_ms / 1000 - (time.monotonic() - self.last_action)
+            if self.drain_vectors is not None:
+                deadline = time.monotonic() + remaining
+                while remaining > 0.25:
+                    page.wait_for_timeout(250)
+                    self.check_halted()
+                    self.drain_vectors()
+                    remaining = deadline - time.monotonic()
             if remaining > 0:
                 page.wait_for_timeout(math.ceil(remaining * 1000))
         self.check_halted()
@@ -635,10 +659,10 @@ class YandexMapAdapter:
             enabled = self.layer_control(page, self.profile.layer_enabled_selector, enabled=True)
             if self.profile.layer_disabled_selector and not enabled.count():
                 disabled = self.layer_control(page, self.profile.layer_disabled_selector, enabled=False)
-                enabled.or_(disabled).first.wait_for(state="visible", timeout=timeout_ms)
+                self._wait_visible(enabled.or_(disabled).first, timeout_ms)
                 if not enabled.count() and disabled.count() == 1:
                     self.perform_action(page, disabled.click, timeout=timeout_ms)
-            enabled.wait_for(state="visible", timeout=timeout_ms)
+            self._wait_visible(enabled, timeout_ms)
         finally:
             self.check_access(page)
 
@@ -666,7 +690,7 @@ class YandexMapAdapter:
         self.check_access(page)
         stage = "application"
         try:
-            page.locator(self.profile.ready_selector).wait_for(state="visible", timeout=timeout_ms)
+            self._wait_visible(page.locator(self.profile.ready_selector), timeout_ms)
             stage = "cookie_banner"
             self.dismiss_cookie_banner(page, timeout_ms)
             stage = "traffic_layer"
@@ -681,7 +705,7 @@ class YandexMapAdapter:
                     stage = "projection"
                     self.verify_grid_projection(page, timeout_ms)
                 else:
-                    page.locator(self.profile.flat_selector).wait_for(state="visible", timeout=timeout_ms)
+                    self._wait_visible(page.locator(self.profile.flat_selector), timeout_ms)
                     if at_overview and self.profile.overview is not None:
                         stage = "projection"
                         self.verify_grid_projection(page, timeout_ms)
@@ -813,7 +837,7 @@ class YandexMapAdapter:
             if not complete:
                 LOG.info("overview_reopen_after_projection_check")
                 self.navigate(page, page.reload)
-                page.locator(self.profile.ready_selector).wait_for(state="visible", timeout=timeout_ms)
+                self._wait_visible(page.locator(self.profile.ready_selector), timeout_ms)
                 self.wait_layer_enabled(page, timeout_ms)
 
     def wait_road_event_tiles(self, page, seconds):
@@ -826,6 +850,8 @@ class YandexMapAdapter:
         self.road_event_view_waited_at = self.road_event_view_changed_at
         deadline = time.monotonic() + seconds
         while True:
+            if self.drain_vectors is not None:
+                self.drain_vectors()
             coverage = self.road_event_tiles.inspect(required)
             if coverage.finished_at is not None and time.monotonic() - coverage.finished_at >= ROAD_EVENT_RENDER_SETTLE_SECONDS:
                 return True
