@@ -258,6 +258,10 @@ class SectorWatch:
                     # until we can actually replace this page. A late full frame
                     # cancels the retry, without an extra navigation.
                     retry_at = max(retry_at, self.navigated_at + self.retry_seconds)
+                    last_action = self.adapter.last_window_action(self.slot)
+                    if last_action is not None:
+                        # Closing a card may have just consumed this view's turn.
+                        retry_at = max(retry_at, last_action + self.profile.min_interval_ms / 1000)
                     self.next_at = min(self.next_at, retry_at)
                 if now >= retry_at:
                     self._retry(reason, waited=now - self.navigated_at)

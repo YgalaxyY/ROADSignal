@@ -113,8 +113,13 @@ class WindowTests(unittest.TestCase):
             west.tick(allow_action=False, allow_frame=True, stop_event=None)
             self.assertEqual(west.next_at, 160)
             page.close.assert_not_called()
+            self.adapter._window_actions["west"] = 159
             now.return_value = 160
+            self.assertEqual(west.tick(allow_action=False, allow_frame=True, stop_event=None), "local")
+            page.close.assert_not_called()
+            self.adapter._window_actions["east"] = 173
+            now.return_value = 174
             west.tick(allow_action=False, allow_frame=True, stop_event=None)
             page.close.assert_called_once()
-            self.assertEqual(west.next_at, 160)
+            self.assertEqual(west.next_at, 174)
             self.assertEqual(west.retry_seconds, 120)
