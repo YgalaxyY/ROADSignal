@@ -334,6 +334,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                     def after_sector_card(event):
                         active = state.active_event(identifier)
                         if active is not None and fast_overview_preview(active):
+                            detail_jobs.note_sector_confirmation(identifier)
                             if prior is not None and (not fast_overview_preview(prior) or (
                                     first_delivery_pending is not None and first_delivery_pending(identifier) is True)):
                                 publish_confirmed(active)

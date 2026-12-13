@@ -146,6 +146,11 @@ class CityDetailJobs:
                        and self.refinement.first_navigation_ready and turns_alternate)
         if first_read_waiting and not first_ready:
             return
+        # A city balloon hides nearby arrivals. Leave the slot for the city
+        # reader to switch to a new ID, close the card or refresh the layer.
+        # First sector reads and first-delivery refinement retain priority.
+        if source.parked_overview_card is not None and not first_ready:
+            return
         photo_due = self.photo_navigation_before_capture(now)
         sector_lag = sector_free and sector.refresh_requested_at is not None and sector.behind_city
         if not (first_ready or photo_due or warmup or sector_lag):
@@ -182,6 +187,7 @@ class CityDetailJobs:
         if first_read_waiting:
             return
         if photo_due and (requested is None or self.photo_selected_at <= requested
+                          or now - self.photo_selected_at >= 2 * interval
                           or self.last_sector_refresh_slot_at > self.photo_selected_at):
             if self.navigate_waiting_photo(now):
                 return
@@ -305,6 +311,13 @@ class CityDetailJobs:
                      frame.snapshot.observed_at, frame.batch[0])
         except OSError as error:
             LOG.warning("sector_reference_save_failed error=%s", type(error).__name__)
+
+    def note_sector_confirmation(self, identifier):
+        # A verified secondary card remains evidence even when a city
+        # balloon hides the corresponding marker from a full-frame check.
+        if self.event is not None and self.event["trfev"] == identifier and self.attempt is None:
+            self.photo_confirmed_at = monotonic()
+            LOG.info("background_marker_job_reconfirmed trfev=%s", identifier)
 
     def select_photo_job(self, waiting, confirmed, full, now):
         eligible = waiting - (self.state.absent.keys() - confirmed)
