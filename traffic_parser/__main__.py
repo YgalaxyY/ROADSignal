@@ -314,6 +314,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
 
                 source.tile_detection.enable_vectors(VectorAlerts(
                     source, state, processor, vector_ready, fast_overview_preview, detail_jobs))
+                source.layer_clock = source.tile_detection.vectors.clock
                 LOG.info("vector_monitor_enabled views=%s", ",".join(source.tile_detection.views))
 
             def record_detail_card(reply, observation, location, preview):

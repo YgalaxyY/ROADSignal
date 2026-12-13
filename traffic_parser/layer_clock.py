@@ -1,0 +1,88 @@
+"""Use first *received* road layers to schedule the four existing views.
+
+The version labels a batch, not the creation time of any individual event.
+No inference about visibility or removal may depend on these timers.
+"""
+
+import logging
+from statistics import median
+
+LOG = logging.getLogger(__name__)
+PAINT_GRACE = 5.0
+WINDOW = 12
+
+
+class LayerClock:
+    def __init__(self):
+        self.views = {}
+        self.samples = {}
+        self.attempted = {}
+        self.forecast = None
+        self.forecast_used = None
+
+    def observe(self, view, generation, finished, age):
+        previous = self.views.get(view)
+        if previous and generation <= previous[0]:
+            return
+        self.views[view] = generation, finished
+        if self.samples and generation < max(self.samples):
+            return
+        if generation in self.samples and self.samples[generation][0] <= finished:
+            return
+        self.samples[generation] = finished, age
+        if len(self.samples) > WINDOW:
+            del self.samples[min(self.samples)]
+        self.forecast = None
+        if len(self.samples) < 3:
+            return
+        versions = sorted(self.samples)
+        steps = [(b - a).total_seconds() for a, b in zip(versions, versions[1:])]
+        period = median(steps)
+        # Missed batches, clock discontinuities and irregular versions must
+        # not disable the existing bounded stale/incomplete recovery.
+        if not 30 <= period <= 120 or steps[-1] != period or steps.count(period) * 2 <= len(steps):
+            return
+        ages = sorted(sample[1] for sample in self.samples.values())
+        early = ages[len(ages) // 5]
+        self.forecast = finished + period + early - age
+        LOG.info("layer_forecast first=%s version=%s period_s=%.1f early_age_s=%.2f next_in_s=%.2f",
+                 view, generation.isoformat(), period, early, self.forecast - finished)
+
+    def catching_up(self, view, png, now):
+        """One opportunistic navigation per witnessed lead, including sector to sector."""
+        if not self.samples or png is None:
+            return None
+        newest = max(self.samples)
+        if (png >= newest or self.attempted.get(view) == newest
+                or self.views.get(view, (png,))[0] >= newest):
+            return None
+        return self.samples[newest][0] if now - self.samples[newest][0] <= 120 else None
+
+    def painting(self, view, png, now):
+        received = self.views.get(view)
+        return bool(received and png and received[0] > png and now < received[1] + PAINT_GRACE)
+
+    def city_deadline(self, png, regular, now, interval):
+        """Shift only a healthy, stationary recheck by at most one action slot."""
+        lead = self.catching_up("city", png, now)
+        if lead is not None:
+            return min(regular, lead) if regular is not None else lead
+        if regular is None or png is None or not self.samples:
+            return regular
+        if self.painting("city", png, now):
+            return max(regular, self.views["city"][1] + PAINT_GRACE)
+        if self.forecast is None or self.forecast_used == max(self.samples) or png != max(self.samples):
+            return regular
+        return max(regular - interval, min(regular + interval, self.forecast))
+
+    def navigating(self, view, png, now):
+        if not self.samples:
+            return
+        newest = max(self.samples)
+        lead = self.catching_up(view, png, now)
+        if lead is not None:
+            LOG.info("layer_follow view=%s version=%s waited_s=%.2f", view, newest.isoformat(), now - lead)
+            self.attempted[view] = newest
+        if view == "city" and self.forecast is not None and now >= self.forecast and self.forecast_used != newest:
+            self.forecast_used = newest
+            LOG.info("layer_forecast_visit version=%s late_s=%.2f", newest.isoformat(), now - self.forecast)

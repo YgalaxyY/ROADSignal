@@ -16,6 +16,7 @@ from playwright.sync_api import Error as PlaywrightError
 from experiments.traffic_canvas.probe import Coordinates, Location, trfev_from_url
 
 from .geo import OVERVIEW_CITY_MARGIN_M
+from .layer_clock import LayerClock
 from .road_event_tiles import fractional_row
 from .road_event_vector import decode_events
 
@@ -50,6 +51,7 @@ class VectorAlerts:
         self.waiting = {}
         self.latest = {}
         self.last_layer = {}
+        self.clock = LayerClock()
         self.positives = {}
         self.errors = 0
 
@@ -88,6 +90,7 @@ class VectorAlerts:
         elapsed = monotonic() - finished
         if generation > self.last_layer.get(view.name, datetime.min.replace(tzinfo=timezone.utc)):
             self.last_layer[view.name] = generation
+            self.clock.observe(view.name, generation, finished, (now - generation).total_seconds() - elapsed)
             LOG.info("vector_layer view=%s version=%s age_at_receipt_s=%.2f read_ms=%d",
                      view.name, version, (now - generation).total_seconds() - elapsed, round(1000 * elapsed))
         if not events:

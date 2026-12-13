@@ -194,6 +194,11 @@ class CityDetailJobs:
             except PlaywrightError:
                 adapter.check_halted()
                 return
+        # A district may have delivered the new layer before its full image.
+        # Leave one navigation to the city without dropping older requests.
+        if (not first_read_waiting and not first_sector and not close_due
+                and source.follow_sector_before_maintenance(now)):
+            return
         # A complete city read is not a prerequisite for servicing an
         # overdue window. The adapter still owns the common action interval.
         if self._service_aged_sector(now, first_read_waiting):

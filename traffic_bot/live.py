@@ -53,6 +53,25 @@ class LiveMapAdapter(YandexMapAdapter):
         self.store = store
         self.reading_http = False
         self.restriction_saved = False
+        self.resuming = None
+        self.next_guard_check = 0.0
+
+    def check_halted(self):
+        super().check_halted()
+        # A concurrent read-only browser review can encounter a protection
+        # page before this window does. Honour the shared pause in both.
+        now = monotonic()
+        if now >= self.next_guard_check:
+            self.next_guard_check = now + .5
+            try:
+                restriction = self.store.live_restriction()
+            except sqlite3.Error:
+                self.halt("Не удалось проверить сохранённую паузу доступа.")
+                super().check_halted()
+                return
+            if restriction is not None and restriction != self.resuming:
+                self.halt("Доступ приостановлен в другом окне мониторинга.")
+                super().check_halted()
 
     def halt(self, reason, *, access_restriction=None):
         if self.progress is not None:
@@ -483,6 +502,7 @@ class LiveMonitor:
                     if not store.clear_live_restriction(resuming):
                         raise SourceHalted("Сохранённое состояние паузы изменилось во время возобновления.")
                     resuming = None
+                    adapter.resuming = None
                     LOG.info("LIVE · успешный цикл %s · сохранённая пауза снята", record["cycle"])
                 if resuming is None:
                     loop.call_soon_threadsafe(self.handlers.set_monitor_status, "running", record)
@@ -635,6 +655,7 @@ class LiveMonitor:
                     and delivery.rejection_reason(key, {**event, "location": location}) is None)
 
         adapter = LiveMapAdapter(self.profile, self.progress, store)
+        adapter.resuming = resuming
         if self.delivery_queue is not None:
             self.delivery_queue.access_allowed = lambda: queue_ready and resuming is None and not adapter.blocked
         try:

@@ -395,6 +395,11 @@ class YandexMapAdapter:
 
     def configure_context(self, context):
         def guard(route):
+            try:
+                self.check_halted()
+            except SourceHalted:
+                route.abort()
+                return
             request = route.request
             if request.is_navigation_request():
                 main_document = is_main_document(request)
@@ -1063,6 +1068,7 @@ class YandexMapsSource:
         self.early_overview_refresh = (early_overview_refresh and profile.overview is not None
                                        and profile.refresh == "in_place" and profile.grid is None)
         self.overview_refresh_generation = None
+        self.layer_clock = None
         self.last_sector_hint = None
         self.sector_lead_since = None
         self.overview_generation_started_at = None
@@ -1861,7 +1867,21 @@ class YandexMapsSource:
         return is_krasnodar_traffic_page(urlsplit(url)) and not trfev_from_url(url)
 
     def overview_recheck_at(self):
-        return self.incomplete_recheck_at if self.incomplete_recheck_at is not None else self.stale_recheck_at
+        if self.incomplete_recheck_at is not None:
+            return self.incomplete_recheck_at
+        if self.layer_clock is None or self.stale_generation is not None:
+            return self.stale_recheck_at
+        return self.layer_clock.city_deadline(self.overview_refresh_generation, self.stale_recheck_at,
+                                              time.monotonic(), self.profile.min_interval_ms / 1000)
+
+    def follow_sector_before_maintenance(self, now):
+        if (self.layer_clock is None or self.parked_overview_card is not None
+                or self.incomplete_recheck_at is not None or self.stale_generation is not None
+                or not self.overview_reload_ready(now) or not self.road_event_batch
+                or self.tile_priority_pending() or self.first_delivery_navigation_priority(now)):
+            return False
+        lead = self.layer_clock.catching_up("city", self.overview_refresh_generation, now)
+        return lead is not None and self.overview_still_stagnant()
 
     def overview_recheck_due(self, now):
         deadline = self.overview_recheck_at()
@@ -2017,7 +2037,8 @@ class YandexMapsSource:
                      for pos in self.unread_overview_positions - self.overview_attempt_times.keys())
         if unread or (self.sector_has_priority is not None and self.sector_has_priority(now)):
             return True
-        if allow_background and reserved is None and self.background_can_take_city_slot(now):
+        if (allow_background and reserved is None and not self.follow_sector_before_maintenance(now)
+                and self.background_can_take_city_slot(now)):
             self.background_city_slot = True
             return True
         return False
@@ -2033,6 +2054,8 @@ class YandexMapsSource:
     def reload_overview_page(self, now, *, cooperative=False, coalesced=False, overview_url=None):
         controller = self.controller
         page = controller.page
+        if self.layer_clock is not None:
+            self.layer_clock.navigating("city", self.overview_refresh_generation, now)
         self.pending_overview_refresh_at = None
         try:
             if overview_url is None:

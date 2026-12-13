@@ -103,6 +103,7 @@ class SectorWatch:
         self.version = self.unavailable_since = None
         self.partial_since = None
         self.latest_city_generation = None
+        self.current_generation = None
         self.refresh_version = None
         self.refresh_delay = ROAD_EVENT_REFRESH_SECONDS
         self.refresh_requested_at = None
@@ -117,6 +118,7 @@ class SectorWatch:
 
     def close(self):
         self.background.close()
+        self.current_generation = None
         self.started_at = self.navigated_at = self.unavailable_since = None
         self.awaiting_frame_since = None
         self.partial_since = None
@@ -157,6 +159,13 @@ class SectorWatch:
 
     @property
     def behind_city(self):
+        if self.source.layer_clock is not None and self.navigated_at is not None:
+            clock = self.source.layer_clock
+            now = monotonic()
+            if clock.catching_up(self.name, self.current_generation, now) is not None:
+                return True
+            if clock.painting(self.name, self.current_generation, now):
+                return False
         return (self.navigated_at is not None and self.version is not None and self.latest_city_generation is not None
                 and self.latest_city_generation.strftime("%Y.%m.%d.%H.%M.%S") > self.version)
 
@@ -262,6 +271,7 @@ class SectorWatch:
             return None
         self.unavailable_since = None
         self.version = batch[0]
+        self.current_generation = generation
         if self.refresh_version is not None and generation > self.refresh_version:
             self.refresh_version = None
             self.refresh_delay = ROAD_EVENT_REFRESH_SECONDS
@@ -282,6 +292,12 @@ class SectorWatch:
         return frame
 
     def _refresh_reason(self, generation, now):
+        clock = self.source.layer_clock
+        if clock is not None:
+            if clock.catching_up(self.name, generation, now) is not None:
+                return "newer_peer"
+            if clock.painting(self.name, generation, now):
+                return None
         if self.latest_city_generation is not None and generation < self.latest_city_generation:
             return "behind_city"
         if (now - self.navigated_at >= LAYER_RECHECK_SECONDS and
@@ -306,6 +322,8 @@ class SectorWatch:
                  self.name, reason, generation, self.latest_city_generation, self.refresh_delay)
         self.unavailable_since = None
         self.refresh_requested_at = None
+        if self.source.layer_clock is not None:
+            self.source.layer_clock.navigating(self.name, generation, now)
         self._navigate(page, stop_event, reload=True)
         return True
 
@@ -560,6 +578,12 @@ class SectorGroup:
             missing = [(since, view) for since, view in pending if view.background.page is None]
             if missing:
                 return min(missing, key=lambda item: item[0])[1]
+        clock = self.source.layer_clock
+        if clock is not None and now - oldest < 2 * self.source.profile.min_interval_ms / 1000:
+            lagging = [(since, view) for since, view in pending
+                       if clock.catching_up(view.name, view.current_generation, now) is not None]
+            if lagging:
+                return min(lagging, key=lambda item: item[0])[1]
         return target
 
     def service_due(self, now, *, except_page, first_read, stop_event):
