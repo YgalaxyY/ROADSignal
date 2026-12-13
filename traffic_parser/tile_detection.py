@@ -9,6 +9,7 @@ import logging
 import struct
 from collections import Counter, deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from time import monotonic
 
 import cv2 as cv
@@ -22,6 +23,12 @@ LOG = logging.getLogger(__name__)
 SIDE = 256
 PAD = 24
 HINT_TTL = 8.0
+COMPARISON_TTL = 30.0
+# Krasnodar LIVE, 13 Dec: relative to the center of the trfe glyph the
+# displayed icon is 8.3–9.3 CSS px lower at z12 and 9.6 px lower at z13.
+# No calibration for the center's z15 camera. Never change click coordinates.
+ICON_OFFSET_Y = {12: 9, 13: 9}
+MATCH_TOLERANCE = 8
 DRAIN_SECONDS = 0.025
 
 
@@ -53,6 +60,23 @@ class _Image:
     grey: np.ndarray
 
 
+@dataclass
+class _Hint:
+    revision: int
+    version: str
+    finished: float
+    detected: float
+    detected_at: str
+    points: tuple
+    new_points: frozenset
+    compared: bool = False
+
+
+def _near(point, other):
+    return (abs(point[0] - other[0]) <= MATCH_TOLERANCE
+            and abs(point[1] - other[1]) <= MATCH_TOLERANCE)
+
+
 class _Camera:
     def __init__(self, name, tracker, profile, detector):
         self.name, self.tracker, self.detector = name, tracker, detector
@@ -60,9 +84,12 @@ class _Camera:
         side = 2 ** int(profile.camera.zoom)
         self.cx = (profile.camera.longitude + 180) * side * SIDE / 360
         self.cy = fractional_row(profile.camera.latitude, side) * SIDE
+        self.offset_y = ICON_OFFSET_Y.get(int(profile.camera.zoom), 0)
         self.images = {}
         self.hints = {}
+        self.recent_frames = deque(maxlen=2)
         self.layer = None
+        self.last_layer_revision = None
         self.counts = Counter()
         self.report_at = 0.0
 
@@ -93,8 +120,9 @@ class _Camera:
             # A freshly completed sector also deserves a screenshot when
             # the renderer supplies empty tiles or uses a different symbol.
             batch = self.tracker.inspect(self.tracker.watch_images)
-            if batch.version and batch.revision:
+            if batch.version and batch.revision and batch.revision != self.last_layer_revision:
                 self.layer = batch.revision, batch.finished_at
+                self.last_layer_revision = batch.revision
         if response is None:
             self.images.pop(key, None)
             self.counts["empty"] += 1
@@ -121,47 +149,96 @@ class _Camera:
             return
         if hits:
             detected = monotonic()
+            detected_at = datetime.now(timezone.utc).isoformat()
             self.counts["hits"] += len(hits)
-            self.hints[key] = transfer.revision, transfer.finished_at, hits, detected
-            LOG.info("tile_candidate view=%s version=%s revision=%d count=%d read_ms=%d center_offsets=%s",
+            points = tuple((x, y + self.offset_y) for x, y in hits)
+            self.hints[key] = _Hint(transfer.revision, transfer.version, transfer.finished_at,
+                                    detected, detected_at, points, frozenset(p for p in points if self._new_position(p)))
+            LOG.info("tile_candidate view=%s version=%s revision=%d count=%d read_ms=%d center_offsets=%s "
+                     "offset_y=%d detected_at=%s",
                      self.name, transfer.version, transfer.revision, len(hits),
-                     round(1000 * (detected - transfer.finished_at)), _positions(hits))
+                     round(1000 * (detected - transfer.finished_at)), _positions(hits), self.offset_y, detected_at)
+
+    def _new_position(self, point):
+        # A first load establishes a reference. A repaint of a tile with
+        # several icons must not promote all of its already visible markers.
+        return bool(self.recent_frames) and not any(
+            _near(point, old) for frame in self.recent_frames for old in frame)
+
+    def _expire(self, now):
+        # Keep passive comparisons longer than scheduling priority. The
+        # browser can finish a transfer long before the first usable frame.
+        self.hints = {key: hint for key, hint in self.hints.items()
+                      if now - hint.detected < COMPARISON_TTL and self.tracker.is_current(key, hint.revision)}
 
     def pending(self, now):
-        self.hints = {key: value for key, value in self.hints.items()
-                      if now - value[1] < HINT_TTL and self.tracker.is_current(key, value[0])}
+        self._expire(now)
         if self.layer:
             revision, finished = self.layer
             if (now - finished >= HINT_TTL
                     or revision != self.tracker.inspect(self.tracker.watch_images).revision):
                 self.layer = None
-        return bool(self.hints or self.layer)
+        return bool(self.layer) or any(
+            now - hint.finished < HINT_TTL and not hint.new_points.isdisjoint(hint.points)
+            for hint in self.hints.values())
 
-    def match(self, snapshot, hits):
-        if not self.pending(monotonic()):
-            return set()
+    def match(self, snapshot, hits, *, version, revisions):
+        now = monotonic()
+        self._expire(now)
         if self.layer and self.layer[1] <= snapshot.captured_monotonic:
             self.layer = None
         box = snapshot.camera["capture_box_css"]
-        matched = set()
-        for key, (revision, finished, points, detected) in list(self.hints.items()):
-            # A frame captured before the tile finished cannot verify this hint.
-            if finished > snapshot.captured_monotonic:
-                continue
+        cx, cy = box["width"] / 2, box["height"] / 2
+        visible = {(hit.x, hit.y) for hit in hits}
+        current = [(key, hint) for key, hint in self.hints.items()
+                   if hint.version == version and hint.revision in revisions
+                   and hint.detected <= snapshot.captured_monotonic]
+        current.sort(key=lambda item: item[1].detected)
+        # The same glyph may straddle two tiles. Compare it only once,
+        # attributing the sighting to the earliest still-current detection.
+        owners = {}
+        for key, hint in current:
+            for point in hint.points:
+                owners.setdefault(point, key)
+        projected = {p: (p[0] + cx, p[1] + cy) for p in owners}
+        matches = {p: [pos for pos in visible if _near(xy, pos)] for p, xy in projected.items()}
+        contenders = Counter(pos for options in matches.values() for pos in options)
+        priority = set()
+        for key, hint in current:
             del self.hints[key]
             local = set()
-            for hit in hits:
-                if any(abs(x + box["width"] / 2 - hit.x) <= 8 and abs(y + box["height"] / 2 - hit.y) <= 8
-                       for x, y in points):
-                    local.add((hit.x, hit.y))
-            matched.update(local)
+            points = [p for p in hint.points if owners[p] == key]
+            if not points:
+                continue
+            missing = []
+            ambiguous = 0
+            for point in points:
+                options = matches[point]
+                if not options:
+                    missing.append(point)
+                elif len(options) != 1 or contenders[options[0]] != 1:
+                    ambiguous += 1
+                else:
+                    local.add(options[0])
+                    if (now - hint.finished < HINT_TTL and point in hint.new_points
+                            and self._new_position(point)):
+                        priority.add(options[0])
+            # A verified layer can still be blank while Chrome paints it.
+            # Permit just one further comparison of the missing positions.
+            retry = bool(missing and not hint.compared)
             LOG.info("tile_comparison view=%s hits=%d matched=%d to_frame_ms=%d revision=%d "
-                     "detection_to_frame_ms=%d frame=%s projected=%s visible=%s matched_positions=%s",
-                     self.name, len(points), len(local), round(1000 * (snapshot.captured_monotonic - finished)),
-                     revision, round(1000 * (snapshot.captured_monotonic - detected)), snapshot.observed_at,
-                     _positions((x + box["width"] / 2, y + box["height"] / 2) for x, y in points),
-                     _positions((hit.x, hit.y) for hit in hits), _positions(sorted(local)))
-        return matched
+                     "detection_to_frame_ms=%d frame=%s projected=%s visible=%s matched_positions=%s "
+                     "version=%s detected_at=%s ambiguous=%d retry=%s priority_positions=%s",
+                     self.name, len(points), len(local), round(1000 * (snapshot.captured_monotonic - hint.finished)),
+                     hint.revision, round(1000 * (snapshot.captured_monotonic - hint.detected)), snapshot.observed_at,
+                     _positions(projected[p] for p in points), _positions(sorted(visible)), _positions(sorted(local)),
+                     version, hint.detected_at, ambiguous, retry, _positions(sorted(local & priority)))
+            if retry:
+                hint.points = tuple(missing)
+                hint.compared = True
+                self.hints[key] = hint
+        self.recent_frames.append(tuple((x - cx, y - cy) for x, y in visible))
+        return priority
 
     def report(self, now):
         if self.counts and now >= self.report_at:

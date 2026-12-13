@@ -31,9 +31,24 @@ class _Job:
     ready_at: float = 0.0
     hint: Location | None = None
     finished: bool = False
+    prepared_view: dict | None = None
+    attempted_view: dict | None = None
 
     def target(self):
         return {**self.event, "location": asdict(self.hint)} if self.hint is not None else self.event
+
+    def cooldown_record(self):
+        # A newer city frame may have arrived while zooming in from a sector.
+        # Use the latest freshness floor but keep the tightest attempted camera.
+        # This reduced record is only for suppression, never for delivery.
+        view = self.attempted_view or self.event
+        return {
+            "trfev": self.event["trfev"],
+            "observed_at": self.event["observed_at"],
+            "road_event_generation": self.event["road_event_generation"],
+            "map_observation": {"zoom": view["map_observation"]["zoom"]},
+            "overview_point": view["overview_point"],
+        }
 
 
 class SectorRefinement:
@@ -168,8 +183,9 @@ class SectorRefinement:
             # A newer, tighter view can justify retrying an exhausted target.
             # Do not let a one-pixel shift or an older layer reset the attempt budget.
             old, new = job.event["overview_point"], event["overview_point"]
-            closer = event["map_observation"]["zoom"] > job.event["map_observation"]["zoom"]
-            if job.attempts < MAX_DETAIL_ATTEMPTS or (not closer and distance_m(
+            zoom = event["map_observation"]["zoom"]
+            previous_zoom = job.event["map_observation"]["zoom"]
+            if job.attempts < MAX_DETAIL_ATTEMPTS or zoom < previous_zoom or (zoom == previous_zoom and distance_m(
                     (old["latitude"], old["longitude"]), (new["latitude"], new["longitude"])
             ) <= DETAIL_PROJECTION_MARGIN_M):
                 return False
@@ -210,12 +226,21 @@ class SectorRefinement:
                 self.discard(identifier)
             return False
 
+        # The stepper prepares its target before an action slot is available.
+        # A later city observation can update job.event without moving that target.
+        if self.stepper.target is None and job.hint is None:
+            job.prepared_view = job.event
+
         def begin_attempt():
             if (job.attempts >= MAX_DETAIL_ATTEMPTS or monotonic() >= job.expires
                     or (stop_event is not None and stop_event.is_set())
                     or (self.first_delivery_pending is not None and self.first_delivery_pending(identifier) is not True)):
                 return False
             job.attempts += 1
+            if job.hint is None and job.prepared_view is not None:
+                if (job.attempted_view is None or job.prepared_view["map_observation"]["zoom"]
+                        >= job.attempted_view["map_observation"]["zoom"]):
+                    job.attempted_view = job.prepared_view
             self.navigation_ready_at = None
             LOG.info("sector_refinement_action_slot trfev=%s attempt=%d queued_s=%.2f",
                      identifier, job.attempts, monotonic() - job.queued_at)
@@ -256,8 +281,11 @@ class SectorRefinement:
         if job.finished and result.reason == "timeout:selected_marker_unverified":
             # Keep only a suppression record. A new attempt still requires a fresh observation.
             job.expires = monotonic() + ROAD_EVENT_MAX_AGE.total_seconds()
+            job.event = job.cooldown_record()
+            job.attempted_view = job.prepared_view = None
             if self.state is not None:
                 self.state.save_refinement_cooldown(job.event, ROAD_EVENT_MAX_AGE.total_seconds())
-            LOG.info("sector_refinement_exhausted trfev=%s retry_after_s=%d", identifier, ROAD_EVENT_MAX_AGE.total_seconds())
+            LOG.info("sector_refinement_exhausted trfev=%s retry_after_s=%d attempted_zoom=%s",
+                     identifier, ROAD_EVENT_MAX_AGE.total_seconds(), job.event["map_observation"]["zoom"])
         job.ready_at = monotonic() + ROAD_EVENT_REFRESH_SECONDS
         return False

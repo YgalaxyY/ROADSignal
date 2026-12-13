@@ -106,6 +106,37 @@ class CityDetailJobs:
             self._offer_sector_frames()
         return adapter.last_action != before
 
+    def _service_aged_sector(self, now, first_read_waiting):
+        source = self.source
+        if (self.sector is None or source.overview_refresh_generation is None
+                or source.incomplete_recheck_at is not None or source.stale_generation is not None
+                or source.tile_priority_pending()):
+            return False
+        page = source.controller.page
+        if page is None or page.is_closed():
+            return False
+        # A reader waiting for a click or a balloon owns just that page.
+        # Do not let a queued repeat reserve a clean page indefinitely.
+        reader = self.reader
+        if reader.clean_page and not reader.unread and now >= self.sector_priority_until:
+            reader.release_repeat()
+        if reader.busy and reader.phase in ("read", "closing"):
+            return False
+        excluded = reader.frame.page if reader.busy else None
+        adapter = source.controller.adapter
+        try:
+            adapter.check_access(page)
+            serviced = self.sector.service_due(
+                now, except_page=excluded, first_read=first_read_waiting or reader.unread,
+                stop_event=self.stop_event)
+        except PlaywrightError as error:
+            adapter.check_halted()
+            LOG.warning("sector_deadline_deferred reason=%s", type(error).__name__)
+            return False
+        if serviced:
+            self.last_sector_refresh_slot_at = source.last_maintenance_city_slot = adapter.last_action
+        return serviced
+
     def service_before_capture(self, *, first_read_waiting=False, known_startup=False):
         source = self.source
         sector = self.sector
@@ -118,6 +149,9 @@ class CityDetailJobs:
         # city reload or a second/third boundary attempt. Alternate on contention.
         interval = source.profile.min_interval_ms / 1000
         city_had_turn = source.last_city_attempt > self.last_sector_attempt
+        if (source.tile_priority_pending("city") or
+                (first_read_waiting and not known_startup and source.fresh_city_read(now))):
+            return
         first_sector = (self.reader is not None and self.reader.unread
                         and (city_had_turn or (not first_read_waiting and now - self.last_sector_attempt >= 2 * interval)))
         # A parked sector card hides part of that camera and locks the shared reader.
@@ -135,6 +169,10 @@ class CityDetailJobs:
                 adapter.check_halted()
                 LOG.warning("sector_pre_capture_deferred reason=%s", type(error).__name__)
                 return
+        # A complete city read is not a prerequisite for servicing an
+        # overdue window. The adapter still owns the common action interval.
+        if self._service_aged_sector(now, first_read_waiting):
+            return
         if sector is not None and self.reader.clean_page and not self.reader.unread:
             self._offer_sector_frames()
         sector_free = sector is not None and not self.reader.busy
@@ -483,7 +521,7 @@ class CityDetailJobs:
                     self._offer_sector_frames()
                     if full and not frame.hits and not source.candidates:
                         self.save_reference(frame)
-            elif not source.controller.adapter.action_ready(monotonic()):
+            elif self.reader.phase != "read":
                 # Other views can still record arrivals during a card's click cooldown.
                 # Don't discard the verified neighbourhood for a pending click
                 # when the rest of that district reaches its retry deadline.

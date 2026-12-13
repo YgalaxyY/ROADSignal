@@ -71,6 +71,10 @@ class SectorCardReader:
         self.pending.clear()
         self.outside.clear()
 
+    def release_repeat(self):
+        if self.clean_page and not self.unread:
+            self._release()
+
     def observe(self, frame):
         """Track first pixels per fixed camera even while another view is reading a card."""
         camera = frame.snapshot.camera
@@ -107,12 +111,12 @@ class SectorCardReader:
             if not same or saved.version != frame.batch[0]:
                 # Closing a balloon changes pixels around the icon. Keep only the
                 # click deadline at an uninterrupted, isolated pixel position.
-                # On a new layer keep only ordering for a strict match. Never
+                # On a new layer keep the cooldown only for a strict match. Never
                 # transfer a card ID or first-seen time to the new observation.
                 keep_deadline = (saved is not None and saved.checked
                                  and not saved.fingerprint[3] and not fingerprint[3]
                                  and saved.fingerprint[:2] == fingerprint[:2]
-                                 and saved.version == frame.batch[0])
+                                 and (saved.version == frame.batch[0] or same))
                 saved = _Sighting(fingerprint, frame.batch[0], frame.snapshot.observed_at,
                                   checked=keep_deadline,
                                   attempted_at=saved.attempted_at if same or keep_deadline else -math.inf)

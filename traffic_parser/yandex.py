@@ -1871,6 +1871,14 @@ class YandexMapsSource:
     def first_city_read_waiting(self):
         return any(pos not in self.overview_attempt_times for pos in self.unread_overview_positions)
 
+    def fresh_city_read(self, now):
+        # Cover the next shared action even if the PNG arrived just after
+        # the previous action. Do not extend the deadline on every screenshot.
+        grace = (self.profile.min_interval_ms + 2 * self.profile.frame_interval_ms) / 1000
+        return any(pos not in self.overview_attempt_times and now - pending[1] < grace
+                   for pos, pending in self.overview_pending_order.items()
+                   if pos in self.unread_overview_positions)
+
     def reserved_overview_position(self, now):
         if self.overview_refresh_reservation is None:
             return None
@@ -1934,7 +1942,7 @@ class YandexMapsSource:
     def first_delivery_navigation_priority(self, now):
         if (self.first_delivery_before_city is None or self.road_event_batch is None
                 or self.controller.reload_required or self.incomplete_recheck_at is not None
-                or self.stale_generation is not None):
+                or self.stale_generation is not None or self.fresh_city_read(now)):
             return None
         deadline = self.overview_recheck_at()
         # A first delivery may use a healthy city turn only if the next turn can still refresh the layer.
@@ -2431,7 +2439,8 @@ class YandexMapsSource:
         partial = self.overview_card_box is not None
         tile_hits = set()
         if self.tile_detection is not None and self.road_event_batch and not partial:
-            tile_hits = self.tile_detection.views["city"].match(self.snapshot, hits)
+            tile_hits = self.tile_detection.views["city"].match(
+                self.snapshot, hits, version=self.road_event_layer["version"], revisions=self.road_event_batch[1])
         if paced:
             self.overview_pending_order = {
                 pos: item for pos, item in self.overview_pending_order.items()
