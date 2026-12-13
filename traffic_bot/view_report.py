@@ -30,7 +30,7 @@ def seconds(values):
 
 
 def by_view(counts):
-    labels = {**VIEWS, "tie": "одновременно"}
+    labels = {**VIEWS, "detail": "крупный план", "tie": "одновременно"}
     return ", ".join(f"{labels.get(name, 'неизвестно')} {count}" for name, count in counts.most_common()) or "—"
 
 
@@ -94,7 +94,14 @@ def id_views(event, first, end):
         if decoded and seen <= decoded < end:
             reads[signal["view"]] = min(reads.get(signal["view"], decoded), decoded)
         return signal["view"], seen, reads
-    return min(((ts, name) for name, ts in reads.items() if ts <= first), default=(None, None))[1], None, reads
+    # A close-up can discover a neighbouring incident. Attribute its first ID
+    # without counting a temporary photo window as a permanent comparison view.
+    origins = [(ts, name) for name, ts in reads.items() if ts <= first]
+    detail = (event.get("first_by_view") or {}).get("detail") or {}
+    confirmed = parse_time(detail.get("confirmed_at"))
+    if confirmed and confirmed <= first and confirmed < end:
+        origins.append((confirmed, "detail"))
+    return min(origins, default=(None, None))[1], None, reads
 
 
 def delivery_lines(db, events, end):

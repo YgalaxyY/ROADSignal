@@ -63,6 +63,18 @@ class ViewReportTests(unittest.TestCase):
         self.assertIn("в срок 1 · опоздали 0", text)
         self.assertIn("в срок 0 · опоздали 0 · неопределённо 1", text)
 
+    def test_neighbour_from_detail_is_separate_from_fixed_views(self):
+        event = {"first_by_view": {
+            "detail": {"confirmed_at": "2026-12-13T20:59:08+00:00"},
+            "city": {"confirmed_at": "2026-12-13T20:59:19+00:00"},
+            "south": {"confirmed_at": "2026-12-13T20:59:15+00:00"},
+        }}
+        with closing(sqlite3.connect(self.path.with_name("traffic-live-parser.db"))) as db, db:
+            db.execute("UPDATE parser_events SET payload = ? WHERE trfev = 'test'", (json.dumps(event),))
+        text = report(self.path, self.start, self.end)
+        self.assertIn("Вид при первом учёте ID · крупный план 1", text)
+        self.assertIn("раньше подтвердили тот же ID 1 из 1 раз · n=1 · медиана 4.00 с", text)
+
     def test_layer_versions_compare_within_session_across_rotated_files(self):
         path = self.path.with_suffix(".log")
         launch = "2026-12-13 23:59:00,000 vector_monitor_enabled views=city,center,west,east,north,south\n"
