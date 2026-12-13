@@ -107,12 +107,12 @@ class SectorCardReader:
             if not same or saved.version != frame.batch[0]:
                 # Closing a balloon changes pixels around the icon. Keep only the
                 # click deadline at an uninterrupted, isolated pixel position.
-                # A different layer also needs the strict pixel match. Never
+                # On a new layer keep only ordering for a strict match. Never
                 # transfer a card ID or first-seen time to the new observation.
                 keep_deadline = (saved is not None and saved.checked
                                  and not saved.fingerprint[3] and not fingerprint[3]
                                  and saved.fingerprint[:2] == fingerprint[:2]
-                                 and (same or saved.version == frame.batch[0]))
+                                 and saved.version == frame.batch[0])
                 saved = _Sighting(fingerprint, frame.batch[0], frame.snapshot.observed_at,
                                   checked=keep_deadline,
                                   attempted_at=saved.attempted_at if same or keep_deadline else -math.inf)

@@ -1475,6 +1475,8 @@ class YandexMapsSource:
                      "marker_css": {"x": hit.x, "y": hit.y}, "center": snapshot.camera["center"],
                      "zoom": camera.zoom, "capture_box_css": box, "detail_only": True, "sector": name,
                  }}
+        if frame.local_tiles is not None:
+            reply["map_observation"]["local_tile_count"] = len(frame.local_tiles)
         observation = {"observed_at": snapshot.observed_at, "area_id": city_area,
                        "origin": "live", "data_freshness": snapshot.data_freshness,
                        "road_event_generation": datetime.strptime(frame.batch[0], "%Y.%m.%d.%H.%M.%S")

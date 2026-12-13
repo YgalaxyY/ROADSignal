@@ -452,8 +452,14 @@ class CityDetailJobs:
                         self.save_reference(frame)
             elif not source.controller.adapter.action_ready(monotonic()):
                 # Other views can still record arrivals during a card's click cooldown.
+                # Don't discard the verified neighbourhood for a pending click
+                # when the rest of that district reaches its retry deadline.
+                queued = self.reader.frame
+                slot = (source.profile.min_interval_ms + source.profile.frame_interval_ms) / 1000
+                revisit = self.reader.clean_page and (
+                    queued.local_tiles is None or monotonic() - queued.snapshot.captured_monotonic >= slot)
                 frame = self.sector.tick(allow_action=False, allow_frame=True, stop_event=self.stop_event,
-                                         except_page=None if self.reader.clean_page else self.reader.frame.page)
+                                         except_page=None if revisit else self.reader.frame.page)
                 if frame is not None:
                     self.reader.observe(frame)
                     self._offer_sector_frames()

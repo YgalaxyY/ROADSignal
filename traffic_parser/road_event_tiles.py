@@ -169,6 +169,11 @@ class RoadEventTiles:
     def request_failed(self, request: Request) -> None:
         self._finish(request, completed=False)
 
+    def completed_tiles(self, required: frozenset[RoadEventTile]) -> frozenset[RoadEventTile]:
+        """Only candidate keys. inspect() must still verify a single version and revision."""
+        return frozenset(key for key in required
+                         if (transfer := self._tiles.get(key)) is not None and transfer.state == "complete")
+
     def inspect(self, required: frozenset[RoadEventTile]) -> RoadEventCoverage:
         """Report transport completion. Tile content freshness is a separate question."""
         transfers = [self._tiles[key] for key in sorted(required) if key in self._tiles]

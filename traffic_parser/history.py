@@ -441,6 +441,8 @@ class ParserState(SQLiteState):
                 first_by_view[name] = {"frame_at": event["observed_at"],
                                        "candidate_at": event.get("first_candidate_at"),
                                        "confirmed_at": event.get("confirmed_at") or now}
+                if view.get("local_tile_count"):
+                    first_by_view[name]["local_tile_count"] = view["local_tile_count"]
             event["first_by_view"] = first_by_view
         self.absent.pop(identifier, None)
         event.update(first_seen_at=first, last_seen_at=now, processed_at=now)

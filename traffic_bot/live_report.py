@@ -157,6 +157,8 @@ def view_lines(event, day):
         checked = parse_time(reading.get("confirmed_at"))
         kind = "первый кадр с отметкой" if candidate else "кадр чтения"
         line = f"  {label} · {kind} {format_time(frame, day)} · подтверждение ID {format_time(checked, day)}"
+        if reading.get("local_tile_count"):
+            line += " · при чтении проверена окрестность метки, сектор неполный"
         if checked and frame and checked >= frame:
             line += f" · до подтверждения {(checked - frame).total_seconds():.2f} с"
         if name not in ("city", "detail") and candidate and city:

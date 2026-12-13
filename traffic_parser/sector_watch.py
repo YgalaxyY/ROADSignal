@@ -12,14 +12,14 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from experiments.traffic_canvas.core import SourceHalted
-from experiments.traffic_canvas.coverage import project, unproject
+from experiments.traffic_canvas.coverage import Bounds, project, unproject
 from experiments.traffic_canvas.probe import decode_image, trfev_from_url
 
 from .browser import ViewSnapshot
-from .detail_preview import BackgroundMapPage, matches_css_box, matches_dpr
+from .detail_preview import ANCHOR_MATCH_CSS, BackgroundMapPage, matches_css_box, matches_dpr
 from .live_profile import REGIONAL_MAP_HOST, is_krasnodar_traffic_page
 from .overview_archive import CityOverviewArchive
-from .road_event_tiles import tiles_covering
+from .road_event_tiles import RoadEventTile, tiles_covering
 from .sector_plan import LOCAL_VIEWPORT, SIDEBAR_WIDTH_CSS
 from .yandex import (GRID_EDGE_X_CSS, GRID_EDGE_Y_CSS, ROAD_EVENT_INCOMPLETE_GRACE_SECONDS, ROAD_EVENT_MAX_AGE,
                      ROAD_EVENT_REFRESH_SECONDS, ROAD_EVENT_RENDER_SETTLE_SECONDS, SECTOR_ZOOMS,
@@ -65,6 +65,7 @@ class SectorFrame:
     batch: tuple
     hits: tuple
     detector: object
+    local_tiles: frozenset[RoadEventTile] | None = None
 
 
 class SectorWatch:
@@ -221,6 +222,15 @@ class SectorWatch:
                 self.partial_since = self.partial_since or now
                 if now - self.partial_since >= ROAD_EVENT_INCOMPLETE_GRACE_SECONDS:
                     self._retry(reason, waited=now - self.navigated_at)
+                elif self.name in ("west", "east"):
+                    # Preserve the normal retry deadline. During the grace
+                    # period use only fully loaded neighbourhoods for new IDs.
+                    tracker = getattr(self.adapter, f"{self.slot}_road_event_tiles")
+                    local = tracker.completed_tiles(self.required)
+                    if local:
+                        batch, generation, _ = self._batch(local)
+                        if batch is not None:
+                            return self._capture(geometry, batch, generation, stop_event, local_tiles=local)
             elif now - self.unavailable_since >= READY_SECONDS:
                 self._retry(reason)
             return None
@@ -325,8 +335,9 @@ class SectorWatch:
         self.window_issue = None
         return geometry
 
-    def _batch(self):
-        coverage = getattr(self.adapter, f"{self.slot}_road_event_tiles").inspect(self.required)
+    def _batch(self, local_tiles=None):
+        required = self.required if local_tiles is None else local_tiles
+        coverage = getattr(self.adapter, f"{self.slot}_road_event_tiles").inspect(required)
         if (coverage.state != "complete" or coverage.version is None or coverage.revision is None
                 or coverage.finished_at is None):
             return None, None, coverage.state
@@ -338,14 +349,25 @@ class SectorWatch:
             return None, generation, "stale_version"
         return (coverage.version, coverage.revision), generation, None
 
-    def _capture(self, geometry, batch, generation, stop_event):
+    def _local_coverage(self, hit, origin_x, origin_y, local_tiles):
+        # Cover the full click verification clip, including nearby markers,
+        # plus a projection margin. Never infer absence from a partial sector.
+        radius = DETECTION_PAD_CSS + 2 * ANCHOR_MATCH_CSS + max(hit.width or 18, hit.height or 18)
+        x, y = origin_x + hit.x, origin_y + hit.y
+        nw = unproject((x - radius) / self.scale, (y - radius) / self.scale)
+        se = unproject((x + radius) / self.scale, (y + radius) / self.scale)
+        bounds = Bounds(nw["longitude"], se["latitude"], se["longitude"], nw["latitude"])
+        needed = tiles_covering(bounds, int(self.profile.camera.zoom))
+        return bool(needed) and needed <= local_tiles
+
+    def _capture(self, geometry, batch, generation, stop_event, *, local_tiles=None):
         page, region = self.background.page, self.background.region
         if trfev_from_url(page.url):
             return None
         captured_at = monotonic()
         observed_at = datetime.now(timezone.utc).isoformat()
         png = page.screenshot(clip=geometry["box"], scale="css", timeout=1200 if self.scale < 1 else IO_BUDGET_MS)
-        if self._geometry() != geometry or self._batch()[0] != batch or trfev_from_url(page.url):
+        if self._geometry() != geometry or self._batch(local_tiles)[0] != batch or trfev_from_url(page.url):
             return None
         if stop_event is not None and stop_event.is_set():
             return None
@@ -362,6 +384,8 @@ class SectorWatch:
         hits = tuple(replace(hit, x=hit.x + left, y=hit.y + top) for hit in self.detector(image[top:bottom, left:right])
                      if self.profile.overview.contains(unproject((origin_x + hit.x + left) / self.scale,
                                                                  (origin_y + hit.y + top) / self.scale)))
+        if local_tiles is not None:
+            hits = tuple(hit for hit in hits if self._local_coverage(hit, origin_x, origin_y, local_tiles))
         self.adapter.check_halted()
         if stop_event is not None and stop_event.is_set():
             return None
@@ -373,6 +397,16 @@ class SectorWatch:
                  "sector_bounds": asdict(self.profile.overview), "sector_name": self.name}
         snapshot = ViewSnapshot(True, state, camera, png, observed_at=observed_at, source_state="ready",
                                 application_ready=True, data_freshness="confirmed", captured_monotonic=captured_at)
+        if local_tiles is not None:
+            # No full-frame counter, refresh signal, comparison archive or
+            # reference image for these observations. Only a public card can
+            # confirm the identity of a detected icon.
+            LOG.info("sector_%s_local_scan frame=%s version=%s tiles=%d/%d candidates=%d positions=%s",
+                     self.name, observed_at, batch[0], len(local_tiles), len(self.required), len(hits),
+                     ",".join(f"{h.x}:{h.y}" for h in hits) or "-")
+            if not hits:
+                return None
+            return SectorFrame(page, region, snapshot, batch, hits, self.detector, local_tiles)
         self.source.note_sector_generation(generation, self.name)
         if self.archive:
             layer = {"state": "complete", "version": batch[0], "transport_revision": max(batch[1]),
@@ -406,7 +440,8 @@ class SectorWatch:
         try:
             geometry = self._geometry()
             return (geometry is not None and geometry["box"] == frame.snapshot.camera["capture_box_css"]
-                    and geometry["flat"] == frame.snapshot.camera["flat"] and self._batch()[0] == frame.batch)
+                    and geometry["flat"] == frame.snapshot.camera["flat"]
+                    and self._batch(frame.local_tiles)[0] == frame.batch)
         except (PlaywrightError, ValueError):
             self.adapter.check_halted()
             return False
