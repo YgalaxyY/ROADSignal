@@ -176,6 +176,7 @@ class RoadEventTiles:
         self.ready_images: OrderedDict[RoadEventTile, _TileTransfer] = OrderedDict()
         # A vector response never counts towards PNG coverage or removals.
         self.watch_vectors = False
+        self.detail_vectors: frozenset[RoadEventTile] = frozenset()
         self._vectors = {}
         self._vector_requests: dict[Request, _VectorTransfer] = {}
         self.ready_vectors = OrderedDict()
@@ -199,9 +200,10 @@ class RoadEventTiles:
             self._pending.pop(transfer.request, None)
 
     def request_started(self, request: Request) -> None:
-        if self.watch_vectors and request.resource_type in ("fetch", "xhr"):
+        if (self.watch_vectors or self.detail_vectors) and request.resource_type in ("fetch", "xhr"):
             tile = _tile_request(request, vector=True)
-            if tile and tile[0] in self.watch_images and tile[1]:
+            if tile and tile[1] and (tile[0] in self.detail_vectors or
+                                     (self.watch_vectors and tile[0] in self.watch_images)):
                 key, version = tile
                 queued = self.ready_vectors.pop(key, None)
                 pending = self._vector_requests.pop(self._vectors.get(key), None)

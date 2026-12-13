@@ -312,16 +312,16 @@ class SectorRefinement:
             return False
         location = result.location
         if result.state == "done" and location is not None:
-            if location.method == "map_center":
-                # The actual selected icon is within the normal centering tolerance. Publish before closing the page.
+            if location.method in ("map_center", "map_detail_vector"):
+                # Require a centered icon or the same ID confirmed in the detail layer and public card.
                 try:
                     accepted = (monotonic() < job.expires and (stop_event is None or not stop_event.is_set())
                                 and on_location(job.event, location))
                 except Exception:
                     self._release()
                     raise
-                LOG.info("sector_refinement_centered trfev=%s accuracy_m=%.1f accepted=%s",
-                         identifier, location.accuracy_m, bool(accepted))
+                LOG.info("sector_refinement_verified trfev=%s method=%s accuracy_m=%.1f accepted=%s",
+                         identifier, location.method, location.accuracy_m, bool(accepted))
                 if accepted or self.stepper.target.camera.zoom >= 17 or job.attempts >= job.attempt_limit:
                     self._finish(job, "accepted" if accepted else "center_rejected",
                                  resolved=bool(accepted), terminal=True)

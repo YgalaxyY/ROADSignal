@@ -83,16 +83,27 @@ def layer_lines(path, start, end):
     return lines
 
 
+def _signals(event, first, end):
+    samples = []
+    for key in ("initial_vector_signal", "vector_signal"):
+        signal = event.get(key) or {}
+        seen = parse_time(signal.get("received_at"))
+        if seen and seen <= first and seen < end and signal.get("view") in VIEWS:
+            samples.append((seen, signal))
+    return sorted(samples, key=lambda pair: pair[0])
+
+
 def id_views(event, first, end):
-    signal = event.get("vector_signal") or {}
-    seen = parse_time(signal.get("received_at"))
+    samples = _signals(event, first, end)
     reads = {name: stamp for name, row in (event.get("first_by_view") or {}).items()
              if name in VIEWS and (stamp := parse_time(row.get("confirmed_at"))) and stamp < end}
-    if seen and seen <= first and signal.get("view") in VIEWS:
+    for seen, signal in samples:
         # Compare actual ID decoding to card confirmations, not tile receipt or nearby pixels.
         decoded = parse_time(signal.get("decoded_at"))
         if decoded and seen <= decoded < end:
             reads[signal["view"]] = min(reads.get(signal["view"], decoded), decoded)
+    if samples:
+        seen, signal = samples[0]
         return signal["view"], seen, reads
     # A close-up can discover a neighbouring incident. Attribute its first ID
     # without counting a temporary photo window as a permanent comparison view.
@@ -107,7 +118,8 @@ def id_views(event, first, end):
 def timeline(key, event, first, row, end):
     """Keep local observations distinct from Telegram's whole-second publication time."""
     _, sent, message, edited, kind, queued, attempt, last_attempt = row
-    signal = event.get("vector_signal") or {}
+    samples = _signals(event, first, end)
+    signal = samples[0][1] if samples else {}
     timing = first_delivery_timing(event, parse_time(sent), parse_time(message))
     stamps = [("карточка", timing["card_minute"])]
     stamps.extend((label, signal.get(column)) for label, column in (
@@ -130,7 +142,8 @@ def timeline(key, event, first, row, end):
         pieces.append(label + " " + stamp.astimezone(KRASNODAR_TIME).strftime(pattern)[:12])
     if timing["card_delay_min_s"] is not None:
         pieces.append(f'от карточки {timing["card_delay_min_s"]}–{timing["card_delay_max_s"]} с')
-    return f"{report_event_id(key)} · {signal.get('timing_source') or 'без сетевых меток'} · " + " · ".join(pieces)
+    waiting = "ждали подтверждения точки · " if signal is event.get("initial_vector_signal") else ""
+    return f"{report_event_id(key)} · {waiting}{signal.get('timing_source') or 'без сетевых меток'} · " + " · ".join(pieces)
 
 
 def delivery_lines(db, events, end):

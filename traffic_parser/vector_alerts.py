@@ -183,6 +183,7 @@ class VectorAlerts:
         candidate = {**reply, **observation, "location": asdict(location), "source": source.name,
                      "confirmed": True, "observation_valid": True}
         if not self.accept(candidate):
+            self.state.remember_initial_vector(event.identifier, signal)
             LOG.info("vector_needs_card view=%s trfev=%s", view.name, event.identifier)
             return
         adapter = source.controller.adapter

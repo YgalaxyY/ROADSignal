@@ -55,6 +55,15 @@ class BoundaryBudgetTests(unittest.TestCase):
     def budget(self):
         return self.state.refinement_budget("boundary")
 
+    def test_detail_vector_still_requires_geographic_acceptance(self):
+        self.assertTrue(self.queue.offer(self.event()))
+        match = Location(None, Coordinates(45.1, 38.98), "map_detail_vector", "approximate", 100)
+        self.assertFalse(self.navigate(DetailStep("done", location=match)))
+        self.accept.assert_called_once_with(self.event(), match)
+        self.accept.return_value = True
+        self.assertTrue(self.navigate(DetailStep("done", location=match), zoom=17))
+        self.assertEqual(self.budget().status, "resolved")
+
     def test_global_limit_survives_crash_restart_and_alternating_views(self):
         self.assertTrue(self.queue.offer(self.event()))
         self.navigate(DetailStep("waiting", reason="navigation_commit"))

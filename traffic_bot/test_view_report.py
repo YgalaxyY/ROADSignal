@@ -60,6 +60,20 @@ class ViewReportTests(unittest.TestCase):
         self.assertIn("2/3 · без записи 1", text)
         self.assertEqual(self.path.read_bytes(), before)
 
+    def test_report_tracks_first_boundary_signal_without_moving_registration(self):
+        with closing(sqlite3.connect(self.path.with_name("traffic-live-parser.db"))) as db, db:
+            event = json.loads(db.execute("SELECT payload FROM parser_events WHERE trfev = 'test'").fetchone()[0])
+            event["initial_vector_signal"] = {"view": "south", "timing_source": "browser",
+                                              "received_at": "2026-12-13T20:59:01+00:00",
+                                              "decoded_at": "2026-12-13T20:59:02+00:00"}
+            db.execute("UPDATE parser_events SET payload = ? WHERE trfev = 'test'", (json.dumps(event),))
+        text = report(self.path, self.start, self.end)
+        self.assertIn("Вид при первом учёте ID · юг 1", text)
+        self.assertIn("ждали подтверждения точки", text)
+        self.assertIn("обработчик 23:59:01.000", text)
+        self.assertIn("учёт ID 23:59:09.000", text)
+        self.assertIn("Вектор → первый ответ API за текст · n=1 · медиана 9.00 с", text)
+
     def test_missing_receipt_is_not_success_for_everyone(self):
         text = report(self.path, self.start, local_time("2026-12-14 00:00:20"))
         self.assertIn("с квитанцией 1/2", text)

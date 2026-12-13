@@ -2,9 +2,10 @@
 
 import json
 import math
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from time import time
+from time import monotonic, time
 from urllib.parse import urlsplit
 
 from experiments.traffic_canvas.core import MAX_MAP_PREVIEW_BYTES
@@ -20,6 +21,8 @@ MAX_DETAIL_ATTEMPTS = 3
 MAX_REFINEMENT_ATTEMPTS = MAX_DETAIL_ATTEMPTS + 2
 DETAIL_PREVIEW_RETRY_SECONDS = 60
 MAX_ABSENCE_OBSERVATION_GAP = timedelta(minutes=10)
+PENDING_SIGNAL_SECONDS = 15 * 60
+MAX_PENDING_SIGNALS = 512
 
 
 @dataclass(frozen=True)
@@ -47,7 +50,7 @@ def vector_received_at(signal):
 
 def location_is_more_precise(previous, refined):
     overview = "map_overview_projection"
-    map_estimates = ("map_center", "map_detail_projection", "public_card_footprint", overview)
+    map_estimates = ("map_center", "map_detail_projection", "map_detail_vector", "public_card_footprint", overview)
     old_method, new_method = previous.get("method"), refined.get("method")
     if old_method == overview and new_method == "card_description":
         return True
@@ -85,6 +88,7 @@ class ParserState(SQLiteState):
         super().__init__(database)
         self.timings = timings
         self.absent = {}
+        self._pending_signals = OrderedDict()
         self.last_complete_observation = None
         with database:
             database.execute("BEGIN IMMEDIATE")
@@ -493,6 +497,26 @@ class ParserState(SQLiteState):
     def acknowledge(self, identifier):
         return self.timings.measure("sqlite", super().acknowledge, identifier)
 
+    def _expire_signals(self, now):
+        while self._pending_signals and next(iter(self._pending_signals.values()))[0] <= now:
+            self._pending_signals.popitem(last=False)
+
+    def remember_initial_vector(self, identifier, signal):
+        """A rejected point is only a potential timing sample, never an observation."""
+        now = monotonic()
+        self._expire_signals(now)
+        received = vector_received_at(signal)
+        if not received:
+            return
+        prior = self._pending_signals.get(identifier)
+        if prior and vector_received_at(prior[1]) <= received:
+            return
+        # Preserve the original deadline and FIFO order on repeated sightings.
+        deadline = prior[0] if prior else now + PENDING_SIGNAL_SECONDS
+        self._pending_signals[identifier] = (deadline, dict(signal))
+        if len(self._pending_signals) > MAX_PENDING_SIGNALS:
+            self._pending_signals.popitem(last=False)
+
     def record_observation(self, event):
         identifier = event["trfev"]
         row = self.database.execute("""
@@ -548,6 +572,15 @@ class ParserState(SQLiteState):
             else:
                 event.pop("confirmed_at")
         latest = previous | event
+        # Only annotate the stored payload after a matching, valid confirmation.
+        # Never pass this timing to the baseline, delivery or preview gates.
+        if (self._pending_signals and event.get("confirmed") is True
+                and event.get("observation_valid") is True and event.get("origin") == "live"
+                and event.get("source") == "yandex_live"):
+            self._expire_signals(monotonic())
+            sample = self._pending_signals.get(identifier)
+            if sample and not previous.get("initial_vector_signal"):
+                latest["initial_vector_signal"] = sample[1]
         old_view = previous.get("map_observation") or {}
         if row and (view.get("sector") or old_view.get("sector")):
             old_frame, new_frame = previous.get("observed_at"), event.get("observed_at")
@@ -593,6 +626,8 @@ class ParserState(SQLiteState):
                 first_seen_at = excluded.first_seen_at, last_seen_at = excluded.last_seen_at,
                 observations = excluded.observations, status = excluded.status, removed_at = NULL
         """, (identifier, json.dumps(latest, ensure_ascii=False), first, now, count))
+        if latest.get("initial_vector_signal"):
+            self._pending_signals.pop(identifier, None)
         if confirmed_from_overview:
             event["_confirmed_from_overview"] = True
 

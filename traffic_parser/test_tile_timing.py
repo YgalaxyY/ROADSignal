@@ -1,4 +1,4 @@
-"""Replay local browser callbacks. No map, database or Telegram connection."""
+"""Replay local browser callbacks with a temporary in-memory database."""
 
 import time
 import unittest
@@ -10,14 +10,55 @@ from unittest.mock import Mock, patch
 import cv2 as cv
 import numpy as np
 
-from .live_profile import LiveProfile
+from experiments.traffic_canvas.state import event_store
+from experiments.traffic_canvas.probe import Location
+
+from .detail_preview import DetailPreviewStepper, _required_tiles
+from .history import ParserState
+from .live_profile import Camera, LiveProfile
 from .road_event_tiles import ROAD_EVENT_TILE_HOST, RoadEventTile, RoadEventTiles, TileTiming
 from .road_event_vector import VectorAccident
 from .tile_detection import PAD, SIDE, _Camera
-from .vector_alerts import VectorAlerts
+from .vector_alerts import VectorAlerts, tile_point
 
 
 class TileTimingTests(unittest.TestCase):
+    def test_selected_card_can_use_current_matching_close_up_only(self):
+        source = Mock()
+        stepper = DetailPreviewStepper(source, location_only=True)
+        tracker = self.tracker = RoadEventTiles()
+        stepper.adapter.detail_road_event_tiles = tracker
+        key = RoadEventTile(39870, 23620, 16)
+        hit = VectorAccident("selected", 128, 128, None)
+        point = tile_point(key, hit)
+        camera = Camera(point.latitude, point.longitude, 16)
+        geometry = dict(width=1200, height=800, anchorX=600, anchorY=400, card={"address": None})
+        tracker.detail_vectors = _required_tiles(geometry, camera)
+        self.assertIn(key, tracker.detail_vectors)
+        stepper.navigated_at = time.monotonic()
+        response = self.transfer(key)
+        stepper.adapter.detail_page = stepper.page = response.request.frame.page
+        stepper.target = SimpleNamespace(identifier="selected", location=Location(
+            None, point, "map_overview_projection", "approximate", 800))
+        stepper.layer_probe = ("complete", 1, 1, self.version)
+
+        def proof(*items, anchor=600):
+            stepper.decoded_detail.clear()
+            with patch("traffic_parser.detail_preview.decode_events", return_value=items):
+                return stepper._detail_vector(dict(geometry, anchorX=anchor), camera, time.monotonic() + 1)
+
+        result = proof(hit)
+        self.assertEqual(result[2].method, "map_detail_vector")
+        self.assertAlmostEqual(result[3], 0, places=1)
+        self.assertIsNone(proof(VectorAccident("neighbour", 128, 128, None)))
+        self.assertIsNone(proof(hit, hit))
+        self.assertIsNone(proof(hit, anchor=652))
+        stepper.layer_probe = ("complete", 1, 1, "other")
+        self.assertIsNone(proof(hit))
+        stepper.layer_probe = ("complete", 1, 1, self.version)
+        tracker.reset()
+        self.assertIsNone(proof(hit))
+
     def setUp(self):
         profile = LiveProfile.load(Path(__file__).with_name("yandex-live.krasnodar-z12.toml"))
         self.tracker = RoadEventTiles()
@@ -74,6 +115,44 @@ class TileTimingTests(unittest.TestCase):
                 "decode_started_at", "decoded_at")]
             self.assertEqual(stamps, sorted(stamps))
             self.assertEqual(signal["received_at"], call.args[2]["observed_at"])
+
+    def test_rejected_vector_is_telemetry_only_after_matching_valid_card(self):
+        state = ParserState(self.enterContext(event_store(":memory:")), None, "yandex_live")
+        self.alerts.state = state
+        self.alerts.accept = lambda _: False
+        self.transfer(self.key)
+        with patch("traffic_parser.vector_alerts.decode_events", return_value=[VectorAccident("id", 128, 128, None)]):
+            self.alerts.receive(self.view)
+            self.alerts.flush()
+        self.processor.record_detail_card.assert_not_called()
+        self.assertFalse(state.has_seen("id"))
+        self.assertIsNone(state.active_event("id"))
+        event = dict(trfev="other", origin="live", source="yandex_live", confirmed=True,
+                     observation_valid=True, card={}, location=None)
+        state.record_observation(dict(event))
+        self.assertNotIn("initial_vector_signal", state.active_event("other"))
+        event["trfev"] = "id"
+        state.record_observation(event)
+        self.assertNotIn("initial_vector_signal", event)
+        stored = state.active_event("id")
+        self.assertNotIn("vector_signal", stored)
+        self.assertEqual(stored["initial_vector_signal"]["view"], "city")
+        self.assertLessEqual(stored["initial_vector_signal"]["received_at"], stored["first_seen_at"])
+        state.record_observation(dict(event))
+        self.assertEqual(state.active_event("id")["initial_vector_signal"], stored["initial_vector_signal"])
+
+    def test_pending_signal_buffer_is_bounded_and_expires_without_extending(self):
+        state = ParserState(self.enterContext(event_store(":memory:")), None, "yandex_live")
+        signal = {"received_at": "2026-12-13T20:59:07+00:00"}
+        with patch("traffic_parser.history.MAX_PENDING_SIGNALS", 1), patch(
+                "traffic_parser.history.monotonic", side_effect=[0, 1, 800, 902]):
+            state.remember_initial_vector("other", signal)
+            state.remember_initial_vector("id", signal)
+            self.assertEqual(list(state._pending_signals), ["id"])
+            state.remember_initial_vector("id", signal)
+            state.record_observation(dict(trfev="id", origin="live", source="yandex_live", confirmed=True,
+                                          observation_valid=True, card={}, location=None))
+        self.assertNotIn("initial_vector_signal", state.active_event("id"))
 
     def test_partial_or_incoherent_timing_uses_callbacks(self):
         start = (time.time() - 1) * 1000

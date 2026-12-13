@@ -21,6 +21,8 @@ from experiments.traffic_canvas.probe import ACCIDENT_TITLES, BALLOON, FIELD, Co
 from .geo import distance_m, verified_overview_location
 from .live_profile import REGIONAL_MAP_HOST, Camera, is_krasnodar_traffic_page
 from .road_event_tiles import tiles_covering
+from .road_event_vector import decode_events
+from .vector_alerts import tile_point
 from .yandex import (
     CENTER_TOLERANCE_CSS, DETAIL_PROJECTION_MARGIN_M, ROAD_EVENT_MAX_AGE, ROAD_EVENT_RENDER_SETTLE_SECONDS,
     camera_from_url, encode_map_preview, matches_camera,
@@ -139,11 +141,14 @@ def _required_tiles(geometry, camera):
     scale = 2 ** (camera.zoom - 15)
     anchor = unproject(x + (geometry["anchorX"] - width / 2) / scale,
                        y + (geometry["anchorY"] - height / 2) / scale)
-    latitude, longitude = anchor["latitude"], anchor["longitude"]
-    lat_margin = LOCAL_TILE_RADIUS_M / 110_000
+    return _nearby_tiles(anchor["latitude"], anchor["longitude"], round(camera.zoom), LOCAL_TILE_RADIUS_M)
+
+
+def _nearby_tiles(latitude, longitude, zoom, radius):
+    lat_margin = radius / 110_000
     lon_margin = lat_margin / math.cos(math.radians(latitude))
     return tiles_covering(Bounds(longitude - lon_margin, latitude - lat_margin,
-                                  longitude + lon_margin, latitude + lat_margin), round(camera.zoom))
+                                  longitude + lon_margin, latitude + lat_margin), zoom)
 
 
 def _same_card_details(target, current):
@@ -394,6 +399,7 @@ class DetailPreviewStepper(BackgroundMapPage):
         self.probe = {}
         self.layer_probe = None
         self.failed_tiles = None
+        self.decoded_detail = {}
         self.camera_shift = None
         self.actual_zoom = None
         self.attempt = None
@@ -444,6 +450,8 @@ class DetailPreviewStepper(BackgroundMapPage):
             self.photo = None
         if self.neighbor_reader is not None:
             self.neighbor_reader.reset()
+        if self.location_only and self.page is not None and self.adapter.detail_page is self.page:
+            self.adapter.detail_road_event_tiles.detail_vectors = frozenset()
         super().close()
         self.target = self.started_at = self.navigated_at = None
         self.generation_floor = None
@@ -546,6 +554,52 @@ class DetailPreviewStepper(BackgroundMapPage):
             return None
         return replace(location, address=geometry["card"]["address"] or location.address)
 
+    def _detail_vector(self, geometry, camera, deadline):
+        """Check the selected card against the typed point on the very same detail layer."""
+        tiles = self.adapter.detail_road_event_tiles
+        if (camera.zoom not in (16, 17) or self.adapter.detail_page is not self.page
+                or not self.layer_probe or not self.layer_probe[3]):
+            return None
+        matches = []
+        for key in _required_tiles(geometry, camera):
+            transfer = tiles.ready_vectors.get(key)
+            if not transfer or transfer[0] != self.layer_probe[3]:
+                continue
+            _, response, timing = transfer
+            request = response.request
+            if (timing.finished_monotonic < self.navigated_at or not tiles.vector_current(key, request)
+                    or request.frame.page is not self.page):
+                continue
+            if time.monotonic() >= deadline:
+                return None
+            cached = self.decoded_detail.get(key)
+            if cached is None or cached[0] is not request:
+                try:
+                    hits = tuple(item for item in decode_events(response.body()) if item.identifier == self.target.identifier)
+                except (PlaywrightError, ValueError):
+                    self.adapter.check_halted()
+                    hits = ()
+                self.adapter.check_halted()
+                self.decoded_detail[key] = (request, hits)
+            matches.extend((key, request, item) for item in self.decoded_detail[key][1])
+        if len(matches) != 1:
+            return None
+        key, request, item = matches[0]
+        point = tile_point(key, item)
+        x, y = project(camera.longitude, camera.latitude)
+        scale = 2 ** (camera.zoom - 15)
+        anchor = unproject(x + (geometry["anchorX"] - geometry["width"] / 2) / scale,
+                           y + (geometry["anchorY"] - geometry["height"] / 2) / scale)
+        offset = distance_m((point.latitude, point.longitude), (anchor["latitude"], anchor["longitude"]))
+        original = self.target.location
+        if (offset > LOCAL_TILE_RADIUS_M or distance_m(
+                (point.latitude, point.longitude), (original.coordinates.latitude, original.coordinates.longitude)
+        ) > max(DETAIL_PROJECTION_MARGIN_M, original.accuracy_m or 0)):
+            return None
+        location = Location(geometry["card"]["address"], point, "map_detail_vector",
+                            "approximate", DETAIL_PROJECTION_MARGIN_M)
+        return key, request, location, offset
+
     def _publish_location(self, location, on_location):
         if location is not None and location != self.confirmed_location and on_location is not None:
             if on_location(location):
@@ -635,6 +689,21 @@ class DetailPreviewStepper(BackgroundMapPage):
         projection = self._projection_matches(geometry)
         if self.location_only and not projection:
             return self._wait("projection_geometry")
+        if self.location_only:
+            proof = self._detail_vector(geometry, camera, deadline)
+            if proof is not None:
+                key, request, location, offset = proof
+                self.adapter.check_access(self.page)
+                if (time.monotonic() >= deadline
+                        or read_card_geometry(self.adapter, self.page, camera, target.identifier,
+                                              deadline, poll=False) != geometry
+                        or self._fresh_tiles(geometry, camera) != revision
+                        or not self.adapter.detail_road_event_tiles.vector_current(key, request)
+                        or (stop_event is not None and stop_event.is_set())):
+                    return self._wait("detail_vector_changed")
+                LOG.info("detail_vector_verified trfev=%s zoom=%g anchor_offset_m=%.1f version=%s",
+                         target.identifier, camera.zoom, offset, self.layer_probe[3])
+                return DetailStep("done", location=location)
         # The full photo already contains the marker crop. Capture it only
         # once, falling back to an address-only crop if a large shot stalls.
         location_probe = (self.location_only or (self.photo_timed_out and projection and target.coarse
@@ -803,6 +872,12 @@ class DetailPreviewStepper(BackgroundMapPage):
                         result = DetailStep("failed", reason="attempt_ineligible")
                     else:
                         self.attempt = token if type(token) is int else None
+                        if self.location_only:
+                            self.decoded_detail.clear()
+                            camera = self.target.camera
+                            radius = min(1000, (self.target.location.accuracy_m or 0) + LOCAL_TILE_RADIUS_M)
+                            self.adapter.detail_road_event_tiles.detail_vectors = _nearby_tiles(
+                                camera.latitude, camera.longitude, round(camera.zoom), max(radius, 2 * LOCAL_TILE_RADIUS_M))
                         self.navigated_at = time.monotonic()
                         self.last_wait = "navigation_commit"
                         LOG.info("background_marker_navigation trfev=%s attempt=%s zoom=%g separate_window=%s",
