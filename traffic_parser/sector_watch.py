@@ -301,7 +301,17 @@ class SectorWatch:
     def _refresh_reason(self, generation, now):
         clock = self.source.layer_clock
         if clock is not None:
-            if clock.catching_up(self.name, generation, now) is not None:
+            peer_at = clock.catching_up(self.name, generation, now)
+            if peer_at is not None:
+                # Five healthy tabs used to reload on the first new tile of
+                # another tab. Let the map's own update arrive first. Only
+                # defer a full navigation, never vector reads or screenshots.
+                if (self.adapter.independent_views and self.name in clock.views
+                        and not self.refresh_version and self.navigated_at is not None
+                        and (max(clock.samples) - generation).total_seconds() <= 60
+                        and now - peer_at < ROAD_EVENT_REFRESH_SECONDS
+                        and now - self.navigated_at < 3 * ROAD_EVENT_REFRESH_SECONDS):
+                    return None
                 return "newer_peer"
             if clock.painting(self.name, generation, now):
                 return None

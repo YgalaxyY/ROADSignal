@@ -4,6 +4,7 @@ import logging
 import sqlite3
 
 from .delivery import engineering_replay_available, event_place
+from .map_pause import pause_button, pause_summary
 from .ui import (
     EVENT_TITLES, OSM_DATA_CREDIT, PAGE_SIZE, SUBSCRIPTION, admin_menu, back, button,
     display_time, field, keyboard, paging, short_text, today_utc,
@@ -70,7 +71,7 @@ def last_success(store, cycle):
     return display_time(last, date=True)
 
 
-def system_view(view, store, mode, phase, cycle, *, owner_id, owner_only, note=None):
+def system_view(view, store, mode, phase, cycle, *, owner_id, owner_only, note=None, can_resume_map=False):
     sending = store.sending_enabled()
     sending_text = "Включена" if sending else "Приостановлена"
     if sending and not store.delivery_ready():
@@ -78,9 +79,10 @@ def system_view(view, store, mode, phase, cycle, *, owner_id, owner_only, note=N
     source = source_status(phase, cycle)
     restriction = store.live_restriction() if view in ("home", "status", "sources", "diagnostics") else None
     if restriction:
-        reason = field(restriction.get("reason"), 100) or "Ограничение источника"
-        since = display_time(restriction.get("observed_at"), date=True)
-        source = f"⏸ Пауза · {reason}" + (f" · {since}" if since else "")
+        source = pause_summary(restriction)
+        if phase == "starting":
+            source += "\n🟡 Жду полный свежий кадр города."
+    resume = bool(restriction and can_resume_map and phase == "failed")
     if view in ("home", "status", "stats", "diagnostics"):
         counts = store.counts(separate_unconfirmed=True)
         errors = f"Подтверждённых ошибок доставки · {counts.get('failed', 0)}"
@@ -118,7 +120,10 @@ def system_view(view, store, mode, phase, cycle, *, owner_id, owner_only, note=N
                 lines.extend((errors, no_receipt, "Подробности в разделе «Диагностика»."))
             if note:
                 lines.extend(("", note))
-            return "\n".join(lines), admin_menu(sending, pending=pending, owner_only=owner_only)
+            menu = admin_menu(sending, pending=pending, owner_only=owner_only)
+            if resume:
+                menu = keyboard([pause_button(restriction)], *menu.inline_keyboard)
+            return "\n".join(lines), menu
         lines.extend(("", f"Свежесть дорожных данных · {freshness(phase, cycle)}",
                       f"Доставлено всего · {counts.get('sent', 0)}",
                       errors, no_receipt))
@@ -167,6 +172,8 @@ def system_view(view, store, mode, phase, cycle, *, owner_id, owner_only, note=N
         if engineering_replay_available():
             rows.insert(0, [button("Инженерный Replay", "diagnostic_replay")])
         rows.insert(0, [button("🧪 Проверить доставку в моём чате", "diagnostic_test")])
+    if resume:
+        rows.insert(0, [pause_button(restriction)])
     if note:
         lines.extend(("", note))
     return "\n".join(lines), keyboard(*rows)

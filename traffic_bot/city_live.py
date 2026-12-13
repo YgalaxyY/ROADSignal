@@ -99,13 +99,16 @@ def run_worker(command, stop_file=STOP_FILE):
                 except subprocess.TimeoutExpired:
                     now = monotonic()
                     manual = manual or stop_file.exists()
-                    if watchdog.paused and not manual:
-                        # The bot can remain up indefinitely with the map suspended.
-                        deadline = None
-                        continue
+                    if not manual:
+                        if not watchdog.restart_requested:
+                            # A confirmed resume invalidates the old stall deadline.
+                            deadline = None
+                        if watchdog.paused:
+                            # The bot can remain up indefinitely with the map suspended.
+                            continue
                     if deadline is None and (manual or watchdog.stalled(now)):
                         deadline = now + GRACE_SECONDS
-                    if deadline is not None and now >= deadline and (manual or not watchdog.paused):
+                    if deadline is not None and now >= deadline and (manual or watchdog.restart_requested):
                         # Never start a replacement until wait() reaps this exact worker.
                         forced = terminate_worker_tree(worker) or forced
                         deadline = monotonic() + GRACE_SECONDS

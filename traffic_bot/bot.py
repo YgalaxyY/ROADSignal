@@ -17,6 +17,7 @@ from experiments.traffic_canvas.coverage import Bounds
 from traffic_parser.city_boundary import CityBoundary
 
 from .delivery import Delivery, engineering_replay_available, run_engineering_replay, send_notification
+from .map_pause import incident_id, recovery_prompt
 from .panel import (
     RECIPIENT_GROUPS, SYSTEM_VIEWS, add_recipient_view, confirm_add_view, history_view, recipient_view,
     recipients_view, source_can_read, source_is_ready, system_view,
@@ -112,6 +113,7 @@ class TelegramHandlers:
                                  require_complete_live_alerts=require_complete_live_alerts, live_boundary=live_boundary)
         self.live_configured = live_enabled and live_bounds is not None
         self.monitor_phase = "off"
+        self.request_map_resume = None
         self.latest_cycle = {}
 
     @property
@@ -228,7 +230,8 @@ class TelegramHandlers:
 
     def view(self, name, *, note=None):
         return system_view(name, self.store, self.mode, self.monitor_phase, self.latest_cycle, note=note,
-                           owner_id=self.admin_id, owner_only=self.owner_only)
+                           owner_id=self.admin_id, owner_only=self.owner_only,
+                           can_resume_map=self.request_map_resume is not None)
 
     def recipients_screen(self, group, page, *, note=None):
         return recipients_view(self.store, group, page, owner_id=self.admin_id, owner_only=self.owner_only, note=note)
@@ -239,6 +242,22 @@ class TelegramHandlers:
             action = "diagnostics"
         if action in SYSTEM_VIEWS and not args:
             await respond(*self.view(action))
+        elif action in ("map_help", "map_confirm") and not command:
+            record = self.store.live_restriction()
+            if record and self.request_map_resume and self.monitor_phase == "failed":
+                revision = incident_id(record)
+                if action == "map_help" and args == [revision]:
+                    prompt = PendingAction("map", revision=revision)
+                    if record.get("retry_not_before", 0) <= time.time():
+                        self.pending_action = prompt
+                    await respond(*recovery_prompt(record, prompt.token))
+                    return
+                if (action == "map_confirm" and pending and pending.action == "map"
+                        and args == [pending.token] and time.monotonic() < pending.expires
+                        and pending.revision == revision and self.request_map_resume(record)):
+                    await respond(*self.view("status", note="Подтверждение принято. Проверяю карту."))
+                    return
+            await respond(*self.view("home", note="Кнопка устарела или запуск уже выполняется."))
         elif action in ("recipients", "history"):
             try:
                 if action == "recipients":

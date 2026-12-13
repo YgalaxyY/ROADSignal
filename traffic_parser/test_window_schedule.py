@@ -89,6 +89,22 @@ class WindowTests(unittest.TestCase):
         self.source.overview_refresh_generation = datetime(2020, 1, 1, tzinfo=timezone.utc)
         self.assertFalse(self.schedule._active())
 
+    def test_healthy_view_can_catch_up_without_reloading_on_every_peer_tile(self):
+        clock = self.source.layer_clock
+        old = datetime(2026, 12, 13, 14, 0, tzinfo=timezone.utc)
+        new = old.replace(minute=1)
+        east = self.group.views["east"]
+        east.navigated_at = 55
+        clock.observe("east", old, 60, 90)
+        clock.observe("city", new, 100, 80)
+        east.latest_city_generation = new
+        self.assertIsNone(east._refresh_reason(old, 101))
+        self.assertEqual(east._refresh_reason(old, 130), "newer_peer")
+        clock.observe("east", new, 131, 111)
+        self.assertIsNone(east._refresh_reason(new, 132))
+        clock.observe("city", old.replace(minute=3), 133, 80)
+        self.assertEqual(east._refresh_reason(new, 134), "newer_peer")
+
     def test_partial_window_keeps_local_reads_until_the_retry_is_due(self):
         west = self.group.views["west"]
         west.background.page = page = self.attach("west")

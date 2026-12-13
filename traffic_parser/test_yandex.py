@@ -541,6 +541,45 @@ class YandexAdapterTests(unittest.TestCase):
                 "status": 429, "host": "yandex.ru", "resource_type": "document",
                 "main_document": True, "retry_after": "120",
             })
+            self.assertEqual(adapter.restriction_context, {"view": "city", "trigger": "http_main"})
+
+    def test_restriction_context_precedes_halt_and_does_not_log_urls(self):
+        adapter = YandexMapAdapter(profile())
+        adapter.east_page, adapter.west_page = Mock(), Mock()
+        session = Mock()
+        session.send.return_value = {"frameTree": {"frame": {"id": "main"}}}
+        adapter.guard_document_session(adapter.east_page, session)
+        guard = session.on.call_args.args[1]
+        original_halt = adapter.halt
+        expected = {"view": "east", "trigger": "main_frame"}
+
+        def verify_halt(*args, **kwargs):
+            self.assertEqual(adapter.restriction_context, expected)
+            original_halt(*args, **kwargs)
+
+        with patch.object(adapter, "halt", side_effect=verify_halt), self.assertLogs("traffic_parser.yandex") as logs:
+            guard({"frameId": "main", "requestId": "one",
+                   "request": {"url": "https://yandex.ru/showcaptcha?key=offline-secret"}})
+            session.send.assert_called_with("Fetch.failRequest", {"requestId": "one", "errorReason": "BlockedByClient"})
+            adapter.guard_navigation("https://yandex.ru/captcha", False, adapter.west_page)
+        self.assertEqual(adapter.restriction_context, expected)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("view=east trigger=main_frame", logs.output[0])
+        self.assertNotIn("offline-secret", logs.output[0])
+
+    def test_restriction_context_follows_response_frame_and_ignores_external_403(self):
+        adapter = YandexMapAdapter(profile())
+        adapter.sector_page = Mock()
+        request = Mock(resource_type="fetch")
+        request.frame.page = adapter.sector_page
+        request.is_navigation_request.return_value = False
+        adapter.observe_response(Mock(request=request, status=403, url="https://third-party.invalid/", headers={}))
+        self.assertFalse(adapter.blocked)
+        self.assertFalse(adapter.restriction_context)
+        adapter.observe_response(Mock(request=request, status=429, url="https://yandex.ru/",
+                                      headers={"retry-after": "120"}))
+        self.assertEqual(adapter.restriction_context, {"view": "north", "trigger": "http_resource"})
+        self.assertEqual(adapter.http_restriction["retry_after"], "120")
 
     def test_blocked_navigation_is_not_reported_as_temporary_error(self):
         adapter = YandexMapAdapter(profile())
@@ -689,6 +728,8 @@ class YandexAdapterTests(unittest.TestCase):
                     self.assertEqual(len(requests), 1)
                     self.assertEqual(adapter.access_restriction,
                                      "Явное ограничение на странице" if inline else "CAPTCHA")
+                    self.assertEqual(adapter.restriction_context,
+                                     {"view": "city", "trigger": "visible" if inline else "child_frame"})
 
     def test_navigation_and_card_actions_share_the_profile_interval(self):
         adapter = YandexMapAdapter(replace(profile(), min_interval_ms=100))

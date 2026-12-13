@@ -36,7 +36,7 @@ from traffic_parser.test_yandex import OBSERVED_DOM, intercept, pilot_fixture
 from .__main__ import main
 from .bot import TelegramHandlers, log_update_error
 from .delivery import notification
-from .live import LiveMonitor
+from .live import LiveMapAdapter, LiveMonitor, ManagedLiveExit
 from .storage import TelegramStore
 from .ui import today_utc
 
@@ -312,6 +312,65 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         await self.callback(ADMIN, confirm)
         self.assertTrue(self.store.is_active(RECIPIENT))
         self.assertEqual(self.store.recipient_counts(ADMIN), {"active": 7})
+
+    async def test_map_recovery_requires_owner_confirmation_for_current_pause(self):
+        adapter = LiveMapAdapter(Mock(), None, self.store)
+        adapter.east_page = object()
+        adapter.guard_navigation("https://yandex.ru/showcaptcha?secret=hidden", False, adapter.east_page)
+        self.handlers.set_monitor_status("failed")
+        resume = self.handlers.request_map_resume = Mock(return_value=True)
+        await self.command(ADMIN, "/admin")
+        screen = self.api.messages[-1]
+        self.assertIn("восток", screen["text"])
+        self.assertIn("вложенном", screen["text"])
+        self.assertNotIn("secret", screen["text"])
+        help_action = admin_button(screen, "map_help:")
+        await self.callback(ADMIN, help_action)
+        confirm = admin_button(self.api.edits[-1], "map_confirm:")
+        await self.callback(RECIPIENT, confirm)
+        await self.callback(ADMIN, confirm, group=True)
+        resume.assert_not_called()
+        self.store.set_live_restriction("HTTP 429", retry_after="120")
+        await self.callback(ADMIN, confirm)
+        resume.assert_not_called()
+        await self.callback(ADMIN, admin_button(self.api.edits[-1], "map_help:"))
+        self.assertNotIn("map_confirm:", str(self.api.edits[-1]))
+        self.store.set_live_restriction("CAPTCHA")
+        await self.callback(ADMIN, help_action)
+        self.assertNotIn("map_confirm:", str(self.api.edits[-1]))
+        await self.callback(ADMIN, admin_button(self.api.edits[-1], "map_help:"))
+        confirm = admin_button(self.api.edits[-1], "map_confirm:")
+        await self.callback(ADMIN, confirm)
+        await self.callback(ADMIN, confirm)
+        resume.assert_called_once_with(self.store.live_restriction())
+
+    async def test_map_resume_reserves_one_worker_and_keeps_restriction(self):
+        config, image = pilot_fixture(Path(self.directory.name))
+        profile = LiveProfile.load(config)
+        monitor = LiveMonitor(profile, profile.authorize(), profile.detector_config.detector([image]),
+                              CycleConfig(None, profile.min_interval_ms), self.handlers)
+        monitor.managed = True
+        monitor.managed_exit = ManagedLiveExit.RESTRICTED
+        app = Mock(running=True, bot=self.app.bot)
+        stop = self.path.with_suffix(".stop")
+        self.store.set_live_restriction("HTTP 429", retry_after="300")
+        old = self.store.live_restriction()
+        self.assertFalse(monitor.resume_from_admin(app, stop, old))
+        self.store.set_live_restriction("CAPTCHA")
+        record = self.store.live_restriction()
+        self.assertFalse(monitor.resume_from_admin(app, stop, old))
+        monitor.scan = Mock()
+        monitor.ensure_delivery_queue(app)
+        delivery = monitor.delivery_task
+        try:
+            self.assertTrue(monitor.resume_from_admin(app, stop, record))
+            self.assertFalse(monitor.resume_from_admin(app, stop, record))
+            await monitor.task
+            monitor.scan.assert_called_once()
+            self.assertIs(delivery, monitor.delivery_task)
+            self.assertEqual(self.store.live_restriction(), record)
+        finally:
+            await monitor.stop(app)
 
     async def test_continuous_live_keeps_http_429_stop_across_restarts(self):
         config, image = pilot_fixture(Path(self.directory.name))

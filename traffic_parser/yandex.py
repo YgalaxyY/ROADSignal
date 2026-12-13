@@ -94,6 +94,14 @@ def is_main_document(request):
         return None
 
 
+def request_page(request):
+    # Playwright may not have a frame yet, e.g. for an early navigation.
+    try:
+        return request.frame.page
+    except PlaywrightError:
+        return None
+
+
 def network_location(url):
     parts = urlsplit(url)
     path = parts.path.rstrip("/")
@@ -262,6 +270,7 @@ class YandexMapAdapter:
         self.blocked = False
         self.halt_reason = None
         self.access_restriction = None
+        self.restriction_context = {}
         self.http_restriction = None
         self.document_responses = deque(maxlen=24)
         self.resource_http_errors = deque(maxlen=12)
@@ -319,6 +328,23 @@ class YandexMapAdapter:
                 and parts.netloc == REGIONAL_MAP_HOST
                 and parts.path.rstrip("/") == urlsplit(self.profile.url).path.rstrip("/"))
 
+    def _record_restriction(self, page, trigger):
+        # LiveMapAdapter persists the incident during halt(). Record the
+        # originating page first, even when another view initiated the last action.
+        if self.blocked or self.restriction_context:
+            return
+        view = "unknown"
+        if page is not None:
+            if page is self.page:
+                view = "city"
+            else:
+                for slot in self.background_slots:
+                    if page is getattr(self, f"{slot}_page"):
+                        view = "north" if slot == "sector" else slot
+                        break
+        self.restriction_context = {"view": view, "trigger": trigger}
+        LOG.warning("map_restriction view=%s trigger=%s", view, trigger)
+
     def halt(self, reason, *, access_restriction=None):
         if not self.blocked:
             self.blocked = True
@@ -344,15 +370,24 @@ class YandexMapAdapter:
         if not main_document:
             self.resource_http_errors.append({**location, "status": status, "resource_type": request.resource_type})
         if status in ACCESS_STATUSES and not self.blocked:
-            self.observe_restriction(status, location["host"], request.resource_type, main_document,
-                                     response.headers.get("retry-after", ""))
+            self._observe_http(request_page(request), status, location["host"], request.resource_type,
+                               main_document, response.headers.get("retry-after", ""))
 
-    def observe_restriction(self, status, host, resource_type, main_document, retry_after):
+    def _observe_http(self, page, status, host, resource_type, main_document, retry_after):
         host = host or ""
         if (status in (401, 403) and main_document is False
                 and not any(host == domain or host.endswith("." + domain) for domain in SOURCE_DOMAINS)):
             LOG.info("browser_resource_http_error host=%s resource_type=%s status=%s", host, resource_type, status)
             return
+        trigger = "http_resource"
+        if main_document:
+            trigger = "http_main"
+        elif main_document is False and resource_type == "document":
+            trigger = "http_frame"
+        self._record_restriction(page, trigger)
+        self.observe_restriction(status, host, resource_type, main_document, retry_after)
+
+    def observe_restriction(self, status, host, resource_type, main_document, retry_after):
         self.halt(f"Ограничение доступа HTTP {status}. Повторы остановлены.",
                   access_restriction=f"HTTP {status}")
         retry_after = retry_after.strip()
@@ -371,12 +406,14 @@ class YandexMapAdapter:
                                      "main_document": is_main_document(request),
                                      "reason": network_error_code(request.failure)})
 
-    def guard_navigation(self, url, main_document):
+    def guard_navigation(self, url, main_document, page=None):
         if self.blocked:
             return
         if CHALLENGE_PATHS.intersection(urlsplit(url).path.lower().split("/")):
             reason = "captcha"
-            self.halt("Карта открыла страницу CAPTCHA. Автоматический доступ остановлен.",
+            trigger = "navigation" if main_document is None else "main_frame" if main_document else "child_frame"
+            self._record_restriction(page, trigger)
+            self.halt("Обнаружен переход к CAPTCHA. Автоматический доступ остановлен.",
                       access_restriction="CAPTCHA")
         elif main_document is not False and not self.allowed_page(url):
             reason = "outside_map_scope"
@@ -405,9 +442,10 @@ class YandexMapAdapter:
             request = route.request
             if request.is_navigation_request():
                 main_document = is_main_document(request)
-                self.guard_navigation(request.url, main_document)
+                page = request_page(request)
+                self.guard_navigation(request.url, main_document, page)
                 if not self.blocked and (main_document is None or (
-                    main_document and self._tiles_for_page(request.frame.page) is None
+                    main_document and self._tiles_for_page(page) is None
                 )):
                     self.blocked_request = {**network_location(request.url), "main_document": main_document,
                                             "reason": "unexpected_page"}
@@ -446,10 +484,11 @@ class YandexMapAdapter:
 
     def check_access(self, page):
         self.check_halted()
-        self.guard_navigation(page.url, True)
+        self.guard_navigation(page.url, True, page)
         self.check_halted()
         selector = self.profile.blocked_selector
         if selector and page.locator(selector).filter(visible=True).count():
+            self._record_restriction(page, "visible")
             self.halt("Карта показала CAPTCHA или другое явное ограничение.",
                       access_restriction="Явное ограничение на странице")
         self.check_halted()
@@ -503,11 +542,11 @@ class YandexMapAdapter:
                 if status in ACCESS_STATUSES and not self.blocked:
                     retry_after = next((header["value"] for header in event.get("responseHeaders", ())
                                         if header["name"].lower() == "retry-after"), "")
-                    self.observe_restriction(status, location["host"], "document", main_document, retry_after)
+                    self._observe_http(page, status, location["host"], "document", main_document, retry_after)
                 # Continue the received response; subsequent request stages honor the stop.
                 session.send("Fetch.continueRequest", request_id)
                 return
-            self.guard_navigation(url, main_document)
+            self.guard_navigation(url, main_document, page)
             if self.blocked:
                 session.send("Fetch.failRequest", request_id | {"errorReason": "BlockedByClient"})
             else:

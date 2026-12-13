@@ -18,13 +18,19 @@ GENERATION_WARNING_SECONDS = 300
 
 # Independent single-writer bytes. The parent timestamps changes on its own
 # monotonic clock. No SQLite lock, log rotation, or working asyncio loop needed.
-BOT, CYCLE, FULL, GENERATION, PAUSED, RESTART = range(6)
+BOT, CYCLE, FULL, GENERATION, PAUSED, SESSION, RESTART = range(7)
 LIMITS = {
     # First pulse from process creation, then maximum silence after a pulse.
     BOT: ("telegram_loop", 150, 45),
     CYCLE: ("city_cycle", 240, 120),
     FULL: ("city_full_confirmed", 240, 180),
 }
+
+
+def _restart_requested(shared):
+    # Zero means no request. A late write by the parent for the old browser
+    # must not stop a new one, even if the entire pause happened between polls.
+    return not shared[PAUSED] and shared[RESTART] == shared[SESSION] + 1
 
 
 class WorkerProgress:
@@ -55,9 +61,19 @@ class WorkerProgress:
     def pause(self):
         self.shared[PAUSED] = 1
 
+    def resume(self):
+        """Start a new watch period after the owner confirmed map access."""
+        if not self.shared[PAUSED]:
+            return
+        self.version = None
+        for slot in (*LIMITS, GENERATION):
+            self.shared[slot] = 0
+        self.shared[SESSION] = (self.shared[SESSION] + 1) % 255
+        self.shared[PAUSED] = 0
+
     @property
     def restart_requested(self):
-        return bool(self.shared[RESTART]) and not self.shared[PAUSED]
+        return _restart_requested(self.shared)
 
 
 class Watchdog:
@@ -72,10 +88,21 @@ class Watchdog:
     def paused(self):
         return bool(self.shared[PAUSED])
 
+    @property
+    def restart_requested(self):
+        return _restart_requested(self.shared)
+
     def stalled(self, now):
         sample = bytes(self.shared)
-        if self.paused:
+        if sample[PAUSED]:
             return None
+        if sample[SESSION] != self.previous[SESSION]:
+            self.started = now
+            self.previous = bytes(len(sample))
+            self.last.clear()
+            self.warned = False
+            self.shared[RESTART] = 0
+            LOG.info("watchdog_resumed session=%s", sample[SESSION])
         for slot in (*LIMITS, GENERATION):
             if sample[slot] != self.previous[slot]:
                 if slot not in self.last and slot in LIMITS:
@@ -94,7 +121,7 @@ class Watchdog:
             silence = now - self.last.get(slot, self.started)
             if silence >= (running if slot in self.last else startup):
                 LOG.warning("watchdog_stall stage=%s startup=%s silence_s=%.1f", stage, slot not in self.last, silence)
-                self.shared[RESTART] = 1
+                self.shared[RESTART] = sample[SESSION] + 1
                 return stage
         return None
 
