@@ -25,6 +25,11 @@ HINT_TTL = 8.0
 DRAIN_SECONDS = 0.025
 
 
+def _positions(points):
+    """Local CSS pixels only. Never log response bodies or map URLs."""
+    return ",".join(f"{x:.1f}:{y:.1f}" for x, y in points) or "-"
+
+
 def _decode(data):
     if (len(data) > 2_097_152 or len(data) < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n")
             or struct.unpack_from(">II", data, 16) not in ((256, 256), (512, 512), (1024, 1024))):
@@ -115,11 +120,12 @@ class _Camera:
                 LOG.warning("tile_image_unavailable view=%s error=%s", self.name, type(error).__name__)
             return
         if hits:
+            detected = monotonic()
             self.counts["hits"] += len(hits)
-            self.hints[key] = transfer.revision, transfer.finished_at, hits
-            LOG.info("tile_candidate view=%s version=%s revision=%d count=%d read_ms=%d",
+            self.hints[key] = transfer.revision, transfer.finished_at, hits, detected
+            LOG.info("tile_candidate view=%s version=%s revision=%d count=%d read_ms=%d center_offsets=%s",
                      self.name, transfer.version, transfer.revision, len(hits),
-                     round(1000 * (monotonic() - transfer.finished_at)))
+                     round(1000 * (detected - transfer.finished_at)), _positions(hits))
 
     def pending(self, now):
         self.hints = {key: value for key, value in self.hints.items()
@@ -138,7 +144,7 @@ class _Camera:
             self.layer = None
         box = snapshot.camera["capture_box_css"]
         matched = set()
-        for key, (_, finished, points) in list(self.hints.items()):
+        for key, (revision, finished, points, detected) in list(self.hints.items()):
             # A frame captured before the tile finished cannot verify this hint.
             if finished > snapshot.captured_monotonic:
                 continue
@@ -149,8 +155,12 @@ class _Camera:
                        for x, y in points):
                     local.add((hit.x, hit.y))
             matched.update(local)
-            LOG.info("tile_comparison view=%s hits=%d matched=%d to_frame_ms=%d", self.name, len(points),
-                     len(local), round(1000 * (snapshot.captured_monotonic - finished)))
+            LOG.info("tile_comparison view=%s hits=%d matched=%d to_frame_ms=%d revision=%d "
+                     "detection_to_frame_ms=%d frame=%s projected=%s visible=%s matched_positions=%s",
+                     self.name, len(points), len(local), round(1000 * (snapshot.captured_monotonic - finished)),
+                     revision, round(1000 * (snapshot.captured_monotonic - detected)), snapshot.observed_at,
+                     _positions((x + box["width"] / 2, y + box["height"] / 2) for x, y in points),
+                     _positions((hit.x, hit.y) for hit in hits), _positions(sorted(local)))
         return matched
 
     def report(self, now):
