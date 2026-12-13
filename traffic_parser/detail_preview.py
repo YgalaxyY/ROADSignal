@@ -4,6 +4,7 @@ import logging
 import math
 import re
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -45,6 +46,44 @@ class DetailStep:
     preview: bytes | None = None
     location: Location | None = None
     reason: str | None = None
+
+
+@dataclass(frozen=True)
+class _Photo:
+    job: Future
+    geometry: dict
+    camera: Camera
+    projection: bool
+    submitted_at: float
+
+
+def _matched_hit(detector, image, geometry, clip=None):
+    expected = clip or geometry
+    if abs(image.shape[0] - expected["height"]) > 1 or abs(image.shape[1] - expected["width"]) > 1:
+        return None
+    anchor_x, anchor_y = geometry["anchorX"], geometry["anchorY"]
+    radius = 2 * ANCHOR_MATCH_CSS
+    left, top = max(0, int(anchor_x) - radius), max(0, int(anchor_y) - radius)
+    region = image if clip is not None else image[top:int(anchor_y) + radius + 1, left:int(anchor_x) + radius + 1]
+    hits = [hit for hit in detector(region)
+            if math.hypot(hit.x + left - anchor_x, hit.y + top - anchor_y) <= ANCHOR_MATCH_CSS]
+    return replace(hits[0], x=hits[0].x + left, y=hits[0].y + top) if len(hits) == 1 else None
+
+
+def _prepare_photo(png, geometry, detector, coarse, scan_neighbors):
+    """CPU only. The detector closes over read-only templates, never a browser or database."""
+    started = time.monotonic()
+    image = decode_image(png) if detector is not None and (coarse or scan_neighbors) else None
+    hit = _matched_hit(detector, image, geometry) if coarse and image is not None else None
+    preview = encode_map_preview(png, hit)
+    nearby = ()
+    if (preview and scan_neighbors and image is not None
+            and image.shape == (round(geometry["height"]), round(geometry["width"]))):
+        try:
+            nearby = detector(image)
+        except (TypeError, ValueError, cv.error) as error:
+            LOG.info("background_marker_neighbor_unavailable error=%s", type(error).__name__)
+    return preview, hit, nearby, time.monotonic() - started
 
 
 @dataclass(frozen=True)
@@ -335,12 +374,16 @@ class DetailPreviewStepper(BackgroundMapPage):
         self.target = None
         self.started_at = None
         self.navigated_at = None
+        self.encoder = None
+        self.photo = None
+        self.discarded = None
         self._reset_capture()
 
     def _reset_capture(self):
         self.projection = None
         self.confirmed_location = None
         self.location_sampled = False
+        self.photo_timed_out = False
         self.pending_anchor = None
         self.obscured_anchor = None
         self.passive_steps = 0
@@ -379,6 +422,12 @@ class DetailPreviewStepper(BackgroundMapPage):
         return True
 
     def close(self):
+        if self.photo is not None:
+            # A removed ID can expire during OpenCV work. Never publish its
+            # result or enqueue another frame behind a still running one.
+            if not self.photo.job.cancel() and not self.photo.job.done():
+                self.discarded = self.photo.job
+            self.photo = None
         if self.neighbor_reader is not None:
             self.neighbor_reader.reset()
         super().close()
@@ -386,6 +435,11 @@ class DetailPreviewStepper(BackgroundMapPage):
         self.generation_floor = None
         self.neighbor_pending = False
         self._reset_capture()
+
+    def shutdown_encoder(self):
+        if self.encoder is not None:
+            self.encoder.shutdown(wait=False, cancel_futures=True)
+            self.encoder = None
 
     def _fresh_tiles(self, geometry, camera):
         required = _required_tiles(geometry, camera)
@@ -438,22 +492,6 @@ class DetailPreviewStepper(BackgroundMapPage):
                 and matches_css_box(box, expected["capture_box_css"])
                 and {"width": geometry["viewportWidth"], "height": geometry["viewportHeight"]} == expected["viewport"])
 
-    def _matched_hit(self, png, geometry, clip):
-        detector = self.source.detail_detector
-        if detector is None:
-            return None
-        image = decode_image(png)
-        expected = clip or geometry
-        if abs(image.shape[0] - expected["height"]) > 1 or abs(image.shape[1] - expected["width"]) > 1:
-            return None
-        anchor_x, anchor_y = geometry["anchorX"], geometry["anchorY"]
-        radius = 2 * ANCHOR_MATCH_CSS
-        left, top = max(0, int(anchor_x) - radius), max(0, int(anchor_y) - radius)
-        region = image if clip is not None else image[top:int(anchor_y) + radius + 1, left:int(anchor_x) + radius + 1]
-        hits = [hit for hit in detector(region)
-                if math.hypot(hit.x + left - anchor_x, hit.y + top - anchor_y) <= ANCHOR_MATCH_CSS]
-        return replace(hits[0], x=hits[0].x + left, y=hits[0].y + top) if len(hits) == 1 else None
-
     def _pin_location(self, geometry, camera, hit):
         # A footprint may guide a second camera or label an existing alert.
         # Only a verified centered icon qualifies a boundary notification.
@@ -491,7 +529,64 @@ class DetailPreviewStepper(BackgroundMapPage):
             if on_location(location):
                 self.confirmed_location = location
 
+    def _start_photo(self, png, geometry, camera, projection, captured_at):
+        self.adapter.check_access(self.page)
+        neighbors = False
+        if self.neighbor_reader is not None:
+            try:
+                neighbors = self.neighbor_reader.prepare(
+                    page=self.page, region=self.region, camera=camera, parent_id=self.target.identifier,
+                    parent_card=geometry["card"], geometry=geometry,
+                )
+            except (PlaywrightError, KeyError, TypeError, ValueError) as error:
+                self.adapter.check_halted()
+                LOG.info("background_marker_neighbor_unavailable error=%s", type(error).__name__)
+        submitted_at = time.monotonic()
+        try:
+            if self.encoder is None:
+                self.encoder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="roadsignal-photo")
+            job = self.encoder.submit(_prepare_photo, png, geometry, self.source.detail_detector,
+                                      self.target.coarse, neighbors)
+        except RuntimeError as error:
+            LOG.warning("background_marker_encoder_unavailable error=%s", type(error).__name__)
+            self.shutdown_encoder()
+            return DetailStep("failed", reason="encoder_unavailable")
+        self.photo = _Photo(job, geometry, camera, projection, submitted_at)
+        LOG.info("background_marker_photo_submitted trfev=%s neighbors=%s capture_and_verify_s=%.3f",
+                 self.target.identifier, neighbors, submitted_at - captured_at)
+        return self._wait("photo_processing")
+
+    def _finish_photo(self, stop_event, on_location):
+        photo = self.photo
+        if not photo.job.done():
+            return self._wait("photo_processing")
+        self.adapter.check_access(self.page)
+        target = self.target
+        if (self.page is not self.adapter.detail_page or trfev_from_url(self.page.url) != target.identifier
+                or (stop_event is not None and stop_event.is_set())):
+            return DetailStep("failed", reason="photo_no_longer_current")
+        self.photo = None
+        try:
+            preview, hit, nearby, elapsed = photo.job.result()
+        except Exception as error:
+            LOG.warning("background_marker_encoder_failed error=%s", type(error).__name__)
+            return DetailStep("failed", reason="photo_processing_failed")
+        if preview is None:
+            return DetailStep("failed", reason="jpeg_encoding")
+        if photo.projection and target.coarse:
+            self._publish_location(self._pin_location(photo.geometry, photo.camera, hit), on_location)
+        if self.neighbor_reader is not None:
+            self.neighbor_pending = self.neighbor_reader.offer(nearby)
+        LOG.info("background_marker_preview_ready trfev=%s zoom=%g proof=%s worker_s=%.3f submitted_to_ready_s=%.3f",
+                 target.identifier, target.camera.zoom, "public_card_and_marker" if hit is not None else "public_card",
+                 elapsed, time.monotonic() - photo.submitted_at)
+        return DetailStep("done", preview, self.confirmed_location or target.location)
+
     def _capture(self, deadline, stop_event, on_location):
+        if self.discarded is not None:
+            if not self.discarded.done():
+                return self._wait("encoder_busy")
+            self.discarded = None
         target = self.target
         self.passive_steps += 1
         self.last_wait = None
@@ -512,8 +607,10 @@ class DetailPreviewStepper(BackgroundMapPage):
         projection = self._projection_matches(geometry)
         if self.location_only and not projection:
             return self._wait("projection_geometry")
-        location_probe = (self.location_only or (projection and target.coarse and not self.location_sampled
-                                                  and self.source.detail_detector is not None))
+        # The full photo already contains the marker crop. Capture it only
+        # once, falling back to an address-only crop if a large shot stalls.
+        location_probe = (self.location_only or (self.photo_timed_out and projection and target.coarse
+                                                  and not self.location_sampled and self.source.detail_detector is not None))
         clip = None
         if location_probe:
             radius = 2 * ANCHOR_MATCH_CSS
@@ -530,6 +627,7 @@ class DetailPreviewStepper(BackgroundMapPage):
                 self._publish_location(replace(target.location, address=address), on_location)
         anchor = (revision, camera, geometry["anchorX"], geometry["anchorY"])
         marker_only = self.location_only and clip is not None and self.obscured_anchor == anchor
+        captured_at = time.monotonic()
         try:
             if marker_only:
                 # The last ordinary clip was inconclusive. Use a second passive
@@ -540,18 +638,24 @@ class DetailPreviewStepper(BackgroundMapPage):
                 png = capture_card_png(self.page, self.region, deadline, clip=clip)
         except PlaywrightTimeout:
             self.adapter.check_halted()
-            if location_probe and not self.location_only:
-                self.location_sampled = True
-            return self._wait("screenshot_timeout")
-        if time.monotonic() >= deadline:
-            return self._wait("budget_after_capture")
+            png = None
+        if png is None or time.monotonic() >= deadline:
+            if not self.location_only:
+                self.photo_timed_out = True
+                self.location_sampled = location_probe or self.location_sampled
+            return self._wait("screenshot_timeout" if png is None else "budget_after_capture")
         if read_card_geometry(self.adapter, self.page, camera, target.identifier, deadline, poll=False) != geometry:
             return self._wait("card_changed_during_capture")
         if self._fresh_tiles(geometry, camera) != revision:
             return self._wait(self.last_wait or "tiles_changed_during_capture")
         if stop_event is not None and stop_event.is_set():
             return DetailStep("failed", reason="stopped")
-        hit = self._matched_hit(png, geometry, clip) if target.coarse or self.location_only else None
+        if not location_probe:
+            return self._start_photo(png, geometry, camera, projection, captured_at)
+        # A small crop can unblock first delivery at the city boundary. It never
+        # waits for a full-frame photo and never becomes a Telegram attachment.
+        detector = self.source.detail_detector
+        hit = _matched_hit(detector, decode_image(png), geometry, clip) if detector is not None else None
         if self.location_only:
             self.obscured_anchor = anchor if hit is None and not marker_only else None
             if marker_only and hit is not None:
@@ -577,27 +681,8 @@ class DetailPreviewStepper(BackgroundMapPage):
             return DetailStep("done", location=location)
         self.adapter.check_halted()
         self._publish_location(location, on_location)
-        if location_probe:
-            self.location_sampled = True
-            return self._wait("photo_after_location_check")
-        preview = encode_map_preview(png, hit)
-        if preview is None:
-            return DetailStep("failed", reason="jpeg_encoding")
-        if self.neighbor_reader is not None and time.monotonic() < deadline:
-            try:
-                self.neighbor_pending = self.neighbor_reader.offer(
-                    page=self.page, region=self.region, camera=camera, parent_id=target.identifier,
-                    parent_card=geometry["card"], geometry=geometry, png=png,
-                )
-            except (PlaywrightError, KeyError, TypeError, ValueError, cv.error) as error:
-                self.adapter.check_halted()
-                LOG.info("background_marker_neighbor_unavailable error=%s", type(error).__name__)
-        self.adapter.check_access(self.page)
-        if stop_event is not None and stop_event.is_set():
-            return DetailStep("failed")
-        LOG.info("background_marker_preview_ready trfev=%s zoom=%g proof=%s", target.identifier,
-                 target.camera.zoom, "public_card_and_marker" if hit is not None else "public_card")
-        return DetailStep("done", preview, self.confirmed_location or target.location)
+        self.location_sampled = True
+        return self._wait("photo_after_location_check")
 
     def step_neighbor(self, *, allow_action, budget_ms=MAX_STEP_MS, stop_event=None):
         if not self.neighbor_pending:
@@ -705,6 +790,8 @@ class DetailPreviewStepper(BackgroundMapPage):
                             result = DetailStep("failed", reason=f"http_{response.status}")
             elif self.page.url == "about:blank":
                 result = self._wait("navigation_commit")
+            elif self.photo is not None:
+                result = self._finish_photo(stop_event, on_location)
             elif allow_capture:
                 result = self._capture(deadline, stop_event, on_location)
             else:

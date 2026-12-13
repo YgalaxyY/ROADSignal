@@ -991,6 +991,8 @@ class YandexMapsSource:
         self.sector_has_priority = None
         self.sector_before_city = None
         self.service_before_capture = None
+        self.tile_detection = None
+        self.next_tile_wake = 0.0
         self.first_delivery_before_city = None
         self.first_delivery_city_slot = False
         self.background_before_city = None
@@ -1053,6 +1055,9 @@ class YandexMapsSource:
             except (OSError, ValueError) as error:
                 LOG.warning("osm_roads_unavailable error=%s", type(error).__name__)
 
+    def tile_priority_pending(self, name=None):
+        return self.tile_detection is not None and self.tile_detection.pending(name)
+
     def wait_between_views(self, seconds, stop_event, *, wake_on_layer=False):
         page = self.controller.page
         if page is None or page.is_closed():
@@ -1067,12 +1072,23 @@ class YandexMapsSource:
                        and bool(self.road_event_required) and not self.controller.reload_required)
 
         def layer_changed(_request):
-            return adapter.blocked or self._next_road_event_layer(page) is not None
+            return (adapter.blocked or (self.tile_detection is not None and self.tile_detection.has_images())
+                    or self._next_road_event_layer(page) is not None)
 
         deadline = time.monotonic() + seconds
         while (remaining := deadline - time.monotonic()) > 0 and not (stop_event and stop_event.is_set()):
             adapter.check_halted()
             try:
+                if watch_layer and self.tile_detection is not None:
+                    self.tile_detection.poll()
+                    if self.tile_priority_pending() and time.monotonic() >= self.next_tile_wake:
+                        adapter.check_access(page)
+                        self.next_tile_wake = time.monotonic() + ROAD_EVENT_RENDER_SETTLE_SECONDS
+                        self.road_event_wakeup = True
+                        LOG.info("tile_wakeup timer_remaining_ms=%d", round(remaining * 1000))
+                        return
+                    if self.tile_detection.has_images():
+                        continue
                 layer = self._next_road_event_layer(page) if watch_layer else None
                 if layer is not None:
                     observation, ready_at = layer
@@ -2413,6 +2429,9 @@ class YandexMapsSource:
         now = time.monotonic()
         interval = self.profile.min_interval_ms / 1000
         partial = self.overview_card_box is not None
+        tile_hits = set()
+        if self.tile_detection is not None and self.road_event_batch and not partial:
+            tile_hits = self.tile_detection.views["city"].match(self.snapshot, hits)
         if paced:
             self.overview_pending_order = {
                 pos: item for pos, item in self.overview_pending_order.items()
@@ -2500,8 +2519,9 @@ class YandexMapsSource:
                 return position not in repainted and position not in observed and position not in self.overview_attempt_times
 
             def read_order(hit):
-                return (bool(repainted and not needs_first_read(hit)), (hit.x, hit.y) in startup_positions,
-                        last_attempt(hit))
+                position = hit.x, hit.y
+                return (not needs_first_read(hit) or priority_hints.get(position, 0) > 0, position in startup_positions,
+                        last_attempt(hit), position not in tile_hits)
 
             selected.sort(key=read_order)
             hidden = self.parked_unread_positions(now) if partial else set()
@@ -2579,7 +2599,7 @@ class YandexMapsSource:
                     sector_since = None
                 repeat_candidate = candidate is None or self.recently_read_for_refresh((candidate.x, candidate.y), now)
                 self.sector_recovery_city_slot = bool(
-                    sector_since and (repeat_candidate or now - sector_since >= 6 * interval)
+                    sector_since and not first_read_waiting and (repeat_candidate or now - sector_since >= 6 * interval)
                     and now - self.last_maintenance_city_slot >= interval
                     and any(identifier and at > self.last_maintenance_city_slot
                             and (not unread_candidate or at >= sector_since) and now - at <= 6 * interval
@@ -2680,6 +2700,10 @@ class YandexMapsSource:
         self.sector_recovery_city_slot = False
         self.outside_candidates = 0
         self.area_id, camera = next(self.areas) if self.areas is not None else ("pilot", self.profile.camera)
+        if self.tile_detection is not None:
+            self.tile_detection.poll()
+            if self.tile_priority_pending():
+                self.road_event_wakeup = True
         if self.service_before_capture is not None:
             now = time.monotonic()
             self.service_before_capture(first_read_waiting=bool(self.parked_unread_positions(now)) or any(

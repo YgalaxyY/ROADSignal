@@ -24,6 +24,7 @@ from traffic_parser.yandex import YandexMapAdapter, YandexMapsSource
 
 from .delivery import alert_overview_location
 from .panel import last_success
+from .watchdog import BOT, WorkerProgress
 
 
 LOG = logging.getLogger(__name__)
@@ -41,6 +42,44 @@ class ManagedLiveExit(IntEnum):
     RETRY = 1
     RESTRICTED = 3
     IN_USE = 4
+
+
+class LiveMapAdapter(YandexMapAdapter):
+    """Persist access guards before Playwright starts closing pages."""
+
+    def __init__(self, profile, progress, store):
+        super().__init__(profile)
+        self.progress = progress
+        self.store = store
+        self.reading_http = False
+        self.restriction_saved = False
+
+    def halt(self, reason, *, access_restriction=None):
+        if self.progress is not None:
+            self.progress.pause()
+        super().halt(reason, access_restriction=access_restriction)
+        if not self.reading_http:
+            self.persist_restriction()
+
+    def observe_restriction(self, status, host, resource_type, main_document, retry_after):
+        # The adapter calls halt() first, then finishes parsing Retry-After.
+        self.reading_http = True
+        try:
+            super().observe_restriction(status, host, resource_type, main_document, retry_after)
+        finally:
+            self.reading_http = False
+            self.persist_restriction()
+
+    def persist_restriction(self):
+        if self.access_restriction is not None and not self.restriction_saved:
+            try:
+                self.store.set_live_restriction(self.access_restriction,
+                                                retry_after=(self.http_restriction or {}).get("retry_after"))
+            except (OSError, sqlite3.Error) as error:
+                # The supervisor already saw PAUSED. Retry before and after browser cleanup.
+                LOG.error("live_restriction_save_failed error=%s", type(error).__name__)
+            else:
+                self.restriction_saved = True
 
 
 class LiveDeliveryQueue:
@@ -174,13 +213,19 @@ class LiveMonitor:
         self.delivery_task = None
         self.managed = False
         self.managed_exit = ManagedLiveExit.STOPPED
+        self.progress = None
 
     async def start(self, application, *, stop_file=None):
         restriction = self.handlers.store.live_restriction()
         if restriction is not None:
-            if not self.resume_live:
+            remaining = restriction.get("retry_not_before", 0) - time()
+            if not self.resume_live or remaining > 0:
+                if self.progress is not None:
+                    self.progress.pause()
                 self.managed_exit = ManagedLiveExit.RESTRICTED
                 self.handlers.set_monitor_status("failed")
+                if remaining > 0:
+                    LOG.warning("LIVE · Retry-After · осталось %.1f с · автоматического возобновления нет", remaining)
                 LOG.info("LIVE · сохранённая пауза · %s · время исходного отказа %s. "
                          "После восстановления используйте --resume-live.",
                          restriction["reason"], restriction["observed_at"])
@@ -228,6 +273,7 @@ class LiveMonitor:
             application.stop_running()
             return
         self.managed = True
+        self.progress = WorkerProgress.attach()
         self.stop_watcher = asyncio.create_task(self.watch_managed(application, stop_file))
         await self.start(application, stop_file=stop_file)
         if self.task is None:
@@ -238,9 +284,14 @@ class LiveMonitor:
 
     async def watch_managed(self, application, stop_file):
         while not self.stop_event.is_set():
-            if stop_file.exists():
-                LOG.info("LIVE · получена команда штатной остановки")
-                self.managed_exit = ManagedLiveExit.STOPPED
+            manual = stop_file.exists()
+            if manual or (self.progress is not None and self.progress.restart_requested):
+                if manual:
+                    LOG.info("LIVE · получена команда штатной остановки")
+                    self.managed_exit = ManagedLiveExit.STOPPED
+                elif self.managed_exit != ManagedLiveExit.RESTRICTED:
+                    LOG.warning("LIVE · остановка по запросу watchdog")
+                    self.managed_exit = ManagedLiveExit.RETRY
                 self.stop_event.set()
                 if not application.running:
                     application.stop_running()
@@ -251,6 +302,8 @@ class LiveMonitor:
                 application.stop_running()
                 return
             if application.running:
+                if self.progress is not None:
+                    self.progress.pulse(BOT)
                 if self.task is not None and self.task.done():
                     try:
                         self.task.result()
@@ -280,6 +333,9 @@ class LiveMonitor:
             if self.task is not None:
                 await self.task
         finally:
+            if self.progress is not None:
+                self.progress.shared.close()
+                self.progress = None
             if self.delivery_task is not None:
                 await self.delivery_task
                 self.delivery_task = None
@@ -414,6 +470,8 @@ class LiveMonitor:
                         pilot_selection_cycle = totals["cycles"] + 1
             elif record["kind"] == "cycle":
                 last_cycle = record
+                if self.progress is not None:
+                    self.progress.cycle(record)
                 road_event_layer = record.get("road_event_layer")
                 if road_event_layer is not None and road_event_layer != last_road_event_layer:
                     LOG.info("LIVE · слой дорожных событий %s · свежесть %s", road_event_layer, record["data_freshness"])
@@ -576,7 +634,7 @@ class LiveMonitor:
                     and delivery.early_rejection_reason(key, event) is None
                     and delivery.rejection_reason(key, {**event, "location": location}) is None)
 
-        adapter = YandexMapAdapter(self.profile)
+        adapter = LiveMapAdapter(self.profile, self.progress, store)
         if self.delivery_queue is not None:
             self.delivery_queue.access_allowed = lambda: queue_ready and resuming is None and not adapter.blocked
         try:
@@ -616,8 +674,7 @@ class LiveMonitor:
                                   sector_profile=self.sector_profile, sector_needs_location=sector_needs_location,
                                   save_sector_reference=self.handlers.owner_only and self.sector_profile is not None)
                 finally:
-                    if adapter.access_restriction is not None:
-                        store.set_live_restriction(adapter.access_restriction)
+                    adapter.persist_restriction()
                 stop_reason = summary.get("stop_reason")
                 report_pilot(summary.get("cycles") == self.cycle_config.cycles
                              and not stop_reason and not self.stop_event.is_set())
@@ -632,6 +689,8 @@ class LiveMonitor:
         except (SourceHalted, OSError, PlaywrightError, ValueError, sqlite3.Error) as error:
             loop.call_soon_threadsafe(self.handlers.set_monitor_status, "failed")
             if isinstance(error, SourceHalted) or adapter.access_restriction is not None:
+                if self.progress is not None:
+                    self.progress.pause()
                 self.managed_exit = ManagedLiveExit.RESTRICTED
                 restriction = adapter.http_restriction
                 stop_reason = "ограничение HTTP" if restriction else "защитная остановка"
@@ -654,6 +713,9 @@ class LiveMonitor:
         finally:
             if self.delivery_queue is not None:
                 self.delivery_queue.access_allowed = lambda: False
+            if adapter.access_restriction is not None:
+                self.managed_exit = ManagedLiveExit.RESTRICTED
+                adapter.persist_restriction()
             report_pilot(False)
             LOG.info("LIVE итог · начало %s · конец %s · длительность %.1f с · причина %s · "
                      "циклов %s · успешных %s · прочих %s · свежесть %s · последний успешный цикл %s · "

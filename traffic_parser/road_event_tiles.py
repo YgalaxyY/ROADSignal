@@ -54,6 +54,7 @@ class _TileTransfer:
     response_summary: str | None = None
     failure_reason: str | None = None
     finished_at: float = 0.0
+    image: Response | None = None
 
 
 def _tile_request(request: Request) -> tuple[RoadEventTile, str | None] | None:
@@ -82,11 +83,11 @@ def _tile_request(request: Request) -> tuple[RoadEventTile, str | None] | None:
     return RoadEventTile(x, y, z), version
 
 
-def _ellipsoidal_row(latitude: float, side: int) -> int:
+def fractional_row(latitude: float, side: int) -> float:
     phi = math.radians(latitude)
     mercator_latitude = (math.asinh(math.tan(phi))
                          - WGS84_ECCENTRICITY * math.atanh(WGS84_ECCENTRICITY * math.sin(phi)))
-    return math.floor(side * (1 - mercator_latitude / math.pi) / 2)
+    return side * (1 - mercator_latitude / math.pi) / 2
 
 
 def tiles_covering(bounds: Bounds, zoom: int) -> frozenset[RoadEventTile]:
@@ -96,8 +97,8 @@ def tiles_covering(bounds: Bounds, zoom: int) -> frozenset[RoadEventTile]:
     side = 2**zoom
     left = math.floor(side * (bounds.west + 180) / 360)
     right = min(side - 1, math.floor(side * (bounds.east + 180) / 360))
-    top = _ellipsoidal_row(bounds.north, side)
-    bottom = _ellipsoidal_row(bounds.south, side)
+    top = math.floor(fractional_row(bounds.north, side))
+    bottom = math.floor(fractional_row(bounds.south, side))
     if (right - left + 1) * (bottom - top + 1) > MAX_TRACKED_TILES:
         return frozenset()
     return frozenset(RoadEventTile(x, y, zoom)
@@ -111,10 +112,13 @@ class RoadEventTiles:
         self._revision = 0
         self._tiles: OrderedDict[RoadEventTile, _TileTransfer] = OrderedDict()
         self._pending: dict[Request, _TileTransfer] = {}
+        self.watch_images: frozenset[RoadEventTile] = frozenset()
+        self.ready_images: OrderedDict[RoadEventTile, _TileTransfer] = OrderedDict()
 
     def reset(self) -> None:
         self._tiles.clear()
         self._pending.clear()
+        self.ready_images.clear()
 
     def _forget(self, transfer: _TileTransfer | None) -> None:
         if transfer is not None and transfer.request is not None:
@@ -125,9 +129,11 @@ class RoadEventTiles:
         if tile is None:
             return
         key, version = tile
+        self.ready_images.pop(key, None)
         self._forget(self._tiles.pop(key, None))
         if len(self._tiles) == MAX_TRACKED_TILES:
-            _, oldest = self._tiles.popitem(last=False)
+            expired, oldest = self._tiles.popitem(last=False)
+            self.ready_images.pop(expired, None)
             self._forget(oldest)
         self._revision += 1
         transfer = _TileTransfer(self._revision, request, version)
@@ -142,6 +148,8 @@ class RoadEventTiles:
             transfer.valid_response = (
                 response.status in (200, 204) and content_type == "image/png" and not response.from_service_worker
             )
+            if self.watch_images and transfer.valid_response and response.status == 200:
+                transfer.image = response
             mime_label = content_type or "missing_type"
             if content_type and content_type not in DIAGNOSTIC_CONTENT_TYPES:
                 mime_label = "other_type"
@@ -162,6 +170,16 @@ class RoadEventTiles:
                     reason = f"{reason}/{error[:64]}" if reason else error[:64]
                 transfer.failure_reason = reason or "missing_response"
             transfer.finished_at = time.monotonic()
+            if self.watch_images and transfer.state == "complete" and transfer.version:
+                tile = _tile_request(request)
+                if tile and tile[0] in self.watch_images:
+                    self.ready_images[tile[0]] = transfer
+                    return
+            transfer.image = None
+
+    def is_current(self, key: RoadEventTile, revision: int) -> bool:
+        transfer = self._tiles.get(key)
+        return transfer is not None and transfer.revision == revision and transfer.state == "complete"
 
     def request_finished(self, request: Request) -> None:
         self._finish(request, completed=True)

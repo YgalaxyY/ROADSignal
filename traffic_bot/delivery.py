@@ -140,6 +140,8 @@ def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, In
             sections.append(f"📍 <b>{place}</b>")
     elif source == "yandex_live" and url:
         lines.append("📍 Краснодар")
+    if source == "yandex_live" and event.get("estimated_near_boundary"):
+        lines.append("Точка у границы Краснодара. Место указано приблизительно.")
     if source != "yandex_live":
         shown_time = card.get("shown_time")
         if card_time := display_time(shown_time, require_offset=True) or field(shown_time, 120):
@@ -301,6 +303,33 @@ class Delivery:
             self.wake_retry_queue()
         return retry
 
+    def _boundary_position(self, event: dict, point: dict, location: dict) -> str:
+        accuracy = location.get("accuracy_m")
+        if accuracy is not None and (type(accuracy) not in (int, float) or not 0 <= accuracy < math.inf):
+            return "uncertain"
+        margin = max(CITY_BOUNDARY_MARGIN_M, accuracy or 0)
+        position = self.live_boundary.classify(point, margin_m=margin)
+        if position != "uncertain" or self.recipient_id is None:
+            return position
+        # A verified pin inside the polygon can warn the owner even when its
+        # error circle crosses a ring. Exterior pins, holes and the line itself
+        # stay uncertain so the existing close-up queue can refine them.
+        if (event.get("observation_valid") is not True or event.get("data_freshness") != "confirmed"
+                or not live_event_url(event) or self.live_boundary.classify(point) != "inside"):
+            return "uncertain"
+        return "estimated_inside"
+
+    def _with_boundary_notice(self, event: dict) -> dict:
+        if self.recipient_id is None or self.live_boundary is None:
+            return event
+        location = event.get("location") or {}
+        point = event_coordinates(event)
+        if point is None and (location := alert_overview_location(event)):
+            point = location["coordinates"]
+        if point is not None and self._boundary_position(event, point, location) == "estimated_inside":
+            return {**event, "estimated_near_boundary": True}
+        return event
+
     def rejection_reason(self, event_key: str, event: dict) -> str | None:
         if not is_live_alert(event_key, event):
             return "non_live_event"
@@ -310,16 +339,15 @@ class Delivery:
         if self.live_boundary is not None:
             if point is None:
                 return "live_coordinates_missing"
-            accuracy = (event.get("location") or {}).get("accuracy_m")
-            margin = CITY_BOUNDARY_MARGIN_M
-            if accuracy is not None:
-                if type(accuracy) not in (int, float) or not 0 <= accuracy < math.inf:
-                    return "live_boundary_uncertain"
-                margin = max(margin, accuracy)
-            position = self.live_boundary.classify(point, margin_m=margin)
+            position = self._boundary_position(event, point, event.get("location") or {})
             if position == "outside":
                 return "outside_live_boundary"
-            if position != "inside":
+            if position not in ("inside", "estimated_inside"):
+                return "live_boundary_uncertain"
+            # The map button prefers explicit card coordinates over an estimate.
+            linked = event_coordinates(event, prefer_card=True)
+            if linked != point and (self.live_boundary.classify(linked) != "inside"
+                                    or not self.live_bounds.contains(linked)):
                 return "live_boundary_uncertain"
         if point is not None:
             return None if self.live_bounds.contains(point) else "outside_live_bounds"
@@ -415,6 +443,8 @@ class Delivery:
                         LOG.info("telegram_delivery_cancelled reason=%s", reason)
                     continue
                 live_alert = is_live_alert(event_key, event)
+                if live_alert:
+                    event = self._with_boundary_notice(event)
                 strict_photo = not initial_text and (require_photo or (self.require_complete_live_alerts and live_alert))
                 map_preview = None
                 if not initial_text and self.attach_map_preview and live_alert:
@@ -484,6 +514,8 @@ class Delivery:
                                                                   place_key=message_place_key(event),
                                                                   telegram_message_at=message_time.isoformat() if message_time else None)
                         if first_sent_at is not None:
+                            if event.get("estimated_near_boundary"):
+                                LOG.info("telegram_live_boundary_estimate event_key=%s message_id=%d", event_key, message_id)
                             timing = first_delivery_timing(event, datetime.fromisoformat(first_sent_at), message_time)
                             LOG.info("telegram_live_first_delivery_latency event_key=%(key)s message_id=%(id)d "
                                      "kind=%(kind)s card_minute=%(card_minute)s telegram_message_at=%(telegram_message_at)s "
@@ -520,6 +552,7 @@ class Delivery:
                 changed_status = edit.event_status != edit.previous_status
                 event = {**edit.event, "event_status": edit.event_status,
                          "current_delivery": changed_status or edit.event.get("current_delivery", False)}
+                event = self._with_boundary_notice(event)
                 photo = None
                 if edit.details_pending:
                     preview = self.store.map_preview(event["trfev"])

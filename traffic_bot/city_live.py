@@ -15,6 +15,7 @@ from time import monotonic, sleep
 
 from .__main__ import PollingInUse, check_owner_database, polling_lock, settings
 from .live import ManagedLiveExit
+from .watchdog import GRACE_SECONDS, terminate_worker_tree, worker_watchdog
 
 
 LOG = logging.getLogger(__name__)
@@ -84,13 +85,36 @@ def stop_monitor(stop_file):
 
 def run_worker(command, stop_file=STOP_FILE):
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    with subprocess.Popen(command, creationflags=flags) as worker:
+    manual = forced = False
+    deadline = None
+    with worker_watchdog() as (watchdog, env), subprocess.Popen(
+            command, creationflags=flags, start_new_session=os.name != "nt", env=env) as worker:
+        LOG.info("watchdog_started pid=%d stop=%s", worker.pid, stop_file.name)
         while True:
             try:
-                return worker.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                continue
+                try:
+                    result = worker.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    now = monotonic()
+                    manual = manual or stop_file.exists()
+                    if watchdog.paused and not manual:
+                        # The bot can remain up indefinitely with the map suspended.
+                        deadline = None
+                        continue
+                    if deadline is None and (manual or watchdog.stalled(now)):
+                        deadline = now + GRACE_SECONDS
+                    if deadline is not None and now >= deadline and (manual or not watchdog.paused):
+                        # Never start a replacement until wait() reaps this exact worker.
+                        forced = terminate_worker_tree(worker) or forced
+                        deadline = monotonic() + GRACE_SECONDS
+                    continue
+                if manual or stop_file.exists():
+                    return ManagedLiveExit.STOPPED
+                if watchdog.paused:
+                    return ManagedLiveExit.RESTRICTED
+                return ManagedLiveExit.RETRY if forced else result
             except KeyboardInterrupt:
+                manual = True
                 stop_monitor(stop_file)
 
 
@@ -110,6 +134,9 @@ def supervise(resume_live, *, owner_only=False, overview_zoom=11, north_sector=F
         if result in FINAL_EXIT_CODES or stop_file.exists():
             LOG.info("Процесс LIVE завершён · код %s", result)
             return result
+        if saved_restriction(supervisor.database):
+            LOG.warning("LIVE · сохранена пауза источника, автоматический перезапуск отменён")
+            return ManagedLiveExit.RESTRICTED
         if monotonic() - started >= STABLE_RUN_SECONDS:
             delay = START_DELAY
         LOG.warning("LIVE завершился с кодом %s. Повтор через %s с", result, delay)

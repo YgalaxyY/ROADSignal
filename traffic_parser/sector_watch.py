@@ -33,6 +33,7 @@ READY_SECONDS = 35
 RETRY_SECONDS = 30
 MAX_RETRY_SECONDS = 180
 HEARTBEAT_SECONDS = 30
+NO_FRAME_SECONDS = 3 * HEARTBEAT_SECONDS
 IO_BUDGET_MS = 600
 
 _GEOMETRY = """(map, selectors) => {
@@ -96,6 +97,7 @@ class SectorWatch:
         self.interval = profile.frame_interval_ms / 1000
         self.next_at = 0.0
         self.started_at = self.navigated_at = self.last_frame_at = None
+        self.awaiting_frame_since = None
         self.version = self.unavailable_since = None
         self.partial_since = None
         self.latest_city_generation = None
@@ -114,6 +116,7 @@ class SectorWatch:
     def close(self):
         self.background.close()
         self.started_at = self.navigated_at = self.unavailable_since = None
+        self.awaiting_frame_since = None
         self.partial_since = None
         self.refresh_version = None
         self.refresh_delay = ROAD_EVENT_REFRESH_SECONDS
@@ -186,7 +189,10 @@ class SectorWatch:
         if self.started_at is None:
             self.started_at = now
         if page is None:
-            if not allow_action or not self.adapter.action_ready(now) or not self.background.open():
+            if not allow_action or not self.adapter.action_ready(now):
+                return None
+            if not self.background.open():
+                self._retry("window_open")
                 return None
             page = self.background.page
         if page.is_closed():
@@ -199,6 +205,15 @@ class SectorWatch:
         if not allow_frame:
             return None
         self.next_at = now + self.interval
+        # A stuck balloon or continuously invalidated screenshot can leave
+        # geometry and layer checks green indefinitely. Reset this clock only
+        # for a verified full frame, never for a reload or partial observation.
+        if self.awaiting_frame_since is not None and now - self.awaiting_frame_since >= NO_FRAME_SECONDS:
+            self.adapter.check_halted()
+            if page.url != "about:blank":
+                self.adapter.check_access(page)
+            self._retry("no_verified_frame")
+            return None
         geometry = self._geometry()
         batch, generation, reason = self._batch()
         if geometry is None or reason != "partial":
@@ -222,7 +237,7 @@ class SectorWatch:
                 self.partial_since = self.partial_since or now
                 if now - self.partial_since >= ROAD_EVENT_INCOMPLETE_GRACE_SECONDS:
                     self._retry(reason, waited=now - self.navigated_at)
-                elif self.name in ("west", "east"):
+                elif self.name in ("west", "east") or self.source.tile_priority_pending(self.name):
                     # Preserve the normal retry deadline. During the grace
                     # period use only fully loaded neighbourhoods for new IDs.
                     tracker = getattr(self.adapter, f"{self.slot}_road_event_tiles")
@@ -275,6 +290,7 @@ class SectorWatch:
             self.close()
             return
         self.navigated_at = monotonic()
+        self.awaiting_frame_since = self.awaiting_frame_since or self.navigated_at
         self.partial_since = None
         self.last_wait_log = None
         LOG.info("sector_%s_navigate zoom=%s reload=%s", self.name, camera.zoom, reload)
@@ -397,6 +413,10 @@ class SectorWatch:
                  "sector_bounds": asdict(self.profile.overview), "sector_name": self.name}
         snapshot = ViewSnapshot(True, state, camera, png, observed_at=observed_at, source_state="ready",
                                 application_ready=True, data_freshness="confirmed", captured_monotonic=captured_at)
+        if self.source.tile_detection is not None:
+            matched = self.source.tile_detection.views[self.name].match(snapshot, hits)
+            if matched:
+                state["tile_positions"] = sorted(matched)
         if local_tiles is not None:
             # No full-frame counter, refresh signal, comparison archive or
             # reference image for these observations. Only a public card can
@@ -421,6 +441,7 @@ class SectorWatch:
         if gap is not None:
             self.longest_gap = max(self.longest_gap, gap)
         self.last_frame_at = captured_at
+        self.awaiting_frame_since = captured_at
         self.frames += 1
         self.retry_seconds = RETRY_SECONDS
         if (self.last_log_at is not None and batch == self.last_log_batch
@@ -457,11 +478,17 @@ class SectorGroup:
                       for name, profile in profiles.items()}
         self.source = source
         self.next_navigation = 0.0
+        self.first_center_attempt = None
 
     def _eligible(self):
-        # Expand only after a real, complete center frame has passed all checks.
+        # Start with the center. A persistent local failure must not disable
+        # both district views once the city overview itself is healthy.
         center = self.views.get("center")
-        return (center,) if center and not center.frames else self.views.values()
+        if center and not center.frames:
+            if (self.first_center_attempt is None or monotonic() - self.first_center_attempt < NO_FRAME_SECONDS
+                    or self.source.road_event_generation is None):
+                return (center,)
+        return self.views.values()
 
     def _target(self, now):
         if now < self.next_navigation:
@@ -470,6 +497,8 @@ class SectorGroup:
         for view in self._eligible():
             if view.started_at is None and now >= view.next_at:
                 view.started_at = now
+                if view.name == "center" and self.first_center_attempt is None:
+                    self.first_center_attempt = now
             since = view.navigation_wait_since(now)
             if since is not None:
                 pending.append((view.navigated_at is not None, since, view))
@@ -499,8 +528,17 @@ class SectorGroup:
         target = self._target(now)
         return target.navigation_wait_since(now) if target else None
 
-    def tick(self, *, allow_action, allow_frame, stop_event, refresh_only=False, except_page=None):
+    def tick(self, *, allow_action, allow_frame, stop_event, refresh_only=False, except_page=None,
+             priority_only=False):
         now = monotonic()
+        if allow_frame and self.source.tile_priority_pending():
+            for view in self._eligible():
+                if (view.navigated_at is not None and view.background.page is not except_page
+                        and self.source.tile_priority_pending(view.name)):
+                    view.next_at = min(view.next_at, now)
+                    return view.tick(allow_action=False, allow_frame=True, stop_event=stop_event)
+        if priority_only:
+            return None
         target = self._target(now) if allow_action else None
         adapter = self.source.controller.adapter
         if target and adapter.action_ready(now):

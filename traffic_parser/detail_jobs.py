@@ -9,7 +9,7 @@ from playwright.sync_api import Error as PlaywrightError
 
 from experiments.traffic_canvas.core import SourceHalted
 from .detail_neighbor import DetailNeighborRead
-from .detail_preview import DetailPreviewStepper
+from .detail_preview import MAX_STEP_MS, DetailPreviewStepper
 from .sector_card import SectorCardReader
 from .sector_refine import SectorRefinement
 from .sector_watch import SectorGroup
@@ -57,6 +57,7 @@ class CityDetailJobs:
             self.refinement.close()
         self.sector_priority_until = 0.0
         self.close_photo("monitor_stopped")
+        self.stepper.shutdown_encoder()
 
     def close_photo(self, reason=None):
         if reason and self.event is not None and self.attempt is not None:
@@ -137,6 +138,23 @@ class CityDetailJobs:
         if sector is not None and self.reader.clean_page and not self.reader.unread:
             self._offer_sector_frames()
         sector_free = sector is not None and not self.reader.busy
+        if source.tile_priority_pending():
+            # Inspect the signalled view before spending the next shared action
+            # on a reload or photo. Never navigate or scan unrelated sectors here.
+            if sector_free and not first_read_waiting and not source.tile_priority_pending("city"):
+                page = source.controller.page
+                try:
+                    if page is not None and not page.is_closed():
+                        adapter.check_access(page)
+                        frame = sector.tick(allow_action=False, allow_frame=True, priority_only=True,
+                                            stop_event=self.stop_event)
+                        if frame is not None:
+                            self.reader.observe(frame)
+                            self._offer_sector_frames()
+                except (PlaywrightError, ValueError) as error:
+                    adapter.check_halted()
+                    LOG.warning("sector_priority_frame_deferred reason=%s", type(error).__name__)
+            return
         warmup = (sector_free and sector.navigated_at is None and sector.started_at is not None
                   and source.overview_refresh_generation is not None
                   and (known_startup or source.last_city_attempt or source.overview_reloaded_at))
@@ -215,7 +233,7 @@ class CityDetailJobs:
                 and now - self.photo_selected_at >= PHOTO_PRIORITY_WAIT_SECONDS
                 and (self.last_photo_navigation_at is None or now - self.last_photo_navigation_at >= 2 * interval)
                 and not (self.refinement is not None and self.refinement.due)
-                and not self.sector_has_priority(now))
+                and not self.sector_has_priority(now) and not self.source.tile_priority_pending())
 
     def sector_navigation_before_photo(self, now):
         if self.sector is None or self.reader.busy or (self.refinement is not None and self.refinement.due):
@@ -445,6 +463,8 @@ class CityDetailJobs:
                 if refresh_since is not None:
                     before = source.controller.adapter.last_action
                     sector_navigation = True
+                if source.tile_priority_pending():
+                    sector_navigation = False
                 frame = self.sector.tick(allow_action=sector_navigation,
                                          allow_frame=True, stop_event=self.stop_event)
                 if refresh_since is not None:
@@ -500,7 +520,8 @@ class CityDetailJobs:
                     allow_action = False
         if self.event is None:
             if self.stepper.neighbor_pending:
-                self.stepper.step_neighbor(allow_action=allow_action, stop_event=self.stop_event)
+                self.stepper.step_neighbor(allow_action=allow_action and not source.tile_priority_pending(),
+                                           stop_event=self.stop_event)
             return False
         photo_turn = photo_reserved or (background_slot and not refinement_due and self.photo_before_city(monotonic()))
         return self._advance_photo(confirmed, allow_action=allow_action or photo_turn,
@@ -535,9 +556,20 @@ class CityDetailJobs:
             LOG.info("background_marker_location_stored trfev=%s method=%s", identifier, location.method)
             return True
 
-        previous_action = source.controller.adapter.last_action
-        result = self.stepper.step(self.event, allow_action=allow_action, begin_attempt=begin_attempt,
-                                   allow_setup=True, allow_capture=True, on_location=on_location,
+        adapter = source.controller.adapter
+        previous_action = adapter.last_action
+        # A screenshot is passive but can still occupy the owner thread. Fit
+        # it inside the shared cooldown if an unread marker is waiting. The
+        # finished worker result can be collected even on a deferred turn.
+        now = monotonic()
+        unread = ((self.reader is not None and self.reader.unread)
+                  or any(not source.recently_read_for_refresh(position, now)
+                         for position in source.unread_overview_positions - source.overview_attempt_times.keys()))
+        priority = source.tile_priority_pending()
+        allow_capture = not priority and not (unread and adapter.action_ready(now + MAX_STEP_MS / 1000))
+        result = self.stepper.step(self.event, allow_action=allow_action and not priority and not unread,
+                                   begin_attempt=begin_attempt, allow_setup=True, allow_capture=allow_capture,
+                                   on_location=on_location,
                                    stop_event=self.stop_event)
         if photo_reserved and source.controller.adapter.last_action != previous_action:
             source.last_maintenance_city_slot = source.controller.adapter.last_action

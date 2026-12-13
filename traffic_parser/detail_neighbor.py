@@ -60,7 +60,7 @@ class _Candidate:
     parent_id: str
     parent_card: dict
     geometry: dict
-    hit: Detection
+    hit: Detection | None
     overview: ViewSnapshot
     area: str
     required: frozenset[RoadEventTile]
@@ -98,7 +98,8 @@ class DetailNeighborRead:
             return None
         return coverage.version, coverage.revision
 
-    def offer(self, *, page, region, camera, parent_id, parent_card, geometry, png):
+    def prepare(self, *, page, region, camera, parent_id, parent_card, geometry):
+        """Bind the capture to its original layer *before* handing the pixels to OpenCV."""
         self.reset()
         self.adapter.require_event_access()
         overview = self.source.snapshot
@@ -113,22 +114,24 @@ class DetailNeighborRead:
         revision = self._fresh_revision(required)
         if revision is None:
             return False
-        image = decode_image(png)
-        if image.shape != (round(geometry["height"]), round(geometry["width"])):
-            return False
-        hit = _separate_hit(self.source.detail_detector(image), geometry)
-        if hit is None:
-            return False
         expires = time.monotonic() + (self.source.profile.min_interval_ms + DIRECT_CARD_SWITCH_TIMEOUT_MS) / 1000
-        self.job = _Candidate(page, region, camera, parent_id, parent_card, geometry, hit, overview,
+        self.job = _Candidate(page, region, camera, parent_id, parent_card, geometry, None, overview,
                               self.source.area_id, required, revision, expires, datetime.now(timezone.utc).isoformat())
         return True
+
+    def offer(self, hits):
+        job = self.job
+        if (job is None or not hits or time.monotonic() >= job.expires
+                or job.page is not self.adapter.detail_page or self._fresh_revision(job.required) != job.revision):
+            return False
+        job.hit = _separate_hit(hits, job.geometry)
+        return job.hit is not None
 
     def step(self, *, allow_action, budget_ms, stop_event=None):
         job = self.job
         self.adapter.require_event_access()
         now = time.monotonic()
-        if (job is None or now >= job.expires or self.source.area_id != job.area
+        if (job is None or job.hit is None or now >= job.expires or self.source.area_id != job.area
                 or self.source.on_detail_card is None or (stop_event is not None and stop_event.is_set())
                 or job.page is not self.adapter.detail_page or job.page.is_closed()):
             return "failed"

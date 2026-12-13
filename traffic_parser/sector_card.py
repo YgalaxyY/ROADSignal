@@ -175,7 +175,10 @@ class SectorCardReader:
         if not candidates:
             return False
         # A balloon opens above its marker. Reading the upper neighbour first keeps the lower one clickable.
-        self.hit = min(candidates, key=lambda item: (item[0], item[1].y, -item[1].score))[1]
+        tile_positions = self.frame.snapshot.camera.get("tile_positions", ())
+        self.hit = min(candidates, key=lambda item: (
+            item[0], (item[1].x, item[1].y) not in tile_positions, item[1].y, -item[1].score,
+        ))[1]
         self.phase, self.previous_card = "click", previous
         # Waiting for the shared action slot does not consume the card read
         # timeout. step() checks the full batch and _click() rechecks pixels.

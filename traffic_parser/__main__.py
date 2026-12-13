@@ -32,6 +32,7 @@ from .history import ParserState, utc_now
 from .live_profile import VIEW_MIN_INTERVAL_MS, LiveProfile
 from .overview_archive import CityOverviewArchive
 from .sector_refine import MAX_QUEUED
+from .tile_detection import TileDetection
 from .sources import CITY_SCENARIO, DEFAULT_REPLAY_MANIFEST, PILOT, REPLAY_RECORDING_DIR, pilot_steps, plan_report
 from .yandex import ROAD_EVENT_MAX_AGE, YandexMapAdapter, YandexMapsSource
 
@@ -189,6 +190,10 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                                          reference_path=state_path if save_sector_reference else None,
                                          first_delivery_pending=first_delivery_pending)
             cleanup.callback(detail_jobs.close)
+            if source.profile.overview is not None and source.profile.camera.zoom in (11, 12):
+                source.tile_detection = TileDetection(source, detector, detail_jobs.sector)
+                cleanup.callback(setattr, source, "tile_detection", None)
+                cleanup.callback(source.tile_detection.close)
             if detail_jobs.sector is not None:
                 cleanup.callback(detail_jobs.sector.close_archives)
             source.background_before_city = detail_jobs.background_before_city

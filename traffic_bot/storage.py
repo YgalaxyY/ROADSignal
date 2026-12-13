@@ -336,8 +336,18 @@ class TelegramStore:
             value, = db.execute("SELECT live_restriction FROM telegram_settings WHERE slot = 1").fetchone()
         return json.loads(value) if value is not None else None
 
-    def set_live_restriction(self, reason: str | None):
-        value = json.dumps({"reason": reason, "observed_at": utc_now()}, ensure_ascii=False) if reason else None
+    def set_live_restriction(self, reason: str | None, *, retry_after: str | None = None):
+        record = {"reason": reason, "observed_at": utc_now()}
+        if retry_after:
+            # YandexMapAdapter normalizes Retry-After to seconds or an ISO HTTP date.
+            if retry_after.isdecimal():
+                record["retry_not_before"] = time.time() + int(retry_after)
+            else:
+                date = datetime.fromisoformat(retry_after)
+                if date.tzinfo is None:
+                    date = date.replace(tzinfo=timezone.utc)
+                record["retry_not_before"] = date.timestamp()
+        value = json.dumps(record, ensure_ascii=False) if reason else None
         with self.connection() as db:
             db.execute("UPDATE telegram_settings SET live_restriction = ? WHERE slot = 1", (value,))
 
