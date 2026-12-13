@@ -106,13 +106,11 @@ class VectorAlerts:
                 try:
                     if self.state.has_seen(event.identifier):
                         continue
-                    # The first point on z12 has been checked against the
-                    # public card and PNG. Validate other offsets on the
-                    # same live rendering before assigning them to an ID.
-                    if (event.feature_index or key.z != 12) and not view.vector_pixel(key, signal["version"], event):
-                        retry.append(event)
-                        continue
-                    self._offer(key, event, signal, generation, view, request)
+                    # The same ID can be suppressed in both z12 and z13
+                    # imagery. The typed feature carries its own point and
+                    # two matching IDs, independent of symbol placement.
+                    self._offer(key, event, dict(signal, feature_index=event.feature_index),
+                                generation, view, request)
                 except (sqlite3.Error, PlaywrightError) as error:
                     self.source.controller.adapter.check_halted()
                     LOG.warning("vector_deferred view=%s error=%s", view.name, type(error).__name__)

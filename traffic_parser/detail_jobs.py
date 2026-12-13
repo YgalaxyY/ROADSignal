@@ -176,6 +176,22 @@ class CityDetailJobs:
                 adapter.check_halted()
                 LOG.warning("sector_pre_capture_deferred reason=%s", type(error).__name__)
                 return
+        # A text already reached Telegram. Let its public card use one
+        # action after three intervals, before more routine sector reloads.
+        # Never take an unread pin's turn or interrupt a card being read.
+        if (self.photo_selected_at is not None and now - self.photo_selected_at >= 3 * interval
+                and not first_read_waiting and not source.parked_overview_card
+                and (self.reader is None or not self.reader.busy)
+                and self.photo_navigation_before_capture(now)):
+            try:
+                page = source.controller.page
+                if page is not None and not page.is_closed():
+                    adapter.check_access(page)
+                    if self.navigate_waiting_photo(now):
+                        return
+            except PlaywrightError:
+                adapter.check_halted()
+                return
         # A complete city read is not a prerequisite for servicing an
         # overdue window. The adapter still owns the common action interval.
         if self._service_aged_sector(now, first_read_waiting):

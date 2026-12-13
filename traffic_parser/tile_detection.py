@@ -93,7 +93,6 @@ class _Camera:
         self.cy = fractional_row(profile.camera.latitude, side) * SIDE
         self.offset_y = ICON_OFFSET_Y.get(int(profile.camera.zoom), 0)
         self.images = {}
-        self.vector_matches = {}
         self.hints = {}
         # Keep the union of positions in two successive layers. A redraw
         # may be blank for several frames, even after transport completed.
@@ -124,27 +123,6 @@ class _Camera:
         return tuple((key.x * SIDE + h.x - PAD - self.cx, key.y * SIDE + h.y - PAD - self.cy)
                      for h in self.detector(patch)
                      if PAD // 2 <= h.x < SIDE + PAD * 1.5 and PAD // 2 <= h.y < SIDE + PAD * 1.5)
-
-    def vector_pixel(self, key, version, event):
-        image = self.images.get(key)
-        if not image or image.version != version or not self.tracker.is_current(key, image.revision):
-            return False
-        # The public road-event pin is anchored at the bottom of its
-        # glyph. The vector point is 13 CSS pixels below the PNG centre.
-        xy = (key.x * SIDE + event.x - self.cx, key.y * SIDE + event.y - 13 - self.cy)
-        # A seam may be completed by another transfer. Do not re-run the
-        # detector on unchanged pixels on every polling tick.
-        revisions = tuple(tile.revision for other, tile in self.images.items()
-                          if abs(other.x - key.x) <= 1 and abs(other.y - key.y) <= 1
-                          and tile.version == version and self.tracker.is_current(other, tile.revision))
-        if self.vector_matches.get(key, (None,))[0] != revisions:
-            try:
-                hits = self._find(key, version)
-            except (ValueError, cv.error):
-                hits = ()
-                self.counts["errors"] += 1
-            self.vector_matches[key] = revisions, hits
-        return sum(_near(xy, point) for point in self.vector_matches[key][1]) == 1
 
     def advance(self):
         key, transfer = self.tracker.ready_images.popitem(last=False)
@@ -382,5 +360,4 @@ class TileDetection:
             view.tracker.watch_images = frozenset()
             view.tracker.ready_images.clear()
             view.images.clear()
-            view.vector_matches.clear()
         self.vectors = None

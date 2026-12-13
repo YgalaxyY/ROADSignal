@@ -107,8 +107,8 @@ def decode_events(data: bytes) -> tuple[VectorAccident, ...]:
             or not {b"eventType", b"eventTags", b"future", b"road_events_id"}.issubset(keys)):
         raise ValueError("Unknown trfe keys")
     values = [_message(item) for item in tile.get(5, ())]
-    # Signed ZigZag offsets relative to the 256-pixel tile centre. Callers
-    # verify the position against the same generation's visible markers.
+    # Each point is relative to the 256-pixel tile centre, including
+    # subsequent features. A z12 third point matched the same ID at z14.
     points = [128 + ((v >> 1) ^ -(v & 1)) for v in _packed(_one(tile, 2))]
     if len(points) != 2 * len(features) or any(not 0 <= v < 256 for v in points):
         raise ValueError("Invalid trfe point coordinates")
