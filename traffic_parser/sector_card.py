@@ -70,6 +70,8 @@ class SectorCardReader:
         self.confirmed_id = None
         self.pending.clear()
         self.outside.clear()
+        self.views.clear()
+        self.sightings.clear()
 
     def release_repeat(self):
         if self.clean_page and not self.unread:
@@ -217,7 +219,7 @@ class SectorCardReader:
                           else "done")
             elif self.phase == "read":
                 result = self._read(deadline, stop_event)
-            elif allow_action and budget_ms > 0 and self.adapter.action_ready(time.monotonic()):
+            elif allow_action and budget_ms > 0 and self.adapter.action_ready(time.monotonic(), slot):
                 result = (self._click(deadline, stop_event) if self.phase == "click"
                           else self._close_card(deadline, stop_event))
             else:

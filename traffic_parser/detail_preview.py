@@ -773,7 +773,7 @@ class DetailPreviewStepper(BackgroundMapPage):
             elif self.navigated_at is None:
                 result = self._wait("navigation_slot")
                 if self.page is None:
-                    if not allow_action or not self.adapter.action_ready(time.monotonic()):
+                    if not allow_action or not self.adapter.action_ready(time.monotonic(), self.slot):
                         return result
                     if not self.open():
                         return self._wait("page_slot")
@@ -788,7 +788,7 @@ class DetailPreviewStepper(BackgroundMapPage):
                 if self.location_only and not self.navigation_prepared:
                     self.close()
                     return self._wait("location_window_setup")
-                if allow_action and self.adapter.action_ready(time.monotonic()):
+                if allow_action and self.adapter.action_ready(time.monotonic(), self.slot):
                     if not self.location_only:
                         self.generation_floor = self.source.road_event_generation
                         observed = event.get("road_event_generation")

@@ -21,6 +21,7 @@ from experiments.traffic_canvas.probe import decode_image
 from traffic_parser.city_boundary import CityBoundary
 from traffic_parser.live_profile import LiveProfile
 from traffic_parser.osm_roads import OsmRoads
+from traffic_parser.sector_plan import SECTOR_MODES, sector_profiles
 
 from .bot import TelegramHandlers, log_update_error, show_id, telegram_id
 from .live import PHOTO_PILOT_CYCLES, LiveBrowserStartupError, LiveMonitor, ManagedLiveExit
@@ -106,7 +107,8 @@ def main():
     parser.add_argument("--live-boundary", type=Path, help="Ограничить отправку ДТП полигоном города GeoJSON.")
     views = parser.add_mutually_exclusive_group()
     views.add_argument("--north-sector", action="store_true", help="Добавить проверенный северный вид z15.")
-    views.add_argument("--sectors", choices=("center", "districts"), help="Центр или центр и два сектора города.")
+    views.add_argument("--sectors", choices=SECTOR_MODES,
+                       help="Центр, центр с западом и востоком или шесть видов с севером и югом.")
     parser.add_argument("--resume-live", action="store_true", help="Возобновить чтение после сохранённой паузы.")
     parser.add_argument("--channel", choices=("chrome", "msedge", "chromium"))
     parser.add_argument("--headed", action="store_true", help="Запустить браузер LIVE с видимым окном.")
@@ -192,7 +194,6 @@ def main():
                 check_owner_database(db_path, admin_id, allow_other_recipients=managed_live)
             profile = LiveProfile.load(args.live_profile)
             if args.sectors:
-                from traffic_parser.sector_plan import sector_profiles
                 sector_profile = sector_profiles(profile, args.sectors)
             if args.north_sector:
                 sector_profile = LiveProfile.load(Path("traffic_parser/yandex-live.krasnodar-north.toml"))

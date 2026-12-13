@@ -182,7 +182,7 @@ class SectorWatch:
                 page = self.background.page
                 now = monotonic()
                 if (self.navigation_wait_since(now) is None
-                        or not self.adapter.action_ready(now) or self._geometry() is None):
+                        or not self.adapter.action_ready(now, self.slot) or self._geometry() is None):
                     return None
                 batch, generation, reason = self._batch()
                 if generation is not None and (batch or reason == "stale_version"):
@@ -218,7 +218,7 @@ class SectorWatch:
         if self.started_at is None:
             self.started_at = now
         if page is None:
-            if not allow_action or not self.adapter.action_ready(now):
+            if not allow_action or not self.adapter.action_ready(now, self.slot):
                 return None
             if not self.background.open():
                 self._retry("window_open")
@@ -228,7 +228,7 @@ class SectorWatch:
             self._retry("page_closed")
             return None
         if self.navigated_at is None:
-            if allow_action and self.adapter.action_ready(now):
+            if allow_action and self.adapter.action_ready(now, self.slot):
                 self._navigate(page, stop_event)
             return None
         if not allow_frame:
@@ -298,7 +298,8 @@ class SectorWatch:
                 return "newer_peer"
             if clock.painting(self.name, generation, now):
                 return None
-        if self.latest_city_generation is not None and generation < self.latest_city_generation:
+        if (self.latest_city_generation is not None and generation < self.latest_city_generation
+                and (clock is None or not clock.followed(self.name, self.latest_city_generation))):
             return "behind_city"
         if (now - self.navigated_at >= LAYER_RECHECK_SECONDS and
                 (datetime.now(timezone.utc) - generation).total_seconds() >= LAYER_RECHECK_SECONDS):
@@ -311,7 +312,7 @@ class SectorWatch:
             LOG.info("sector_%s_refresh_requested reason=%s version=%s city_version=%s",
                      self.name, reason, generation, self.latest_city_generation)
         if not (allow_action and self.navigation_wait_since(now) is not None
-                and self.adapter.action_ready(monotonic())):
+                and self.adapter.action_ready(monotonic(), self.slot)):
             return False
         if self.refresh_version is not None and generation <= self.refresh_version:
             self.refresh_delay = min(MAX_RETRY_SECONDS, 2 * self.refresh_delay)
@@ -537,8 +538,8 @@ class SectorGroup:
         now = monotonic()
         if self.boundary_view is not None and now < self.boundary_until:
             return
-        for view in self._eligible():
-            if view.name in ("west", "east") and view.profile.overview.contains(point):
+        for view in sorted(self._eligible(), key=lambda item: -item.profile.camera.zoom):
+            if view.profile.overview.contains(point):
                 self.boundary_view = view
                 self.boundary_until = now + 3 * self.source.profile.min_interval_ms / 1000
                 LOG.info("sector_boundary_preference view=%s trfev=%s", view.name, event["trfev"])
@@ -554,9 +555,12 @@ class SectorGroup:
                 return (center,)
         return self.views.values()
 
-    def _target(self, now, except_page=None):
+    def _target(self, now, except_page=None, *, exclude=()):
         pending = []
         for view in self._eligible():
+            if view.name in exclude or (view.adapter.independent_views
+                                        and not view.adapter.action_ready(now, view.slot)):
+                continue
             if view.started_at is None and now >= view.next_at:
                 view.started_at = now
                 if view.name == "center" and self.first_center_attempt is None:
@@ -615,7 +619,7 @@ class SectorGroup:
     def _navigation_used(self, at, target):
         if target is self.boundary_view:
             self.boundary_view = None
-        if len(self.views) > 1:
+        if len(self.views) > 1 and not self.source.controller.adapter.independent_views:
             # Leave one shared turn for city work between sector loads.
             self.next_navigation = at + 2 * self.source.profile.min_interval_ms / 1000
 

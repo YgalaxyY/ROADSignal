@@ -13,6 +13,8 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from time import monotonic, sleep
 
+from traffic_parser.sector_plan import SECTOR_MODES
+
 from .__main__ import PollingInUse, check_owner_database, polling_lock, settings
 from .live import ManagedLiveExit
 from .watchdog import GRACE_SECONDS, terminate_worker_tree, worker_watchdog
@@ -157,8 +159,9 @@ def main():
                         help="масштаб обзора. Без параметров городской запуск использует z12 и три участка")
     views = parser.add_mutually_exclusive_group()
     views.add_argument("--north-sector", action="store_true", help="Отдельный северный участок на z15.")
-    views.add_argument("--sectors", choices=("center", "districts"),
-                       help="С обзором z12 наблюдать центр z15 или центр и обе половины города z13.")
+    views.add_argument("--sectors", choices=SECTOR_MODES,
+                       help="К обзору z12 добавить центр z15 (center), также запад и восток z13 (districts) "
+                            "или все эти участки с севером z15 и югом z14 (six).")
     audience = parser.add_mutually_exclusive_group()
     audience.add_argument("--owner-pilot-db", type=Path, metavar="PATH",
                           help="Использовать существующую отдельную базу пилота владельца.")

@@ -1,4 +1,4 @@
-"""Fixed secondary views of the Krasnodar map, sharing the city action budget."""
+"""Fixed secondary views of the Krasnodar map."""
 
 from dataclasses import replace
 from pathlib import Path
@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 from experiments.traffic_canvas.coverage import Bounds, project, unproject
 
 from .live_profile import Camera, LiveProfile, REGIONAL_MAP_HOST, is_krasnodar_traffic_page
-from .yandex import GRID_EDGE_X_CSS, GRID_EDGE_Y_CSS
+from .yandex import GRID_EDGE_X_CSS, GRID_EDGE_Y_CSS, SECTOR_ZOOMS, YandexMapAdapter
 
 
 SIDEBAR_WIDTH_CSS = 420
@@ -15,6 +15,10 @@ LOCAL_VIEWPORT = (1280, 900)
 DISTRICT_VIEWPORT = (1760, 2100)
 CITY_BOUNDS = Bounds(38.76, 44.96, 39.16, 45.19)
 CENTER_BOUNDS = Bounds(38.963, 45.026, 38.996, 45.0485)
+# Include the concentration of real sightings just below the center camera,
+# with some overlap across its southern edge. The two z13 views stay intact.
+SOUTH_BOUNDS = Bounds(38.973, 45.009, 39.038, 45.0315)
+SECTOR_MODES = ("center", "districts", "six")
 
 
 def _view(city: LiveProfile, bounds: Bounds, zoom: int, viewport: tuple[int, int]) -> LiveProfile:
@@ -43,28 +47,38 @@ def _check(city: LiveProfile, profile: LiveProfile) -> None:
         raise ValueError("Участок выходит за безопасные поля окна карты.")
 
 
+def _north() -> LiveProfile:
+    north = LiveProfile.load(Path(__file__).with_name("yandex-live.krasnodar-north.toml"))
+    return replace(north, overview_viewport=LOCAL_VIEWPORT)
+
+
 def sector_profiles(city: LiveProfile, mode: str) -> dict[str, LiveProfile]:
-    """Return one legacy north view, one central view, or center plus both city halves."""
+    """Return secondary views only. The six-view mode includes the main city camera."""
     parts = urlsplit(city.url)
     if (parts.hostname != REGIONAL_MAP_HOST or not is_krasnodar_traffic_page(parts)
             or parts.query or parts.fragment or city.min_interval_ms <= 0):
         raise ValueError("Нужен городской профиль дорожных событий Краснодара с допустимым интервалом.")
     if mode == "north":
-        north = LiveProfile.load(Path(__file__).with_name("yandex-live.krasnodar-north.toml"))
-        profiles = {"north": replace(north, overview_viewport=LOCAL_VIEWPORT)}
-    elif mode in ("center", "districts"):
+        profiles = {"north": _north()}
+    elif mode in SECTOR_MODES:
         if city.camera.zoom != 12 or city.overview != CITY_BOUNDS:
             raise ValueError("Для участков нужен обзор Краснодара z12 со штатными границами.")
         profiles = {"center": _view(city, CENTER_BOUNDS, 15, LOCAL_VIEWPORT)}
-        if mode == "districts":
+        if mode in ("districts", "six"):
             # The 0.02° overlap keeps markers near the split visible in both views.
             area = city.overview
             west = Bounds(area.west, area.south, 38.97, area.north)
             east = Bounds(38.95, area.south, area.east, area.north)
             profiles["west"] = _view(city, west, 13, DISTRICT_VIEWPORT)
             profiles["east"] = _view(city, east, 13, DISTRICT_VIEWPORT)
+        if mode == "six":
+            profiles["north"] = _north()
+            profiles["south"] = _view(city, SOUTH_BOUNDS, 14, LOCAL_VIEWPORT)
     else:
         raise ValueError(f"Неизвестный режим обзора участков: {mode}")
-    for profile in profiles.values():
+    for name, profile in profiles.items():
+        slot = "sector" if name == "north" else name
+        if SECTOR_ZOOMS.get(name) != profile.camera.zoom or slot not in YandexMapAdapter.background_slots:
+            raise ValueError(f"Масштаб или окно участка «{name}» не поддерживается адаптером карты.")
         _check(city, profile)
     return profiles

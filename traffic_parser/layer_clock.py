@@ -62,6 +62,11 @@ class LayerClock:
         received = self.views.get(view)
         return bool(received and png and received[0] > png and now < received[1] + PAINT_GRACE)
 
+    def followed(self, view, generation):
+        """A peer-triggered reload already targeted this generation or a later one."""
+        last = self.attempted.get(view)
+        return last is not None and last >= generation
+
     def city_deadline(self, png, regular, now, interval):
         """Shift only a healthy, stationary recheck by at most one action slot."""
         lead = self.catching_up("city", png, now)

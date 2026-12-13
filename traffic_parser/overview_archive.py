@@ -30,7 +30,7 @@ class CityFrame:
 
 class CityOverviewArchive:
     def __init__(self, parser_path, sector=None):
-        if sector is not None and sector not in ("center", "west", "east", "north"):
+        if sector is not None and sector not in ("center", "west", "east", "north", "south"):
             raise ValueError("Неизвестный участок для архива кадров.")
         parser_path = Path(parser_path)
         self.directory = parser_path.with_name(f"{parser_path.stem}-overview-frames")

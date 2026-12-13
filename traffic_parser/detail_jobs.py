@@ -13,6 +13,7 @@ from .detail_preview import MAX_STEP_MS, DetailPreviewStepper
 from .sector_card import SectorCardReader
 from .sector_refine import SectorRefinement
 from .sector_watch import SectorGroup
+from .window_schedule import WindowSchedule
 
 
 LOG = logging.getLogger(__name__)
@@ -30,6 +31,8 @@ class CityDetailJobs:
         self.stop_event = stop_event
         self.stepper = DetailPreviewStepper(source, neighbor_reader=DetailNeighborRead(source))
         self.sector = SectorGroup(source, sector_profile, reference_path) if sector_profile is not None else None
+        self.windows = (WindowSchedule(source, self.sector, stop_event)
+                        if self.sector and "south" in self.sector.views else None)
         self.reader = SectorCardReader(source) if self.sector is not None else None
         self.refinement = (SectorRefinement(source, first_delivery_pending, state=state)
                            if enable_refinement or self.sector is not None else None)
@@ -55,6 +58,8 @@ class CityDetailJobs:
         self.next_queue_check = 0.0
 
     def close(self):
+        if self.windows is not None:
+            self.windows.close()
         if self.sector is not None:
             self.reader.reset()
             self.sector.close()
@@ -82,12 +87,16 @@ class CityDetailJobs:
                     and (self.reader.unread or now < self.sector_priority_until))
 
     def sector_has_priority(self, now):
+        if self.windows is not None:
+            return False
         return self.source.first_delivery_city_slot or self.sector_click_ready(now)
 
     def request_location(self, event, *, restoring=False):
         return self.refinement is not None and self.refinement.offer(event, restoring=restoring)
 
     def sector_before_city(self, now, *, first_read_waiting=False):
+        if self.windows is not None:
+            return False
         if self.reader is None or (first_read_waiting and (
                 not self.reader.unread or self.source.fresh_city_read(now))):
             return False
@@ -147,6 +156,8 @@ class CityDetailJobs:
         return serviced
 
     def service_before_capture(self, *, first_read_waiting=False, known_startup=False):
+        if self.windows is not None:
+            return
         source = self.source
         sector = self.sector
         adapter = source.controller.adapter
@@ -295,6 +306,8 @@ class CityDetailJobs:
                      adapter.last_action - requested, source.parked_overview_card is not None, bool(warmup))
 
     def first_delivery_before_city(self, now):
+        if self.windows is not None:
+            return None
         interval = self.source.profile.min_interval_ms / 1000
         if (self.refinement is None or not self.refinement.awaiting_navigation or self.event is not None
                 or not (self.source.last_city_attempt > self.last_refinement_attempt
@@ -466,6 +479,8 @@ class CityDetailJobs:
         return None
 
     def background_before_city(self, now, *, overdue_background_only=False, overdue_sector_only=False):
+        if self.windows is not None:
+            return None
         if overdue_sector_only:
             return self.overdue_sector_refresh(now, recovery=True)
         if overdue_background_only:
@@ -542,7 +557,7 @@ class CityDetailJobs:
         self.event = candidate
         self.photo_confirmed_at = now if identifier in confirmed else None
         self.stepper.prepare(candidate)
-        next_action = (self.source.controller.adapter.last_action or 0) + self.source.profile.min_interval_ms / 1000
+        next_action = (self.source.controller.adapter.last_window_action("detail") or 0) + self.source.profile.min_interval_ms / 1000
         LOG.info("background_marker_job_ready trfev=%s city_full=%s current_confirmation=%s reused_window=%s "
                  "shared_cooldown_s=%.2f", identifier, full, identifier in confirmed, reused, max(0, next_action - now))
 
@@ -609,6 +624,22 @@ class CityDetailJobs:
         refinement_due = self.refinement is not None and self.refinement.due
         if not refinement_due:
             self.select_photo_job(waiting, confirmed, full, now)
+        if self.windows is not None:
+            # Only refinement and a photo share the detail page. Neither
+            # reserves a city or district action, even during a close-up.
+            changed = False
+            if refinement_due and self.event is None and self.on_sector_location is not None:
+                if self.stepper.neighbor_pending:
+                    self.close_photo()
+                changed = self.refinement.step(allow_action=True, stop_event=self.stop_event,
+                                               on_location=self.on_sector_location)
+            elif self.event is not None:
+                changed = self._advance_photo(confirmed, allow_action=True, photo_turn=False, photo_reserved=False)
+            elif self.stepper.neighbor_pending:
+                self.stepper.step_neighbor(allow_action=True, stop_event=self.stop_event)
+            self.windows.advance()
+            return changed
+        if not refinement_due:
             if self.event and self._service_confirmed_photo(now, old_city_pins=source.first_city_read_waiting()):
                 # The photo is already navigating. Keep polling the other
                 # views passively, never wait on their shared cooldown here.
@@ -797,11 +828,13 @@ class CityDetailJobs:
             adapter.drain_vectors()
             adapter.check_halted()
         priority = source.tile_priority_pending()
-        allow_capture = not ((priority or unread) and adapter.action_ready(monotonic() + MAX_STEP_MS / 1000))
+        allow_capture = self.windows is not None or not (
+            (priority or unread) and adapter.action_ready(monotonic() + MAX_STEP_MS / 1000))
         reserved_turn = (allow_action and photo_reserved and (yield_old or self._photo_turn_due(now))
                          and self.photo_wait_reason(now) is None)
         budget_ms = MAX_STEP_MS if deadline is None else min(MAX_STEP_MS, int((deadline - monotonic()) * 1_000))
-        result = self.stepper.step(self.event, allow_action=reserved_turn or (allow_action and not priority and not unread),
+        can_navigate = reserved_turn or (allow_action and (self.windows is not None or not (priority or unread)))
+        result = self.stepper.step(self.event, allow_action=can_navigate,
                                    begin_attempt=begin_attempt, allow_setup=True, allow_capture=allow_capture,
                                    on_location=on_location, budget_ms=budget_ms,
                                    stop_event=self.stop_event)

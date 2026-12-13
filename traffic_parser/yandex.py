@@ -51,7 +51,7 @@ GRID_PAN_MARGIN_CSS = 80
 GRID_PAN_TOLERANCE_CSS = 4
 GRID_PROBE_X_CSS = 96
 GRID_PROBE_Y_CSS = 64
-SECTOR_ZOOMS = {"north": 15, "center": 15, "west": 13, "east": 13}
+SECTOR_ZOOMS = {"north": 15, "south": 14, "center": 15, "west": 13, "east": 13}
 OVERVIEW_MARKER_RECHECK_SECONDS = 120
 OVERVIEW_RESERVATION_POSITION_EPSILON_CSS = 1e-4
 OVERVIEW_MARKER_SEPARATION_CSS = 24
@@ -254,7 +254,7 @@ class FreshCardReader:
 
 class YandexMapAdapter:
     data_freshness = "unverified"
-    background_slots = ("detail", "sector", "center", "west", "east")
+    background_slots = ("detail", "sector", "center", "west", "east", "south")
 
     def __init__(self, profile):
         self.profile = profile
@@ -273,6 +273,8 @@ class YandexMapAdapter:
             setattr(self, f"{slot}_road_event_tiles", RoadEventTiles())
         self._background_owners = {}
         self.last_action = None
+        self.independent_views = False
+        self._window_actions = {}
         self.target = profile.camera
         self.card_reader = FreshCardReader(profile.close_selector, self.check_access, self.perform_action)
         self.marker_lookup_host = None
@@ -531,10 +533,16 @@ class YandexMapAdapter:
                 self.drain_vectors()
                 return
 
+    def last_window_action(self, slot=None):
+        # A slot, unlike a page instance, survives closing/reopening a view.
+        return self._window_actions.get(slot) if self.independent_views else self.last_action
+
     def perform_action(self, page, operation, *args, **kwargs):
         self.check_halted()
-        if self.last_action is not None:
-            remaining = self.profile.min_interval_ms / 1000 - (time.monotonic() - self.last_action)
+        slot = next((name for name in self._background_owners if page is getattr(self, f"{name}_page")), None)
+        previous = self.last_window_action(slot)
+        if previous is not None:
+            remaining = self.profile.min_interval_ms / 1000 - (time.monotonic() - previous)
             if self.drain_vectors is not None:
                 deadline = time.monotonic() + remaining
                 while remaining > 0.25:
@@ -551,9 +559,11 @@ class YandexMapAdapter:
             return operation(*args, **kwargs)
         finally:
             self.last_action = time.monotonic()
+            self._window_actions[slot] = self.last_action
 
-    def action_ready(self, now):
-        return self.last_action is None or now - self.last_action >= self.profile.min_interval_ms / 1000
+    def action_ready(self, now, slot=None):
+        previous = self.last_window_action(slot)
+        return previous is None or now - previous >= self.profile.min_interval_ms / 1000
 
     def navigate(self, page, operation, *args):
         self.check_halted()
@@ -686,7 +696,13 @@ class YandexMapAdapter:
                 if button.count():
                     raise
 
-        self.perform_action(page, click_if_visible)
+        if self.independent_views:
+            # Dismissing a local consent overlay is not a map refresh or a card read.
+            self.check_access(page)
+            click_if_visible()
+            self.check_halted()
+        else:
+            self.perform_action(page, click_if_visible)
         button.wait_for(state="hidden", timeout=timeout_ms)
         LOG.info("map_cookie_banner_closed selection=essential")
 
@@ -1023,6 +1039,7 @@ class YandexMapsSource:
         self.sector_before_city = None
         self.service_before_capture = None
         self.service_photo_idle = None
+        self.service_sector_idle = None
         self.tile_detection = None
         self.next_tile_wake = 0.0
         self.first_delivery_before_city = None
@@ -1144,6 +1161,8 @@ class YandexMapsSource:
                     # unused time to the already-open close-up camera. Charge
                     # the work to this wait, never extend the frame interval.
                     if self.service_photo_idle is not None and self.service_photo_idle(deadline):
+                        continue
+                    if self.service_sector_idle is not None and self.service_sector_idle(deadline):
                         continue
                     # The context already tracks network completion before this waiter is installed.
                     # Pump Playwright on its owning thread without refreshing the map.

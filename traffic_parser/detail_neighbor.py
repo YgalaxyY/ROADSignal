@@ -142,7 +142,7 @@ class DetailNeighborRead:
         if self._fresh_revision(job.required) != job.revision:
             return "failed"
         if job.previous_root is None:
-            if not self.adapter.action_ready(now):
+            if not self.adapter.action_ready(now, "detail"):
                 return "waiting"
             return self._click(job, deadline, stop_event)
         return self._read(job, deadline, stop_event)
