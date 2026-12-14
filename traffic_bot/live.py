@@ -910,6 +910,7 @@ class LiveMonitor:
                                   photo_location=photo_location if fast_overview_enabled else None,
                                   sector_profile=self.sector_profile, sector_needs_location=sector_needs_location,
                                   vector_alerts=fast_overview_enabled and self.managed,
+                                  vector_rejection=self.handlers.delivery.early_rejection_reason,
                                   save_sector_reference=(self.managed or self.handlers.owner_only)
                                   and self.sector_profile is not None)
                 finally:

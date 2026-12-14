@@ -54,6 +54,22 @@ def window_status(cycle, now=None):
     return result
 
 
+def boundary_wait(event, now):
+    """Distinguish known exclusions from missing observations, without marking a removal."""
+    check = event.get("boundary_check") or {}
+    seen = parse_time(event.get("last_seen_at") or event.get("observed_at"))
+    received = parse_time(check.get("received_at"))
+    latest = max((value for value in (seen, received) if value), default=None)
+    if latest and now - latest >= timedelta(minutes=10):
+        return "unseen"
+    generation = parse_time(check.get("generation"))
+    current = parse_time(event.get("road_event_generation"))
+    if (generation and current and generation >= current
+            and check.get("reason") == "outside_live_boundary"):
+        return "outside"
+    return None
+
+
 def queue_lines(store, delivery):
     recipient = delivery.recipient_id if delivery else None
     with store.connection() as db:
@@ -65,6 +81,7 @@ def queue_lines(store, delivery):
             GROUP BY event_key, observed_only, initial_text, retry_not_before
         """, (recipient, recipient)).fetchall()
     counts = Counter()
+    now = datetime.now(timezone.utc)
     keys = {key for key, observed, _, retry, _ in rows if not observed and retry is None}
     events = store._live_events(keys)
     exhausted = set()
@@ -79,14 +96,12 @@ def queue_lines(store, delivery):
             reason = "retry"
         elif observed:
             reason = "observed"
-        elif key in exhausted:
-            reason = "exhausted"
         elif not delivery or not event or event.get("event_status") != "ACTIVE":
             reason = "other"
         else:
             issue = delivery.early_rejection_reason(key, event)
             if issue in {"live_coordinates_missing", "live_boundary_uncertain", "outside_live_bounds"}:
-                reason = "location"
+                reason = boundary_wait(event, now) or ("exhausted" if key in exhausted else "location")
             elif not issue and initial:
                 reason = "ready"
             else:
@@ -95,6 +110,7 @@ def queue_lines(store, delivery):
     return ["", "<b>Очередь ДТП · по чатам</b>",
             f"Первичный текст готов · {counts['ready']}   Повтор · {counts['retry']}",
             f"Уточнение места · {counts['location']}   Лимит исчерпан · {counts['exhausted']}",
+            f"За границей города · {counts['outside']}   Нет подтверждения 10 мин · {counts['unseen']}",
             f"Повторное наблюдение · {counts['observed']}   Прочие · {counts['other']}",
             f"Ждут фото · {len(store.waiting_detail_identifiers(recipient))} ДТП"]
 

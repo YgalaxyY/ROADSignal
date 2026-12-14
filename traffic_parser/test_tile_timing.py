@@ -206,6 +206,25 @@ class TileTimingTests(unittest.TestCase):
         self.alerts.on_refined.assert_called_once()
         self.alerts.detail_jobs.note_sector_confirmation.assert_called_once_with(hit.identifier)
 
+    def test_rejected_vector_is_not_a_new_sighting_or_delivery(self):
+        state, hit = self.waiting_card()
+        original = state.active_event("id")
+        self.alerts.accept = lambda event: False
+        self.alerts.rejection = lambda key, event: "outside_live_boundary"
+        self.observe_vectors(hit)
+        current = state.active_event("id")
+        check = current.pop("boundary_check")
+        self.assertEqual(check["reason"], "outside_live_boundary")
+        self.assertEqual(check["proof"]["trfev"], "id")
+        self.assertEqual(check["radius_m"], 68)
+        self.assertEqual(original, current)
+        self.alerts.on_refined.assert_not_called()
+        self.assertFalse(state.note_boundary_check(current, check))
+        self.alerts.accept = lambda event: True
+        self.version = (datetime.now(timezone.utc) - timedelta(seconds=1)).strftime("%Y.%m.%d.%H.%M.%S")
+        self.observe_vectors(hit)
+        self.alerts.on_refined.assert_not_called()
+
     def test_no_revival_from_old_vector_removed_or_non_pending_id(self):
         state, hit = self.waiting_card()
         self.alerts.source.road_event_generation = datetime.now(timezone.utc) + timedelta(seconds=1)

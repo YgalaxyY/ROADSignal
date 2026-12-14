@@ -119,7 +119,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
         on_reobserved=None, retry_pending_details=None, force_reobserve=None, on_confirmed=None,
         fast_overview_preview=None, waiting_detail_ids=None, photo_location=None, sector_profile=None,
         sector_needs_location=None, save_sector_reference=False, first_delivery_pending=None, first_delivery_ready=None,
-        vector_alerts=False):
+        vector_alerts=False, vector_rejection=None):
     if output_directory is not None:
         output_directory.mkdir(parents=True, exist_ok=True)
     timings = source.timings
@@ -367,7 +367,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
 
                 source.tile_detection.enable_vectors(VectorAlerts(
                     source, state, processor, vector_ready, fast_overview_preview, detail_jobs,
-                    pending=pending_boundary, on_refined=publish_confirmed))
+                    pending=pending_boundary, on_refined=publish_confirmed, rejection=vector_rejection))
                 source.layer_clock = source.tile_detection.vectors.clock
                 LOG.info("vector_monitor_enabled views=%s", ",".join(source.tile_detection.views))
 

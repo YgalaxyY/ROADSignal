@@ -44,7 +44,8 @@ def tile_point(key, event):
 
 
 class VectorAlerts:
-    def __init__(self, source, state, processor, ready, accept, detail_jobs, *, pending=None, on_refined=None):
+    def __init__(self, source, state, processor, ready, accept, detail_jobs, *, pending=None, on_refined=None,
+                 rejection=None):
         self.source = source
         self.state = state
         self.processor = processor
@@ -53,6 +54,7 @@ class VectorAlerts:
         self.detail_jobs = detail_jobs
         self.pending = pending
         self.on_refined = on_refined
+        self.rejection = rejection
         self.waiting = {}
         self.latest = {}
         self.last_layer = {}
@@ -193,6 +195,8 @@ class VectorAlerts:
             return False
         try:
             previous = datetime.fromisoformat(active["road_event_generation"])
+            if evidence := active.get("boundary_check"):
+                previous = max(previous, datetime.fromisoformat(evidence["generation"]))
             city = self.source.road_event_generation
             return generation >= previous and (city is None or generation >= city)
         except (KeyError, ValueError, TypeError):
@@ -240,11 +244,13 @@ class VectorAlerts:
                        "vector_signal": signal}
         candidate = {**reply, **observation, "location": asdict(location), "source": source.name,
                      "confirmed": True, "observation_valid": True}
-        if not self.accept(candidate) or any(
-                not self._compatible_alternative(candidate, key, alternate, view) for alternate in alternatives):
+        rejected = not self.accept(candidate) or any(
+            not self._compatible_alternative(candidate, key, alternate, view) for alternate in alternatives)
+        if rejected:
             self.state.remember_initial_vector(event.identifier, signal)
             LOG.info("vector_needs_card view=%s trfev=%s", view.name, event.identifier)
-            return
+            if active is None or alternatives or self.rejection is None:
+                return
         adapter = source.controller.adapter
         adapter.require_event_access()
         page = request.frame.page
@@ -257,6 +263,16 @@ class VectorAlerts:
             # The old card is already in both databases. Preserve its time
             # and text and refresh only on a current positive observation.
             if self.pending(event.identifier) != active or not self._can_refine(active, event.identifier, generation):
+                return
+            if rejected:
+                reason = self.rejection("live:" + event.identifier, candidate)
+                if reason in ("outside_live_boundary", "live_boundary_uncertain"):
+                    evidence = dict(generation=generation.isoformat(), received_at=signal["received_at"],
+                                    point=coords, radius_m=radius, reason=reason, zoom=key.z,
+                                    proof=reply["map_observation"]["vector_point"])
+                    if self.state.note_boundary_check(active, evidence):
+                        LOG.info("vector_boundary_wait view=%s trfev=%s reason=%s radius_m=%d",
+                                 view.name, event.identifier, reason, radius)
                 return
             # Missing fields merge with the existing card. Replaying a
             # relative shown_time would falsely reset its card_time_read_at.

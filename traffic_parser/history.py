@@ -631,6 +631,23 @@ class ParserState(SQLiteState):
         if confirmed_from_overview:
             event["_confirmed_from_overview"] = True
 
+    def note_boundary_check(self, active, evidence):
+        """A rejected point is diagnostic only. Never renew presence or publish it."""
+        old = active.get("boundary_check")
+        if old and (old["generation"] > evidence["generation"] or (
+                old["generation"] == evidence["generation"] and old["radius_m"] <= evidence["radius_m"])):
+            return False
+        with self.database:
+            row = self.database.execute(
+                "SELECT payload FROM parser_events WHERE trfev=? AND status='ACTIVE'", (active["trfev"],)
+            ).fetchone()
+            if not row or json.loads(row[0]) != active:
+                return False
+            return bool(self.database.execute("""
+                UPDATE parser_events SET payload = ? WHERE trfev = ? AND status = 'ACTIVE' AND payload = ?
+            """, (json.dumps(dict(active, boundary_check=evidence), ensure_ascii=False),
+                  active["trfev"], row[0])).rowcount)
+
     def record_observation_location(self, identifier, location):
         return self._fill_location("parser_events", identifier, location, prefer_location=prefer_refined_location)
 

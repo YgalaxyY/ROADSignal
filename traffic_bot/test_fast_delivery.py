@@ -6,6 +6,7 @@ import os
 import tempfile
 import unittest
 from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -26,7 +27,7 @@ from traffic_parser.vector_alerts import tile_point
 from .delivery import Delivery
 from .health import MonitorHealth
 from .live import LiveDeliveryQueue
-from .monitor_status import diagnostics
+from .monitor_status import boundary_wait, diagnostics
 from .storage import TelegramStore
 from .telegram_transport import configure_telegram
 
@@ -52,6 +53,16 @@ class TelegramRouteTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FirstTextTests(unittest.IsolatedAsyncioTestCase):
+    def test_outside_marker_and_stale_sighting_are_not_telegram_failures(self):
+        now = datetime.now(timezone.utc)
+        event = dict(last_seen_at=now.isoformat(), road_event_generation=now.isoformat(),
+                     boundary_check=dict(reason="outside_live_boundary", generation=now.isoformat(),
+                                         received_at=now.isoformat()))
+        self.assertEqual(boundary_wait(event, now), "outside")
+        self.assertEqual(boundary_wait(event, now + timedelta(minutes=11)), "unseen")
+        event["road_event_generation"] = (now + timedelta(minutes=1)).isoformat()
+        self.assertIsNone(boundary_wait(event, now + timedelta(minutes=2)))
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
