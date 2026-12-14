@@ -13,7 +13,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, InputMediaPhoto, LinkPreviewOptions
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, ChatMigrated, Conflict, Forbidden, InvalidToken, RetryAfter, TelegramError
+from telegram.error import BadRequest, ChatMigrated, Conflict, Forbidden, InvalidToken, RetryAfter, TelegramError, TimedOut
 
 from experiments.traffic_canvas.coverage import Bounds
 from experiments.traffic_canvas.probe import trfev_from_url
@@ -643,11 +643,14 @@ class Delivery:
                     LOG.warning("telegram_live_edit_failed error=Forbidden")
                     return
                 except TelegramError as error:
-                    if reason := pre_send_failure(error):
+                    # Editing the same chat/message is idempotent even when
+                    # the response was lost. Never apply this to sendMessage.
+                    reason = pre_send_failure(error) or ("edit_timeout" if isinstance(error, TimedOut) else None)
+                    if reason:
                         delay = self.store.defer_message_edit(edit)
                         if delay is not None and self.wake_retry_queue is not None:
                             self.wake_retry_queue()
-                        LOG.warning("telegram_edit_pre_send_failure error=%s wait_s=%s", reason, delay)
+                        LOG.warning("telegram_edit_retry error=%s wait_s=%s", reason, delay)
                         return
                     LOG.warning("telegram_live_edit_failed error=%s", type(error).__name__)
                     return

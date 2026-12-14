@@ -238,10 +238,24 @@ class SectorWatch:
         self.recovery_since = self.recovery_since or self.last_frame_at or self.started_at or monotonic()
         self.close()
 
+    def _partial_interval(self):
+        # A few cancelled PNGs can coexist with a whole, readable ID layer.
+        # Once another view has a newer version, don't hold that healthy
+        # channel in the failed-page backoff for up to three minutes.
+        if (self.adapter.independent_views and self.last_local_at is not None
+                and self.retry_seconds > 2 * ROAD_EVENT_REFRESH_SECONDS):
+            tracker = getattr(self.adapter, f"{self.slot}_road_event_tiles")
+            version = tracker.complete_vector_version
+            clock = self.source.layer_clock
+            if (isinstance(version, datetime) and clock is not None
+                    and clock.catching_up(self.name, version, monotonic()) is not None):
+                return 2 * ROAD_EVENT_REFRESH_SECONDS
+        return self.retry_seconds
+
     def _partial_retry_at(self):
         deadline = self.partial_since + ROAD_EVENT_INCOMPLETE_GRACE_SECONDS
         if self.adapter.independent_views:
-            deadline = max(deadline, self.navigated_at + self.retry_seconds)
+            deadline = max(deadline, self.navigated_at + self._partial_interval())
             last_action = self.adapter.last_window_action(self.slot)
             if last_action is not None:
                 deadline = max(deadline, last_action + self.profile.min_interval_ms / 1000)
@@ -268,9 +282,10 @@ class SectorWatch:
         # while still honouring its backoff before the next navigation.
         self.recovery_since = (self.recovery_since or self.refresh_requested_at
                                or self.unavailable_since or monotonic())
-        delay = max(0.0, self.retry_seconds - waited)
+        interval = self._partial_interval() if reason == "partial" else self.retry_seconds
+        delay = max(0.0, interval - waited)
         LOG.info("sector_%s_unavailable reason=%s retry_s=%.2f backoff_s=%d",
-                 self.name, reason, delay, self.retry_seconds)
+                 self.name, reason, delay, interval)
         self.close()
         self.next_at = monotonic() + delay
         self.retry_seconds = min(self.retry_seconds * 2, MAX_RETRY_SECONDS)

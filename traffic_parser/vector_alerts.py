@@ -101,6 +101,9 @@ class VectorAlerts:
         tracker.vector_counts["positive" if events else "empty"] += 1
         self.latest[slot] = generation
         view.vector_outcomes[key] = f"{version}/{len(events)}"
+        if tracker.note_decoded(key, version, generation):
+            LOG.info("vector_view_complete view=%s version=%s decoded=%d age_s=%.2f", view.name, version,
+                     len(tracker.watch_images), timing.received - generation.timestamp())
         # A seen ID still matters to a waiting photo. Keep at most one
         # positive set per camera and tile, never a request, response or body.
         if events:

@@ -181,8 +181,12 @@ class RoadEventTiles:
         self._vector_requests: dict[Request, _VectorTransfer] = {}
         self.ready_vectors = OrderedDict()
         self.vector_counts = Counter()
+        self.decoded_vectors = {}
+        self.complete_vector_version = None
 
     def clear_vectors(self):
+        self.decoded_vectors.clear()
+        self.complete_vector_version = None
         if self._vector_requests or self.ready_vectors:
             self.vector_counts["abandoned"] += len(self._vector_requests) + len(self.ready_vectors)
         self._vectors.clear()
@@ -205,6 +209,8 @@ class RoadEventTiles:
             if tile and tile[1] and (tile[0] in self.detail_vectors or
                                      (self.watch_vectors and tile[0] in self.watch_images)):
                 key, version = tile
+                self.decoded_vectors.pop(key, None)
+                self.complete_vector_version = None
                 queued = self.ready_vectors.pop(key, None)
                 pending = self._vector_requests.pop(self._vectors.get(key), None)
                 if queued or pending:
@@ -298,6 +304,17 @@ class RoadEventTiles:
 
     def vector_current(self, key, request):
         return self._vectors.get(key) is request
+
+    def note_decoded(self, key, version, generation):
+        """Coverage of positive-ID reads only. Never substitute this for image coverage."""
+        if key not in self.watch_images:
+            return False
+        self.decoded_vectors[key] = version
+        if (len(self.decoded_vectors) == len(self.watch_images)
+                and all(self.decoded_vectors.get(k) == version for k in self.watch_images)):
+            self.complete_vector_version = generation
+            return True
+        return False
 
     def request_finished(self, request: Request) -> None:
         self._finish(request, completed=True)

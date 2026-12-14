@@ -2128,6 +2128,10 @@ class YandexMapsSource:
         if (not self.early_overview_refresh or now - deadline >= ROAD_EVENT_REFRESH_SECONDS
                 or self.sector_lead_needs_refresh(now)):
             return False
+        if self.incomplete_recheck_at is not None and now >= self.incomplete_recheck_at:
+            # An incomplete city view cannot park a card. Another click
+            # plus closing it would occupy two successive action slots.
+            return False
         # A prepared boundary check may borrow a turn only inside the same
         # grace period as a new city marker. A due source refresh must still run.
         if self.first_delivery_navigation_priority(now):
@@ -2814,8 +2818,12 @@ class YandexMapsSource:
                                      and all(position not in changed_positions and self.recently_read_for_refresh(position, now)
                                              for position in ((hit.x, hit.y) for hit in selected))))
                 )
-                refresh_turn = False
-                if (ready and not sector_turn and not self.maintenance_city_slot
+                # The interval may end between capture_overview and this
+                # detector pass. Reserve the next action for overdue repair
+                # instead of repeatedly consuming it on an incomplete batch.
+                refresh_turn = (ready and self.incomplete_recheck_at is not None
+                                and self.early_overview_refresh and now >= self.incomplete_recheck_at)
+                if (not refresh_turn and ready and not sector_turn and not self.maintenance_city_slot
                         and not first_read_waiting and self.park_overview_read
                         and len(selected) == 1
                         and not (self.sector_has_priority is not None and self.sector_has_priority(now))):
