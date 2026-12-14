@@ -4,7 +4,7 @@ import unittest
 from dataclasses import asdict
 from datetime import datetime, timezone
 from threading import Event
-from time import monotonic
+from time import monotonic, time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -151,6 +151,23 @@ class DetailPhotoTests(unittest.TestCase):
         self.assertEqual(row[0], "detail")
         self.assertTrue(row[1].startswith(b"\xff\xd8"))
         self.assertIsNone(self.source.service_photo_idle)
+        self.window.goto.assert_called_once()
+
+    def test_old_layer_timeout_keeps_retry_relative_to_navigation(self):
+        started = time()
+        with patch("traffic_parser.history.time", return_value=started):
+            self._open_photo()
+        self.jobs.stepper.navigated_at -= 41
+        self.jobs.stepper.last_wait = "tiles_before_confirmed_view"
+        with patch("traffic_parser.history.time", return_value=started + 41):
+            self.assertTrue(self.source.service_photo_idle(monotonic() + 1.5))
+            self.assertIsNone(self.state.next_detail_preview("overview:city", self.receipts, self.vectors))
+        self.assertEqual(self.db.execute(
+            "SELECT attempts, next_attempt_at, last_result FROM parser_detail_jobs").fetchone(),
+            (1, started + 60, "timeout:tiles_before_confirmed_view"))
+        with patch("traffic_parser.history.time", return_value=started + 60):
+            self.assertEqual(self.state.next_detail_preview("overview:city", self.receipts, self.vectors)["trfev"],
+                             "matched")
         self.window.goto.assert_called_once()
 
     def test_terminal_tile_failure_releases_window_without_publishing(self):

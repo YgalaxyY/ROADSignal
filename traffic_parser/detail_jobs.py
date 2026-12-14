@@ -844,7 +844,9 @@ class CityDetailJobs:
             return location_ready
         event = self.event
         if result.state != "done" or identifier not in (self.waiting_ids() or ()):
-            if result.state == "failed":
+            # Navigation already reserved the retry deadline. Starting a new
+            # cooldown after waiting for tiles would charge the wait twice.
+            if result.state == "failed" and self.attempt is None:
                 self.state.defer_detail_preview(identifier)
             self.close_photo(result.reason or "no_longer_eligible")
             return location_ready
