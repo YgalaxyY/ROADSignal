@@ -139,6 +139,75 @@ class WindowTests(unittest.TestCase):
         east.latest_city_generation = old.replace(minute=2)
         self.assertEqual(east._refresh_reason(old, 101), "behind_city")
 
+    def phased_south(self):
+        # 14 Dec, 09:10 MSK. South's PNG was 07, city 08, but south
+        # already received vector 09. Time zero is 09:07:00 MSK.
+        clock = self.source.layer_clock
+        png = datetime(2026, 12, 14, 6, 7, tzinfo=timezone.utc)
+        city = self.source.road_event_generation = png.replace(minute=8)
+        for view in self.group.views.values():
+            view.next_at = 9999
+        south = self.group.views["south"]
+        south.background.page = self.attach("south")
+        south.navigated_at = 78.988
+        south.current_generation = png
+        south.latest_city_generation = city
+        south.last_frame_at = 216.15
+        south.refresh_requested_at = 210.244
+        clock.observe("south", png, 82.68, 82.68)
+        clock.observe("east", city, 146.94, 86.94)
+        clock.observe("south", png.replace(minute=9), 200.38, 80.38)
+        return south
+
+    def test_latest_vector_holds_only_a_healthy_pending_reload_and_preserves_its_age(self):
+        south = self.phased_south()
+        self.assertIsNone(self.group._target(224.196))
+        west = self.group.views["west"]
+        west.next_at = 225
+        self.assertIs(self.group._target(225), west)
+        self.group._navigation_used(225, west)
+        west.next_at = 9999
+        self.assertIsNone(self.group._target(239.999))
+        self.assertIsNone(self.group._target(240.2))
+        self.assertIs(self.group._target(240.244), south)
+        self.assertEqual(south.refresh_requested_at, 210.244)
+
+    def test_earlier_forecast_boundary_recovery_and_newer_peer_end_the_wait(self):
+        south = self.phased_south()
+        clock = self.source.layer_clock
+        south.refresh_requested_at = 240
+        self.assertIsNone(self.group._target(241))
+        self.assertIs(self.group._target(clock.forecast - 5), south)
+        self.group.boundary_view, self.group.boundary_until = south, 245
+        self.assertIs(self.group._target(242), south)
+        south.unavailable_since = 245
+        self.assertIs(self.group._target(246), south)
+        south.unavailable_since = None
+        self.assertIsNone(self.group._target(247))
+        clock.observe("west", south.current_generation.replace(minute=10), 248, 68)
+        self.assertIs(self.group._target(248), south)
+
+    def test_complete_new_batch_wakes_only_one_passive_capture_before_timer(self):
+        east = self.group.views["east"]
+        east.navigated_at, east.next_at = 95, 105
+        old, fresh = ("old", (1,)), ("new", (2,))
+        east.last_full_batch = old
+        east.tick = Mock(return_value=None)
+        east._batch = Mock(side_effect=[(None, None, "settling"), (old, None, None),
+                                        (fresh, None, None), (fresh, None, None)])
+        self.source.tile_priority_pending = lambda name: name == "east"
+        self.group.next_navigation = 115
+        with patch("traffic_parser.window_schedule.monotonic", return_value=101):
+            self.assertFalse(self.schedule._capture(idle=False))
+            self.assertFalse(self.schedule._capture(idle=False))
+            self.assertTrue(self.schedule._capture(idle=False))
+            east.tick.assert_called_once_with(allow_action=False, allow_frame=True, stop_event=None)
+            self.assertEqual(east.next_at, 101)
+            east.next_at = 106  # Missed capture. The same hint cannot spin.
+            self.assertFalse(self.schedule._capture(idle=False))
+            self.assertEqual(east.next_at, 106)
+            self.assertEqual(self.group.next_navigation, 115)
+
     def test_long_running_sector_waits_for_new_batch_and_cancels_unneeded_reload(self):
         clock = self.source.layer_clock
         old = datetime(2020, 1, 1, tzinfo=timezone.utc)

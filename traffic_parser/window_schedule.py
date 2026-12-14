@@ -116,8 +116,16 @@ class WindowSchedule:
         if not self._active():
             return False
         now = monotonic()
-        due = [view for view in self.group._eligible() if view.navigated_at is not None
-               and not self.readers[view.name].busy and now >= view.next_at]
+        due = []
+        for view in self.group._eligible():
+            if view.navigated_at is None or self.readers[view.name].busy:
+                continue
+            if now < view.next_at and self.source.tile_priority_pending(view.name):
+                # The browser already supplied the pixels. Wake the local
+                # reader without moving a click or navigation deadline.
+                view.wake_changed_batch(now)
+            if now >= view.next_at:
+                due.append(view)
         if not due:
             return False
         # A steady stream of priority markers in one district must not

@@ -9,6 +9,7 @@ from statistics import median
 
 LOG = logging.getLogger(__name__)
 PAINT_GRACE = 5.0
+MAX_SECTOR_SHIFT = 30.0
 WINDOW = 12
 
 
@@ -85,6 +86,21 @@ class LayerClock:
         """A peer-triggered reload already targeted this generation or a later one."""
         last = self.attempted.get(view)
         return last is not None and last >= generation
+
+    def sector_deadline(self, view, png, city, requested):
+        """Phase an already requested image refresh when this view leads on vectors.
+
+        A PNG can trail the vector stream by multiple batches. Reloading as
+        soon as that happens often just fetches the same vector batch again.
+        Leave time for the document to load before the predicted release.
+        A newer peer immediately ends this wait. The original request bounds
+        the shift even if this camera keeps receiving new vectors on its own.
+        """
+        received = self.views.get(view)
+        if (self.forecast is None or received is None or png is None or city is None
+                or not png < city <= received[0] or received[0] < max(self.samples)):
+            return requested
+        return max(requested, min(requested + MAX_SECTOR_SHIFT, self.forecast - PAINT_GRACE))
 
     def city_deadline(self, png, regular, now, interval):
         """Shift only a healthy, stationary recheck by at most one action slot."""

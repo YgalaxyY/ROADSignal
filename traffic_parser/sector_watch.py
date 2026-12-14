@@ -102,6 +102,8 @@ class SectorWatch:
         self.projected_bounds = left, top, right, bottom
         self.interval = profile.frame_interval_ms / 1000
         self.next_at = 0.0
+        self.last_wake_batch = None
+        self.last_phased_request = None
         self.started_at = self.navigated_at = self.last_frame_at = None
         self.last_full_at = self.last_full_batch = None
         self.waiting_for_full_since = None
@@ -132,6 +134,8 @@ class SectorWatch:
 
     def close(self):
         self.background.close()
+        self.last_wake_batch = None
+        self.last_phased_request = None
         self.current_generation = None
         self.layer_updated_at = None
         self.started_at = self.navigated_at = self.unavailable_since = None
@@ -518,6 +522,20 @@ class SectorWatch:
             return None, generation, "stale_version"
         return (coverage.version, coverage.revision), generation, None
 
+    def wake_changed_batch(self, now):
+        """Advance one passive capture per complete, settled transport batch."""
+        try:
+            batch, _, _ = self._batch()
+        except ValueError:
+            # Invalid versions still follow the normal tick/recovery path.
+            return
+        if batch is None or batch == self.last_full_batch or batch == self.last_wake_batch:
+            return
+        self.last_wake_batch = batch
+        LOG.info("sector_%s_frame_wakeup version=%s timer_remaining_ms=%d",
+                 self.name, batch[0], round((self.next_at - now) * 1000))
+        self.next_at = now
+
     def _local_coverage(self, hit, origin_x, origin_y, local_tiles):
         # Cover the full click verification clip, including nearby markers,
         # plus a projection margin. Never infer absence from a partial sector.
@@ -686,6 +704,8 @@ class SectorGroup:
                 continue
             since = view.navigation_wait_since(now)
             if since is not None:
+                if self._wait_for_wave(view, since, now):
+                    continue
                 # Recovery keeps its original diagnostic timestamp. For
                 # fairness, a failed window rejoins behind waiting peers.
                 since = max(since, self.last_turn.get(view.name, since))
@@ -712,6 +732,25 @@ class SectorGroup:
             if lagging:
                 return min(lagging, key=lambda item: item[0])[1]
         return target
+
+    def _wait_for_wave(self, view, since, now):
+        clock = self.source.layer_clock
+        if (clock is None or not view.adapter.independent_views or now < self.next_navigation
+                or view.navigated_at is None or view.refresh_requested_at is None
+                or view.unavailable_since is not None or view.partial_since is not None
+                or view.awaiting_frame_since is not None or view.last_frame_at is None
+                or view.last_frame_at < view.navigated_at
+                or (view is self.boundary_view and now < self.boundary_until)):
+            return False
+        deadline = clock.sector_deadline(view.name, view.current_generation,
+                                         self.source.road_event_generation, since)
+        if now >= deadline:
+            return False
+        if view.last_phased_request != since:
+            view.last_phased_request = since
+            LOG.info("sector_%s_refresh_phased wait_s=%.2f requested_s_ago=%.2f",
+                     view.name, deadline - now, now - since)
+        return True
 
     def service_due(self, now, *, except_page, first_read, stop_event):
         """One aged request before routine clicks, even on a busy city view."""
