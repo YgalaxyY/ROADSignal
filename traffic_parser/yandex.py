@@ -26,7 +26,7 @@ from experiments.traffic_canvas.probe import (
 )
 
 from .browser import Measurements, NavigationHTTPError, ViewSnapshot, click_point, network_error_code
-from .geo import OVERVIEW_CITY_MARGIN_M, distance_m, verified_overview_location
+from .geo import OVERVIEW_CITY_MARGIN_M, distance_m, restore_location, verified_overview_location
 from .live_profile import (
     CITY_MAP_PATH, PUBLIC_MAP_HOSTS, REGIONAL_MAP_HOST, REGIONAL_TRAFFIC_ROUTE, ROUTES, Camera, LivePermit,
     is_city_traffic_page,
@@ -262,7 +262,7 @@ class FreshCardReader:
 
 class YandexMapAdapter:
     data_freshness = "unverified"
-    background_slots = ("detail", "sector", "center", "west", "east", "south")
+    background_slots = ("detail", "sector", "center", "west", "east", "south", "removal")
 
     def __init__(self, profile):
         self.profile = profile
@@ -584,7 +584,9 @@ class YandexMapAdapter:
 
     def last_window_action(self, slot=None):
         # A slot, unlike a page instance, survives closing/reopening a view.
-        return self._window_actions.get(slot) if self.independent_views else self.last_action
+        if self.independent_views or slot == "removal":
+            return self._window_actions.get(slot)
+        return self.last_action
 
     def perform_action(self, page, operation, *args, **kwargs):
         self.check_halted()
@@ -607,8 +609,12 @@ class YandexMapAdapter:
         try:
             return operation(*args, **kwargs)
         finally:
-            self.last_action = time.monotonic()
-            self._window_actions[slot] = self.last_action
+            completed = time.monotonic()
+            self._window_actions[slot] = completed
+            # A public-link verification has its own paced slot, including
+            # cities without a sector schedule. It cannot reserve the map.
+            if slot != "removal":
+                self.last_action = completed
 
     def action_ready(self, now, slot=None):
         previous = self.last_window_action(slot)
@@ -1323,7 +1329,7 @@ class YandexMapsSource:
                     overview, identifier, details.location, preview, refine_location=False, event=event,
                 )
         if known is not None:
-            location = Location(**{**known, "coordinates": Coordinates(**known["coordinates"])})
+            location = restore_location(known)
         elif self.profile.center_marker_location and self.detail_detector is not None:
             centered = self.locate_centered_marker(overview, identifier, x, y, event=event)
             location, preview = centered.location, centered.preview or preview
@@ -2031,7 +2037,7 @@ class YandexMapsSource:
         return None
 
     def reserve_nearby_overview_refresh(self, position, marker, now, interval):
-        deadline = self.stale_recheck_at
+        deadline = self.overview_recheck_at()
         if (not self.early_overview_refresh or deadline is None or self.road_event_batch is None
                 or self.stale_generation is not None or self.incomplete_recheck_at is not None
                 or self.controller.reload_required):
@@ -2059,6 +2065,31 @@ class YandexMapsSource:
         until = now + hold
         self.overview_refresh_reservation = position, fingerprint, now, until
         LOG.info("overview_refresh_slot_reserved reload_in_s=%.2f hold_s=%.2f", max(0, reload_at - now), hold)
+        return True
+
+    def keep_card_until_refresh(self, now, interval):
+        """Use one upcoming navigation to dismiss the old card and refresh the layer."""
+        if (not self.early_overview_refresh or self.layer_clock is None
+                or self.layer_clock.city_target(self.overview_refresh_generation) is None
+                or self.stale_generation is not None or self.incomplete_recheck_at is not None
+                or self.controller.reload_required or not self.road_event_batch
+                or self.tile_priority_pending("city")):
+            return False
+        clean = self.parked_overview_card["clean_overview"]
+        if clean["batch"] != self.road_event_batch:
+            return False
+        deadline = self.overview_recheck_at()
+        if deadline is None:
+            return False
+        due = max(deadline, (self.overview_reloaded_at or 0) + ROAD_EVENT_REFRESH_SECONDS)
+        # A first read, an occluded hit, a changed layer or a removal check
+        # must still get a clean frame. Never chain multiple holds.
+        if (not now < due < now + interval or due - clean["captured_at"] > 3 * interval
+                or (self.removal_recheck_at is not None and self.removal_recheck_at <= due)):
+            return False
+        if not self.parked_overview_card.get("holding_for_refresh"):
+            self.parked_overview_card["holding_for_refresh"] = True
+            LOG.info("overview_card_wait_for_refresh remaining_s=%.2f", due - now)
         return True
 
     def background_can_take_city_slot(self, now, *, overdue_background_only=False, overdue_sector_only=False):
@@ -2358,7 +2389,7 @@ class YandexMapsSource:
                     and self.controller.adapter.road_event_tiles.inspect(required).revision == revision)
         return False
 
-    def absence_visible(self, event, controls, *, empty_overview=False):
+    def absence_visible(self, event, controls, *, empty_overview=False, local_check=False, previous_hits=()):
         """Check the marker's last position against the complete city overview or a local reference."""
         view = self.snapshot.view
         box = self.snapshot.camera["capture_box_css"]
@@ -2386,10 +2417,14 @@ class YandexMapsSource:
         except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
             return False
         margin = OVERVIEW_MARKER_SEPARATION_CSS
+        nearby_hits = (*previous_hits, *self.candidates)
         return (margin <= x <= box["width"] - margin and margin <= y <= box["height"] - margin
-                and (empty_overview or any(math.hypot(control["x"] - x, control["y"] - y) <= ROAD_EVENT_CONTROL_RADIUS_CSS
+                and (empty_overview
+                     or (local_check and all(math.hypot(hit.x - x, hit.y - y) > ROAD_EVENT_CONTROL_RADIUS_CSS
+                                             for hit in nearby_hits))
+                     or any(math.hypot(control["x"] - x, control["y"] - y) <= ROAD_EVENT_CONTROL_RADIUS_CSS
                                            for control in controls))
-                and all(math.hypot(hit.x - x, hit.y - y) >= margin for hit in self.candidates))
+                and all(math.hypot(hit.x - x, hit.y - y) >= margin for hit in nearby_hits))
 
     def confirm_removal_link(self, event, generation):
         """Corroborate visual absence through the same public link the recipient gets."""
@@ -2708,7 +2743,12 @@ class YandexMapsSource:
                 refresh_due = any(deadline is not None and deadline <= now
                                   and not self.unread_candidate_has_priority(now, deadline)
                                   for deadline in (self.overview_recheck_at(), self.removal_recheck_at))
-                can_switch = (not hidden and self.parked_overview_card["switches"] == 0 and not refresh_due
+                hold_for_refresh = (ready and self.park_overview_read and not refresh_due
+                                    and not (unread_candidate or first_delivery_priority
+                                             or required_rechecks or due_for_details)
+                                    and self.keep_card_until_refresh(now, interval))
+                can_switch = (not hold_for_refresh and not hidden
+                              and self.parked_overview_card["switches"] == 0 and not refresh_due
                               and first_delivery_priority != "due")
                 switch_to = []
                 if ready and self.park_overview_read and can_switch:
@@ -2727,7 +2767,7 @@ class YandexMapsSource:
                             switch_to.append(hit)
                             break
                 selected = switch_to
-                if ready and not selected:
+                if ready and not selected and not hold_for_refresh:
                     if hidden:
                         LOG.info("overview_card_reveal_unread positions=%d", len(hidden))
                         self.unread_overview_positions.update(hidden)

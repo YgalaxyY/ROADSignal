@@ -20,7 +20,7 @@ from experiments.traffic_canvas.probe import trfev_from_url
 from traffic_parser.card_text import MONTHS_RU, russian_time_label
 from traffic_parser.city import CITY_SLUG
 from traffic_parser.city_boundary import CityBoundary
-from traffic_parser.geo import verified_overview_location
+from traffic_parser.geo import PAIRED_DETAIL_MARGIN_M, detail_pair_points, verified_overview_location
 from traffic_parser.live_profile import is_city_traffic_page
 from traffic_parser.sources import DEFAULT_REPLAY_MANIFEST
 
@@ -319,6 +319,17 @@ class Delivery:
             accuracy = max(accuracy or 0, overview["accuracy_m"])
         margin = max(CITY_BOUNDARY_MARGIN_M, accuracy or 0)
         position = self.live_boundary.classify(point, margin_m=margin)
+        if (position == "uncertain" and location.get("method") == "map_detail_vector"
+                and accuracy == PAIRED_DETAIL_MARGIN_M and event.get("observation_valid") is True
+                and event.get("data_freshness") == "confirmed" and live_event_url(event)):
+            # A single vector, an overview pin, or a stale address must never
+            # inherit the smaller margin. Recheck both stored proofs and rings.
+            pair = detail_pair_points(event.get("trfev"), location.get("detail_pair"))
+            if pair and point == pair[1] and all(self.live_bounds.contains(p) for p in pair):
+                verdicts = tuple(self.live_boundary.classify(p, margin_m=PAIRED_DETAIL_MARGIN_M) for p in pair)
+                if verdicts == ("inside", "inside"):
+                    return "inside"
+                LOG.info("detail_pair_boundary_wait trfev=%s z16=%s z17=%s", event["trfev"], *verdicts)
         if position != "uncertain" or self.recipient_id is None or vector or location.get("method") == "map_detail_vector":
             return position
         # A verified pin inside the polygon can warn the owner even when its

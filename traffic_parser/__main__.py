@@ -31,6 +31,7 @@ from .detail_jobs import CityDetailJobs
 from .history import ParserState, utc_now
 from .live_profile import VIEW_MIN_INTERVAL_MS, LiveProfile
 from .overview_archive import CityOverviewArchive
+from .removal_watch import RemovalWatch
 from .sector_refine import MAX_QUEUED
 from .tile_detection import TileDetection
 from .vector_alerts import VectorAlerts
@@ -132,6 +133,7 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
     last_removal_attempt = None
     first_empty_frame = None
     pending_presence_check = True
+    removals = None
     paced_overview = fast_overview_preview is not None and isinstance(source, YandexMapsSource)
     city_archive = None
     startup_order = None
@@ -148,8 +150,8 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             generation = source.road_event_generation
             fresh_batch = (not partial and generation is not None
                            and (source.area_id, generation) != last_removal_attempt)
-            pending_presence_check = fresh_batch
-            if fresh_batch and paced_overview and source.profile.overview is not None:
+            pending_presence_check = fresh_batch and removals is None
+            if pending_presence_check and paced_overview and source.profile.overview is not None:
                 cached = source.cached_overview_ids(source.candidates, image)
                 # All hits are potential neighbours here. The exact removal check still requires confirmed reads.
                 controls = [{"x": hit.x, "y": hit.y} for hit in source.candidates]
@@ -216,6 +218,9 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                 source.tile_detection = TileDetection(source, detector, detail_jobs.sector)
                 cleanup.callback(setattr, source, "tile_detection", None)
                 cleanup.callback(source.tile_detection.close)
+                if bounds is None:
+                    removals = RemovalWatch(source, state)
+                    cleanup.callback(removals.close)
             if detail_jobs.sector is not None:
                 cleanup.callback(detail_jobs.sector.close_archives)
             source.background_before_city = detail_jobs.background_before_city
@@ -479,7 +484,17 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
             observed_ids = result["observed_ids"]
             removed_ids = []
             road_event_layer = None
-            if isinstance(source, YandexMapsSource):
+            if removals is not None:
+                road_event_layer = source.road_event_layer
+                complete = (full_frame and status in ("empty", "events") and not result["invalidated_reads"]
+                            and not result["unknown"] and not resting_overview)
+                removals.observe(snapshot, observed_ids, complete)
+                if stop_event is None or not stop_event.is_set():
+                    removed_ids = timings.measure(
+                        "removal", removals.tick, allow_start=complete and not result["notified"])
+                if not partial_overview and not resting_overview:
+                    source.update_removal_recheck(len(state.absent), source.road_event_generation is not None)
+            elif isinstance(source, YandexMapsSource):
                 road_event_layer = source.road_event_layer
                 generation = source.road_event_generation
                 complete_read = (not partial_overview and bounds is None and status in ("empty", "events")

@@ -10,6 +10,10 @@ from statistics import median
 LOG = logging.getLogger(__name__)
 PAINT_GRACE = 5.0
 MAX_SECTOR_SHIFT = 30.0
+MAX_CITY_SHIFT = 30.0
+# 14 Dec, two live cities: median start of a city navigation to receipt
+# of a new vector batch was 2.40–2.56 s. Forecasts measure receipt.
+CITY_NAVIGATION_LEAD = 2.5
 WINDOW = 12
 
 
@@ -102,8 +106,15 @@ class LayerClock:
             return requested
         return max(requested, min(requested + MAX_SECTOR_SHIFT, self.forecast - PAINT_GRACE))
 
+    def city_target(self, png):
+        """Aim a single city navigation at the next expected receipt."""
+        if (self.forecast is None or not self.samples or png != max(self.samples)
+                or self.forecast_used == png):
+            return None
+        return self.forecast - CITY_NAVIGATION_LEAD
+
     def city_deadline(self, png, regular, now, interval):
-        """Shift only a healthy, stationary recheck by at most one action slot."""
+        """Phase a regular recheck only while all known versions agree."""
         lead = self.catching_up("city", png, now)
         if lead is not None:
             return min(regular, lead) if regular is not None else lead
@@ -111,9 +122,13 @@ class LayerClock:
             return regular
         if self.painting("city", png, now):
             return max(regular, self.views["city"][1] + PAINT_GRACE)
-        if self.forecast is None or self.forecast_used == max(self.samples) or png != max(self.samples):
+        target = self.city_target(png)
+        if target is None:
             return regular
-        return max(regular - interval, min(regular + interval, self.forecast))
+        # With a 30 s regular check, a 15 s action slot and 60 s releases,
+        # a check at +45 s often gets the same version and locks out +60 s.
+        # A newer peer, incomplete coverage or stale data overrides this.
+        return max(regular - interval, min(regular + MAX_CITY_SHIFT, target))
 
     def navigating(self, view, png, now):
         if not self.samples:
@@ -123,6 +138,7 @@ class LayerClock:
         if lead is not None:
             LOG.info("layer_follow view=%s version=%s waited_s=%.2f", view, newest.isoformat(), now - lead)
             self.attempted[view] = newest
-        if view == "city" and self.forecast is not None and now >= self.forecast and self.forecast_used != newest:
+        target = self.city_target(png) if view == "city" else None
+        if target is not None and now >= target:
             self.forecast_used = newest
-            LOG.info("layer_forecast_visit version=%s late_s=%.2f", newest.isoformat(), now - self.forecast)
+            LOG.info("layer_forecast_visit version=%s late_s=%.2f", newest.isoformat(), now - target)

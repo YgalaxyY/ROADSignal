@@ -107,6 +107,8 @@ class SectorWatch:
         self.started_at = self.navigated_at = self.last_frame_at = None
         self.last_full_at = self.last_full_batch = None
         self.waiting_for_full_since = None
+        self.last_local_at = None
+        self.watchdog_deferred = False
         self.awaiting_frame_since = None
         self.recovery_since = None
         self.version = self.unavailable_since = None
@@ -140,6 +142,8 @@ class SectorWatch:
         self.layer_updated_at = None
         self.started_at = self.navigated_at = self.unavailable_since = None
         self.waiting_for_full_since = None
+        self.last_local_at = None
+        self.watchdog_deferred = False
         self.awaiting_frame_since = None
         self.partial_since = None
         self.refresh_version = None
@@ -176,8 +180,37 @@ class SectorWatch:
                 "last_full_at": self.last_full_at,
                 "version": self.last_full_batch[0] if self.last_full_batch else None}
 
+    def _keep_until_navigation(self, now):
+        """A usable partial page can receive new IDs while navigation is rate limited."""
+        if not self.adapter.independent_views or self.navigated_at is None:
+            return False
+        # A hard limit independent of clicks protects against a reader or
+        # repeated tile hints that never give a queued replacement its turn.
+        limit = max(self.waiting_for_full_since + NO_FRAME_SECONDS,
+                    self.navigated_at + self.retry_seconds) + DISTRICT_PRIORITY_SECONDS
+        if now >= limit:
+            return False
+        if self.partial_since is not None and self.last_local_at is not None and (
+                now - self.last_local_at <= READY_SECONDS):
+            return True
+        # Do not destroy a recovered page immediately before its first
+        # passive capture. A settled batch still has to pass _capture.
+        if self.window_issue is None:
+            try:
+                batch, _, reason = self._batch()
+            except ValueError:
+                return False
+            if reason == "settling":
+                return True
+            if batch and batch != self.last_full_batch:
+                if batch != self.last_wake_batch:
+                    self.last_wake_batch = batch
+                    self.next_at = min(self.next_at, now)
+                return True
+        return False
+
     def recover_stalled(self, now):
-        """Retire only this page if no *full* observation made progress."""
+        """Retire an unusable page, or leave a readable one in the paced reload queue."""
         self.adapter.check_halted()
         page = self.background.page
         if page is None or not self.stalled(now):
@@ -187,6 +220,13 @@ class SectorWatch:
                 self.adapter.check_access(page)
             except PlaywrightError:
                 self.adapter.check_halted()
+            else:
+                if self._keep_until_navigation(now):
+                    if not self.watchdog_deferred:
+                        self.watchdog_deferred = True
+                        LOG.info("sector_watchdog_deferred view=%s without_frame_s=%.1f backoff_s=%d",
+                                 self.name, now - self.waiting_for_full_since, self.retry_seconds)
+                    return False
         elapsed = now - self.waiting_for_full_since
         LOG.warning("sector_watchdog view=%s without_frame_s=%.1f", self.name, elapsed)
         self._retry("watchdog_no_full", waited=now - self.navigated_at)
@@ -323,7 +363,7 @@ class SectorWatch:
         self.next_at = now + self.interval
         geometry = self._geometry()
         batch, generation, reason = self._batch()
-        if geometry is None or reason != "partial":
+        if reason != "partial":
             self.partial_since = None
         if geometry is None or batch is None:
             self.unavailable_since = self.unavailable_since or now
@@ -331,13 +371,16 @@ class SectorWatch:
             if self.last_wait_log is None or now - self.last_wait_log >= HEARTBEAT_SECONDS:
                 age = (datetime.now(timezone.utc) - generation).total_seconds() if generation else None
                 coverage = getattr(self.adapter, f"{self.slot}_road_event_tiles").inspect(self.required)
-                LOG.info("sector_%s_wait reason=%s version=%s age_s=%s tiles=%d/%d pending=%d failed=%d",
+                LOG.info("sector_%s_wait reason=%s version=%s age_s=%s tiles=%d/%d pending=%d failed=%d causes=%s",
                          self.name, reason, self.version, age, coverage.loaded, coverage.required,
-                         coverage.pending, coverage.failed)
+                         coverage.pending, coverage.failed, coverage.failure_reasons)
                 self.last_wait_log = now
             if reason == "stale_version":
                 self._request_refresh(page, generation, reason, now, allow_action, stop_event)
             elif reason == "partial":
+                # Verified controls and geometry are available. A transient
+                # DOM timeout on a later pass starts its own readiness timer.
+                self.unavailable_since = None
                 self.partial_since = self.partial_since or now
                 retry_at = self._partial_retry_at()
                 # Keep the partial page readable until it owns a navigation
@@ -443,6 +486,8 @@ class SectorWatch:
             self.close()
             return
         self.navigated_at = monotonic()
+        self.last_local_at = None
+        self.watchdog_deferred = False
         # A reload is not proof of recovery. Refreshes cannot reset this
         # deadline while the page only produces partial or invalid frames.
         if self.waiting_for_full_since is None:
@@ -593,6 +638,7 @@ class SectorWatch:
             # No full-frame counter, refresh signal, comparison archive or
             # reference image for these observations. Only a public card can
             # confirm the identity of a detected icon.
+            self.last_local_at = captured_at
             LOG.info("sector_%s_local_scan frame=%s version=%s tiles=%d/%d candidates=%d positions=%s",
                      self.name, observed_at, batch[0], len(local_tiles), len(self.required), len(hits),
                      ",".join(f"{h.x}:{h.y}" for h in hits) or "-")
@@ -614,6 +660,8 @@ class SectorWatch:
             self.longest_gap = max(self.longest_gap, gap)
         self.last_frame_at = captured_at
         self.waiting_for_full_since = captured_at
+        self.last_local_at = None
+        self.watchdog_deferred = False
         self.last_full_at, self.last_full_batch = observed_at, batch
         self.awaiting_frame_since = self.recovery_since = None
         self.frames += 1

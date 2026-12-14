@@ -88,6 +88,7 @@ class ParserState(SQLiteState):
         super().__init__(database)
         self.timings = timings
         self.absent = {}
+        self.before_generation = {}
         self._pending_signals = OrderedDict()
         self.last_complete_observation = None
         with database:
@@ -550,6 +551,7 @@ class ParserState(SQLiteState):
                     first_by_view[name]["local_tile_count"] = view["local_tile_count"]
             event["first_by_view"] = first_by_view
         self.absent.pop(identifier, None)
+        self.before_generation.pop(identifier, None)
         event.update(first_seen_at=first, last_seen_at=now, processed_at=now)
         previous_card = previous.get("card") or {}
         if event["card"].get("shown_time"):
@@ -707,7 +709,7 @@ class ParserState(SQLiteState):
         return False
 
     def record_presence(self, area_id, observed_at, observed_ids, bounds, removal_observations, *,
-                        generation=None, absence_visible=None, confirm_removal=None):
+                        generation=None, absence_visible=None, confirm_removal=None, queue_removal=None):
         """Track absence only across fresh, complete observations of the same verified area."""
         if bounds is None or not isinstance(observed_at, str):
             self.absent.clear()
@@ -724,13 +726,18 @@ class ParserState(SQLiteState):
         if previous and previous[0] != area_id:
             self.absent.clear()
         elif previous and generation is not None and previous[2] is not None:
-            if generation == previous[2]:
+            if generation == previous[2] and queue_removal is None:
                 return []
             if generation < previous[2]:
                 self.absent.clear()
                 return []
             if generation - previous[2] > MAX_ABSENCE_OBSERVATION_GAP:
                 self.absent.clear()
+        # A nearby control may be read later on the same layer. Recompute
+        # from the series *before* this version, never increment it twice.
+        if queue_removal is not None and (not previous or (area_id, generation) != (previous[0], previous[2])):
+            self.before_generation = self.absent.copy()
+        counts = self.before_generation if queue_removal is not None else self.absent
         self.last_complete_observation = area_id, captured_at, generation
 
         absent = {}
@@ -757,9 +764,15 @@ class ParserState(SQLiteState):
                         continue
                     if latest_seen.tzinfo is None or generation <= latest_seen:
                         continue
-                missed = self.absent.get(identifier, 0) + 1
+                missed = counts.get(identifier, 0) + 1
                 if missed < removal_observations:
                     absent[identifier] = missed
+                    continue
+                if queue_removal is not None:
+                    # The verified frame is shared by all eligible IDs. Link checks
+                    # run independently, without taking the overview away from detection.
+                    absent[identifier] = removal_observations
+                    queue_removal(identifier, payload, observed_at, generation)
                     continue
                 if confirm_removal is not None:
                     if link_checked:
@@ -768,22 +781,29 @@ class ParserState(SQLiteState):
                     link_checked = True
                     if not confirm_removal(event, generation):
                         continue
-                event.update(status="REMOVED", removed_at=observed_at)
-                if generation is not None:
-                    event["removed_generation"] = generation.isoformat()
-                    event["removal_verified_at"] = utc_now()
-                with self.database:
-                    changed = self.database.execute("""
-                        UPDATE parser_events SET status = 'REMOVED', removed_at = ?, payload = ?
-                        WHERE trfev = ? AND status = 'ACTIVE' AND payload = ?
-                    """, (observed_at, json.dumps(event, ensure_ascii=False), identifier, payload)).rowcount
-                    if changed:
-                        self.database.execute("DELETE FROM parser_refinement_cooldowns WHERE trfev = ?", (identifier,))
-                if changed:
+                if self.mark_removed(identifier, payload, observed_at, generation):
                     removed.append(identifier)
         finally:
             self.absent = absent
         return sorted(removed)
+
+    def mark_removed(self, identifier, payload, observed_at, generation):
+        """A re-observation or refinement during the public link check invalidates the proof."""
+        event = json.loads(payload)
+        event.update(status="REMOVED", removed_at=observed_at)
+        if generation is not None:
+            event["removed_generation"] = generation.isoformat()
+            event["removal_verified_at"] = utc_now()
+        with self.database:
+            changed = self.database.execute("""
+                UPDATE parser_events SET status = 'REMOVED', removed_at = ?, payload = ?
+                WHERE trfev = ? AND status = 'ACTIVE' AND payload = ?
+            """, (observed_at, json.dumps(event, ensure_ascii=False), identifier, payload)).rowcount
+            if changed:
+                self.database.execute("DELETE FROM parser_refinement_cooldowns WHERE trfev = ?", (identifier,))
+        self.absent.pop(identifier, None)
+        self.before_generation.pop(identifier, None)
+        return bool(changed)
 
     def successful_areas(self):
         return {area_id for (area_id,) in self.database.execute("""

@@ -135,6 +135,44 @@ class FirstTextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await handlers.delivery.send(bot, early=True), (1, 0))
         self.assertEqual(await handlers.delivery.send(bot, early=True), (0, 0))
 
+    def test_old_ordinary_row_needs_a_current_layer_before_its_first_send(self):
+        now = datetime.now(timezone.utc)
+        old = (now - timedelta(hours=2)).isoformat()
+        self.add_event("old", data_freshness="confirmed", road_event_generation=old)
+        self.add_event("fresh", data_freshness="confirmed", road_event_generation=now.isoformat())
+        with self.store.connection() as db:
+            db.execute("UPDATE telegram_deliveries SET queued_at = ?", (old,))
+        self.assertEqual([row[0] for row in self.store.outstanding(False)], ["live:fresh"] * 3)
+        self.assertTrue(self.store.has_unattempted_delivery("live:old", None))
+
+    def test_only_corroborated_inside_points_can_use_a_tighter_margin(self):
+        point = asdict(tile_point(RoadEventTile(39870, 23620, 16), VectorAccident("edge", 128, 128, None)))
+        lon, lat = point["longitude"], point["latitude"]
+        bounds = self.delivery.live_bounds = Bounds(lon - .05, lat - .05, lon + .05, lat + .05)
+        pair = {f"z{zoom}": dict(trfev="edge", point=point, zoom=zoom, anchor_offset_m=1,
+                               version="2026.12.14.16.00.00") for zoom in (16, 17)}
+        loc = dict(method="map_detail_vector", coordinates=point, accuracy_m=10, detail_pair=pair)
+        event = dict(trfev="edge", source="yandex_live", origin="live", data_freshness="confirmed",
+                     event_url=f"https://yandex.com{CITY_MAP_PATH}/traffic/?trfev=edge",
+                     observation_valid=True, confirmed=True, card={}, location=loc)
+
+        def check(west):
+            ring = ((west, bounds.south), (bounds.east, bounds.south), (bounds.east, bounds.north),
+                    (west, bounds.north), (west, bounds.south))
+            self.delivery.live_boundary = CityBoundary(((ring,),), bounds)
+            return self.delivery.early_rejection_reason("live:edge", event)
+
+        self.assertIsNone(check(lon - .00025))
+        for west in (lon - .0001, lon, lon + .00025):
+            self.assertEqual(check(west), "live_boundary_uncertain")
+        pair["z16"]["trfev"] = "other"
+        self.assertEqual(check(lon - .00025), "live_boundary_uncertain")
+        pair["z16"]["trfev"] = "edge"
+        pair["z17"]["version"] = "2026.12.14.16.05.00"
+        self.assertEqual(check(lon - .00025), "live_boundary_uncertain")
+        loc.pop("detail_pair")
+        self.assertEqual(check(lon - .00025), "live_boundary_uncertain")
+
     async def test_verified_vector_promotes_pending_boundary_text_only_once(self):
         tile = RoadEventTile(2491, 1474, 12)
         hit = VectorAccident("near", 128, 128, None)

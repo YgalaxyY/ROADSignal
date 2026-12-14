@@ -17,13 +17,78 @@ from experiments.traffic_canvas.probe import Location
 
 from .browser import Measurements
 from .detail_preview import DetailPreviewStepper, _required_tiles
-from .geo import vector_margin_m, verified_overview_location
+from .geo import PairedLocation, restore_location, vector_margin_m, verified_overview_location
 from .history import ParserState
+from .layer_clock import LayerClock
 from .live_profile import Camera, LiveProfile
 from .road_event_tiles import ROAD_EVENT_TILE_HOST, RoadEventTile, RoadEventTiles, TileTiming
 from .road_event_vector import VectorAccident
+from .sector_refine import SectorRefinement
 from .tile_detection import PAD, SIDE, _Camera
 from .vector_alerts import VectorAlerts, tile_point
+from .yandex import YandexMapsSource
+
+
+class LayerClockTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = LayerClock()
+        self.png = datetime(2026, 12, 14, 12, 2, tzinfo=timezone.utc)
+        for i in range(3):
+            self.clock.observe("city", self.png.replace(minute=i), 80 + i * 60, 80)
+
+    def test_regular_check_waits_for_next_batch_instead_of_spending_its_only_slot_early(self):
+        # A check at 245 would lock out the predicted receipt at 260 until 275.
+        self.assertEqual(self.clock.city_deadline(self.png, 230, 245, 15), 257.5)
+        self.clock.navigating("city", self.png, 258)
+        self.assertEqual(self.clock.city_deadline(self.png, 288, 259, 15), 288)
+
+    def test_peer_arrival_and_irregular_period_override_city_plan(self):
+        self.assertEqual(self.clock.city_deadline(self.png, 210, 210, 15), 240)
+        self.clock.observe("west", self.png.replace(minute=3), 250, 70)
+        self.assertEqual(self.clock.city_deadline(self.png, 260, 251, 15), 250)
+        self.assertIsNone(self.clock.city_target(self.png))
+        delayed = self.png.replace(minute=5)
+        self.clock.observe("city", delayed, 380, 80)
+        self.assertEqual(self.clock.city_deadline(delayed, 410, 390, 15), 410)
+
+    def parked_source(self):
+        profile = SimpleNamespace(overview=True, refresh="in_place", grid=None, osm_roads=None,
+                                  min_interval_ms=15000, frame_interval_ms=2000)
+        ctrl = Mock(reload_required=False)
+        ctrl.adapter.action_ready.return_value = True
+        source = YandexMapsSource(ctrl, profile, 1000, early_overview_refresh=True, direct_overview_reads=True)
+        source.layer_clock = self.clock
+        source.overview_refresh_generation = source.road_event_generation = self.png
+        source.stale_recheck_at = 230
+        source.snapshot = Mock(captured_monotonic=244)
+        source.road_event_batch = ("city", (1,))
+        source.overview_card_box = {"x": 1}
+        source.parked_overview_card = dict(switches=0, position=(100, 100), clean_overview=dict(
+            batch=source.road_event_batch, captured_at=225, unread_sightings={}))
+        source.clear_parked_overview_card = Mock()
+        source.refresh_from_parked_overview = Mock(return_value=False)
+        return source
+
+    def test_wait_for_one_navigation_only_and_reveal_hidden_hits_immediately(self):
+        source = self.parked_source()
+        with patch("traffic_parser.yandex.time.monotonic", return_value=245) as now:
+            source.select_candidates([], None, None, paced=True)
+            source.clear_parked_overview_card.assert_not_called()
+            source.parked_unread_positions = Mock(return_value={(12, 25)})
+            source.select_candidates([], None, None, paced=True)
+            source.clear_parked_overview_card.assert_called_once()
+            source = self.parked_source()
+            now.return_value = 258
+            source.select_candidates([], None, None, paced=True)
+            source.refresh_from_parked_overview.assert_called_once_with(258)
+
+    def test_keep_card_never_hides_a_new_batch_or_delays_a_due_removal(self):
+        source = self.parked_source()
+        source.removal_recheck_at = 251
+        self.assertFalse(source.keep_card_until_refresh(245, 15))
+        source.removal_recheck_at = None
+        source.road_event_batch = ("city", (2,))
+        self.assertFalse(source.keep_card_until_refresh(245, 15))
 
 
 class TileTimingTests(unittest.TestCase):
@@ -58,12 +123,35 @@ class TileTimingTests(unittest.TestCase):
         self.assertAlmostEqual(result[3], 0, places=1)
         self.assertIsNone(proof(VectorAccident("neighbour", 128, 128, None)))
         self.assertIsNone(proof(hit, hit))
+        self.assertIsNotNone(proof(hit, VectorAccident("selected", 128, 128, "lane", 1)))
+        self.assertIsNone(proof(hit, VectorAccident("selected", 128, 130, "lane", 1)))
         self.assertIsNone(proof(hit, anchor=652))
         stepper.layer_probe = ("complete", 1, 1, "other")
         self.assertIsNone(proof(hit))
         stepper.layer_probe = ("complete", 1, 1, self.version)
         tracker.reset()
         self.assertIsNone(proof(hit))
+
+    def test_pair_requires_two_matching_selected_card_anchors_and_scales(self):
+        stepper = DetailPreviewStepper(Mock(), location_only=True)
+        stepper.target = SimpleNamespace(identifier="selected")
+        stepper.layer_probe = ("complete", 1, 1, self.version)
+        point = tile_point(RoadEventTile(39870, 23620, 16), VectorAccident("selected", 128, 128, None))
+        location = Location(None, point, "map_detail_vector", "approximate", 30)
+        def verify(z, offset):
+            return stepper._corroborate_detail(Camera(point.latitude, point.longitude, z), location, offset)
+        self.assertIs(verify(17, 1), location)
+        self.assertIs(verify(16, 1), location)
+        self.assertIs(verify(17, 7), location)
+        stepper.target.identifier = "neighbour"
+        self.assertIs(verify(17, 1), location)
+        stepper.target.identifier = "selected"
+        pair = verify(17, 1)
+        self.assertIsInstance(pair, PairedLocation)
+        self.assertEqual(restore_location(asdict(pair)), pair)
+        stepper._reset_capture()
+        stepper.layer_probe = ("complete", 1, 1, self.version)
+        self.assertIs(verify(17, 1), location)
 
     def test_close_up_checks_pixels_after_offering_same_vector_once_per_revision(self):
         source = Mock()
@@ -328,6 +416,27 @@ class TileTimingTests(unittest.TestCase):
         self.assertLessEqual(stored["initial_vector_signal"]["received_at"], stored["first_seen_at"])
         state.record_observation(dict(event))
         self.assertEqual(state.active_event("id")["initial_vector_signal"], stored["initial_vector_signal"])
+
+    def test_uncertain_vector_starts_one_location_check_without_a_photo_or_visible_icon(self):
+        state, hit = self.waiting_card()
+        self.alerts.accept = lambda _: False
+        self.alerts.processor.fast_overview_preview = self.alerts.accept
+        self.alerts.rejection = lambda *_: "live_boundary_uncertain"
+        self.alerts.source.area_id = "overview:city"
+        uncertain = VectorAccident("edge", hit.x, hit.y, None)
+        self.observe_vectors(uncertain)
+        waiting = state.active_event("edge")
+        self.assertTrue(waiting["map_observation"]["needs_overview_location"])
+        self.alerts.detail_jobs.request_location.assert_called_once_with(waiting)
+        self.alerts.detail_jobs.note_sector_confirmation.assert_not_called()
+        refinement = SectorRefinement(self.alerts.source, lambda _: True, state=state)
+        self.assertTrue(refinement.offer(waiting))
+        self.assertFalse(refinement.offer(dict(waiting, trfev="other")))
+        self.observe_vectors(uncertain)
+        self.alerts.detail_jobs.request_location.assert_called_once()
+        self.alerts.rejection = lambda *_: "outside_live_boundary"
+        self.observe_vectors(VectorAccident("outside", hit.x, hit.y, None))
+        self.assertIsNone(state.active_event("outside"))
 
     def test_pending_signal_buffer_is_bounded_and_expires_without_extending(self):
         state = ParserState(self.enterContext(event_store(":memory:")), None, "yandex_live")

@@ -347,6 +347,82 @@ class WindowTests(unittest.TestCase):
         page.close.assert_not_called()
         self.assertIsNone(north.recovery_since)
 
+    def test_watchdog_keeps_verified_partial_west_until_its_navigation_slot(self):
+        # 14 Dec, 18:12:49. The west view produced local frames with a
+        # readable card, then closed at +92 s with 88 s left in backoff.
+        west = self.group.views["west"]
+        west.background.page = page = self.attach("west")
+        page.url = self.source.profile.url
+        west.navigated_at = west.waiting_for_full_since = 100
+        west.partial_since, west.last_local_at, west.retry_seconds = 106, 166, 180
+        with patch.object(self.adapter, "check_access") as access:
+            self.assertFalse(west.recover_stalled(192))
+            access.assert_called_once_with(page)
+            self.assertTrue(west.stalled(192))
+            self.assertIsNone(west.navigation_wait_since(279))
+            west.last_local_at = 274
+            self.assertFalse(west.recover_stalled(280))
+            self.assertEqual(west.navigation_wait_since(280), 280)
+            page.close.assert_not_called()
+            # Even a stream of fresh local hints cannot suppress recovery forever.
+            west.last_local_at = 338
+            with patch("traffic_parser.sector_watch.monotonic", return_value=340):
+                self.assertTrue(west.recover_stalled(340))
+                self.assertEqual(west.next_at, 340)
+            page.close.assert_called_once()
+
+    def test_transient_dom_timeout_does_not_inherit_duration_of_partial_west(self):
+        west = self.group.views["west"]
+        west.background.page = page = self.attach("west")
+        west.navigated_at = west.waiting_for_full_since = 100
+        west.partial_since = west.unavailable_since = 102
+        west.last_wait_log = 140
+        west.retry_seconds = 180
+        west._geometry = Mock(side_effect=[{}, None, {}])
+        west.window_issue = "map_dom_timeout"
+        west._batch = Mock(return_value=(None, None, "partial"))
+        with patch("traffic_parser.sector_watch.monotonic", return_value=145) as now:
+            west.tick(allow_action=False, allow_frame=True)
+            self.assertIsNone(west.unavailable_since)
+            now.return_value = 151
+            west.tick(allow_action=False, allow_frame=True)
+            self.assertEqual(west.unavailable_since, 151)
+            self.assertEqual(west.partial_since, 102)
+            now.return_value = 158
+            west.tick(allow_action=False, allow_frame=True)
+            self.assertIsNone(west.unavailable_since)
+            self.assertEqual(west.retry_seconds, 180)
+            page.close.assert_not_called()
+
+    def test_watchdog_does_not_destroy_a_full_batch_before_capture(self):
+        east = self.group.views["east"]
+        east.background.page = page = self.attach("east")
+        page.url = self.source.profile.url
+        east.navigated_at = east.waiting_for_full_since = 100
+        east.next_at = 194
+        batch = ("fresh", (54,))
+        east._batch = Mock(return_value=(batch, self.source.road_event_generation, None))
+        with patch.object(self.adapter, "check_access"):
+            self.assertFalse(east.recover_stalled(190))
+            self.assertEqual(east.next_at, 190)
+            self.assertEqual(east.frames, 0)
+            east.next_at = 196
+            self.assertFalse(east.recover_stalled(191))
+            self.assertEqual(east.next_at, 196)
+            page.close.assert_not_called()
+
+    def test_partial_watchdog_leaves_new_marker_priority_without_repeat_clicks(self):
+        west = self.group.views["west"]
+        west.background.page = self.attach("west")
+        west.navigated_at = west.waiting_for_full_since = 100
+        west.partial_since, west.last_local_at, west.retry_seconds = 106, 188, 180
+        west.tick = Mock(return_value=object())
+        reader = self.schedule.readers["west"] = Mock(busy=False)
+        with patch("traffic_parser.window_schedule.monotonic", return_value=192):
+            self.assertIsNone(west.navigation_wait_since(192))
+            self.assertTrue(self.schedule._capture(idle=False))
+            reader.offer_pending.assert_called_once_with(west.frame_is_current, first_only=True)
+
     def test_district_health_age_tracks_full_frame_not_a_partial_observation(self):
         view = self.group.views["west"]
         view.navigated_at = 100

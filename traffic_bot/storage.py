@@ -661,7 +661,8 @@ class TelegramStore:
         observed_keys = {f"live:{identifier}" for identifier in observed_ids}
         with self.connection() as db:
             rows = db.execute("""
-                SELECT d.event_key, d.chat_id, e.payload, d.observed_only, d.initial_text, d.retry_not_before, d.last_error
+                SELECT d.event_key, d.chat_id, e.payload, d.observed_only, d.initial_text, d.retry_not_before, d.last_error,
+                       d.queued_at, d.attempts
                 FROM telegram_deliveries AS d JOIN telegram_events AS e USING (event_key)
                 WHERE (d.status = 'pending' OR (? AND d.status = 'failed' AND d.last_error IS NOT 'delivery_unconfirmed'))
                     AND coalesce(d.retry_not_before, 0) <= ?
@@ -678,8 +679,15 @@ class TelegramStore:
         queued = {key: json.loads(payload) for key, _, payload, *_ in rows}
         latest = self._live_events(key for key, event in queued.items() if is_live_alert(key, event))
         result = []
-        for key, chat_id, payload, observed_only, initial_text, retry_at, last_error in rows:
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=10)
+        for key, chat_id, payload, observed_only, initial_text, retry_at, last_error, queued_at, attempts in rows:
             event = latest.get(key)
+            # A change in the geographic filter must not release yesterday's
+            # unverified queue. A new matching observation can still revive it.
+            if (not attempts and not observed_only and key.startswith("live:")
+                    and (parse_time(queued_at, require_offset=True) or cutoff) <= cutoff
+                    and not _fresh_owner_alert(event) and not (event and event.get("event_status") == "REMOVED")):
+                continue
             if last_error == "ChatNotFound" and not _fresh_owner_alert(event):
                 continue
             if (initial_text_only or (retry_at is not None and key.startswith("live:"))) and event is None:

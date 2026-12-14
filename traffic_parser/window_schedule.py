@@ -137,7 +137,10 @@ class WindowSchedule:
         if frame is not None:
             reader = self.readers[view.name]
             reader.observe(frame)
-            reader.offer_pending(view.frame_is_current, first_only=view.navigation_wait_since(now) is not None)
+            # A repeat click moves this window's action deadline again.
+            # Only a genuinely new mark may defer an overdue replacement.
+            reader.offer_pending(view.frame_is_current, first_only=(
+                view.stalled(now) or view.navigation_wait_since(now) is not None))
             if not idle and reader.busy and self._active():
                 self._read(view)
         return True

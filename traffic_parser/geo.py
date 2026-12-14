@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 
 import cv2 as cv
 import numpy as np
@@ -12,6 +13,50 @@ from .road_event_tiles import fractional_row
 
 
 OVERVIEW_CITY_MARGIN_M = 800
+PAIRED_DETAIL_MARGIN_M = 10
+
+
+@dataclass(frozen=True, kw_only=True)
+class PairedLocation(Location):
+    """Keep both selected-card observations through persistence and photo enrichment."""
+    detail_pair: dict
+
+
+def restore_location(stored):
+    cls = PairedLocation if "detail_pair" in stored else Location
+    return cls(**{**stored, "coordinates": Coordinates(**stored["coordinates"])})
+
+
+def detail_pair_points(identifier, pair):
+    """Revalidate two distinct, same-ID close-up layers before narrowing the city check."""
+    if not identifier or not isinstance(pair, dict):
+        return None
+    points, versions = [], []
+    try:
+        for zoom in (16, 17):
+            proof = pair[f"z{zoom}"]
+            point = proof["point"]
+            latitude, longitude = point["latitude"], point["longitude"]
+            offset = proof["anchor_offset_m"]
+            if (proof["trfev"] != identifier or proof["zoom"] != zoom
+                    or type(offset) not in (int, float) or not 0 <= offset <= 5
+                    or type(latitude) not in (int, float) or not -86 <= latitude <= 86
+                    or type(longitude) not in (int, float) or not -180 <= longitude <= 180):
+                return None
+            # Each typed point belongs to the integer grid of its own tile.
+            side = 1 << zoom
+            x = (longitude + 180) * side / 360 * 256
+            y = fractional_row(latitude, side) * 256
+            if abs(x - round(x)) > .01 or abs(y - round(y)) > .01:
+                return None
+            versions.append(datetime.strptime(proof["version"], "%Y.%m.%d.%H.%M.%S"))
+            points.append(point)
+    except (TypeError, ValueError, KeyError, OverflowError):
+        return None
+    if (timedelta() <= versions[1] - versions[0] <= timedelta(minutes=2)
+            and distance_m(*[(p["latitude"], p["longitude"]) for p in points]) <= 5):
+        return tuple(points)
+    return None
 
 
 def vector_margin_m(zoom, latitude):

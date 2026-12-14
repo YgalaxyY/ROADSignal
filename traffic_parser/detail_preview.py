@@ -6,7 +6,7 @@ import re
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode, urlsplit
 
@@ -18,7 +18,8 @@ from experiments.traffic_canvas.core import SourceHalted
 from experiments.traffic_canvas.coverage import Bounds, project, unproject
 from experiments.traffic_canvas.probe import ACCIDENT_TITLES, BALLOON, FIELD, Coordinates, Location, decode_image, trfev_from_url
 
-from .geo import distance_m, verified_overview_location
+from .geo import (PAIRED_DETAIL_MARGIN_M, PairedLocation, detail_pair_points, distance_m,
+                  restore_location, verified_overview_location)
 from .live_profile import REGIONAL_MAP_HOST, Camera, is_city_traffic_page
 from .road_event_tiles import tiles_covering
 from .road_event_vector import decode_events
@@ -117,7 +118,7 @@ def _target(event, *, recenter=False, retry_z16=False):
     card = event.get("card") or {}
     stored = event.get("location") or {}
     if point := stored.get("coordinates"):
-        location = Location(**{**stored, "coordinates": Coordinates(**point)})
+        location = restore_location(stored)
     elif point := card.get("coordinates"):
         location = Location(card.get("address"), Coordinates(**point), "card_description", "unknown")
     elif overview := verified_overview_location(event):
@@ -401,6 +402,7 @@ class DetailPreviewStepper(BackgroundMapPage):
         self.pending_anchor = None
         self.obscured_anchor = None
         self.offered_vector = None
+        self.first_detail_point = None
         self.missed_anchor = None
         self.passive_steps = 0
         self.last_wait = None
@@ -590,9 +592,15 @@ class DetailPreviewStepper(BackgroundMapPage):
                 self.adapter.check_halted()
                 self.decoded_detail[key] = (request, hits)
             matches.extend((key, request, item) for item in self.decoded_detail[key][1])
-        if len(matches) != 1:
+        # A multi-lane feature can repeat within one response. Only collapse
+        # distinct feature indices at the exact same tile point for this ID.
+        if not matches:
             return None
         key, request, item = matches[0]
+        if (len({hit.feature_index for _, _, hit in matches}) != len(matches)
+                or any(k != key or req is not request or (hit.x, hit.y) != (item.x, item.y)
+                       for k, req, hit in matches[1:])):
+            return None
         point = tile_point(key, item)
         x, y = project(camera.longitude, camera.latitude)
         scale = 2 ** (camera.zoom - 15)
@@ -607,6 +615,23 @@ class DetailPreviewStepper(BackgroundMapPage):
         margin = DETAIL_VECTOR_MARGIN_M if offset <= DETAIL_ANCHOR_AGREEMENT_M else DETAIL_PROJECTION_MARGIN_M
         location = Location(geometry["card"]["address"], point, "map_detail_vector", "approximate", margin)
         return key, request, location, offset
+
+    def _corroborate_detail(self, camera, location, offset):
+        # Called only after two reads of the selected public card and a
+        # recheck of the same fresh, complete layer on its registered page.
+        if not isinstance(location, Location) or location.method != "map_detail_vector":
+            return location
+        proof = dict(trfev=self.target.identifier, zoom=camera.zoom, point=asdict(location.coordinates),
+                     anchor_offset_m=offset, version=self.layer_probe[3])
+        if camera.zoom == 16:
+            self.first_detail_point = proof
+        elif camera.zoom == 17 and self.first_detail_point:
+            pair = dict(z16=self.first_detail_point, z17=proof)
+            if detail_pair_points(self.target.identifier, pair) is not None:
+                LOG.info("detail_pair_verified trfev=%s radius_m=%d", self.target.identifier, PAIRED_DETAIL_MARGIN_M)
+                return PairedLocation(location.address, location.coordinates, location.method,
+                                      location.accuracy, PAIRED_DETAIL_MARGIN_M, detail_pair=pair)
+        return location
 
     def _publish_location(self, location, on_location):
         if location is not None and location != self.confirmed_location and on_location is not None:
@@ -714,7 +739,7 @@ class DetailPreviewStepper(BackgroundMapPage):
                 LOG.info("detail_vector_verified trfev=%s zoom=%g anchor_offset_m=%.1f version=%s",
                          target.identifier, camera.zoom, offset, self.layer_probe[3])
                 self.offered_vector = (camera, revision)
-                return DetailStep("done", location=location)
+                return DetailStep("done", location=self._corroborate_detail(camera, location, offset))
         # The full photo already contains the marker crop. Capture it only
         # once, falling back to an address-only crop if a large shot stalls.
         location_probe = (self.location_only or (self.photo_timed_out and projection and target.coarse

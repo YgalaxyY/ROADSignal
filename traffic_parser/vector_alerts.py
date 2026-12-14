@@ -246,10 +246,20 @@ class VectorAlerts:
                      "confirmed": True, "observation_valid": True}
         rejected = not self.accept(candidate) or any(
             not self._compatible_alternative(candidate, key, alternate, view) for alternate in alternatives)
+        reason = None
         if rejected:
             self.state.remember_initial_vector(event.identifier, signal)
             LOG.info("vector_needs_card view=%s trfev=%s", view.name, event.identifier)
-            if active is None or alternatives or self.rejection is None:
+            if alternatives or self.rejection is None:
+                return
+            reason = self.rejection("live:" + event.identifier, candidate)
+            # A single typed point whose error circle crosses the boundary
+            # can start verification before its icon becomes clickable. A
+            # conflicting or exterior point cannot create a new outbox row.
+            if active is None and (reason != "live_boundary_uncertain" or self.pending is None
+                                   or self.on_refined is None or radius >= OVERVIEW_CITY_MARGIN_M
+                                   or (source.road_event_generation is not None
+                                       and generation < source.road_event_generation)):
                 return
         adapter = source.controller.adapter
         adapter.require_event_access()
@@ -265,7 +275,6 @@ class VectorAlerts:
             if self.pending(event.identifier) != active or not self._can_refine(active, event.identifier, generation):
                 return
             if rejected:
-                reason = self.rejection("live:" + event.identifier, candidate)
                 if reason in ("outside_live_boundary", "live_boundary_uncertain"):
                     evidence = dict(generation=generation.isoformat(), received_at=signal["received_at"],
                                     point=coords, radius_m=radius, reason=reason, zoom=key.z,
@@ -294,6 +303,14 @@ class VectorAlerts:
                          view.name, event.identifier, signal["version"], radius)
             return
         if self.processor.record_detail_card(reply, source.name, observation, location, None):
+            if rejected:
+                # The normal confirmation callback queues this as unsent.
+                # Only a subsequent accepted point can promote it to text.
+                waiting = self.pending(event.identifier)
+                if waiting is not None and self.detail_jobs.request_location(waiting):
+                    LOG.info("vector_boundary_started view=%s trfev=%s radius_m=%d",
+                             view.name, event.identifier, radius)
+                return
             LOG.info("vector_registered view=%s trfev=%s version=%s received_at=%s",
                      view.name, event.identifier, signal["version"], signal["received_at"])
             self.state.queue_detail_preview(event.identifier)

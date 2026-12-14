@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from experiments.traffic_canvas.probe import Location, trfev_from_url
 
 from .detail_preview import DetailPreviewStepper
-from .geo import verified_overview_location
+from .geo import OVERVIEW_CITY_MARGIN_M, PairedLocation, verified_overview_location
 from .history import MAX_DETAIL_ATTEMPTS, MAX_REFINEMENT_ATTEMPTS, same_covered_area
 from .live_profile import Camera, is_city_traffic_page
 from .yandex import (
@@ -120,6 +120,12 @@ class SectorRefinement:
 
     def _supported_view(self, event, *, restoring=False):
         observation = event.get("map_observation") or {}
+        if observation.get("vector") is True:
+            verified = verified_overview_location(event)
+            return bool(verified and verified["accuracy_m"] < OVERVIEW_CITY_MARGIN_M
+                        and event.get("area_id") == self.source.area_id
+                        and self.source.profile.overview is not None
+                        and self.source.profile.overview.contains(verified["coordinates"]))
         if observation.get("sector") is not None or observation.get("detail_only"):
             zoom = SECTOR_ZOOMS.get(observation.get("sector"))
             return zoom is not None and observation.get("zoom") == zoom
@@ -327,6 +333,11 @@ class SectorRefinement:
                     raise
                 LOG.info("sector_refinement_verified trfev=%s method=%s accuracy_m=%.1f accepted=%s",
                          identifier, location.method, location.accuracy_m, bool(accepted))
+                if isinstance(location, PairedLocation) and not accepted:
+                    # A further pixel read uses a broader margin. Release the
+                    # shared detail window for the next new ID immediately.
+                    self._finish(job, "detail_pair_rejected", terminal=True)
+                    return False
                 last_view = self.stepper.target.camera.zoom >= 17 or job.attempts >= job.attempt_limit
                 if not accepted and last_view and location.method == "map_detail_vector":
                     # The vector's uncertainty may straddle the border. The stepper

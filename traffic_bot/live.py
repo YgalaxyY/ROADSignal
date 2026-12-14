@@ -704,7 +704,12 @@ class LiveMonitor:
             if resuming is not None or adapter.blocked or self.stop_event.is_set():
                 return
             event_key = f"live:{event['trfev']}"
-            if self.handlers.delivery.early_rejection_reason(event_key, event):
+            reason = self.handlers.delivery.early_rejection_reason(event_key, event)
+            if reason:
+                if reason == "live_boundary_uncertain" and (event.get("map_observation") or {}).get("vector"):
+                    # The background camera checks ordinary pending rows before
+                    # navigating. Reserve the ID now, without an initial send.
+                    store.enqueue(event_key, event, recipient_id=recipient_id)
                 return
             if self.delivery_queue is not None:
                 queue_ready = True
