@@ -28,13 +28,29 @@ from traffic_parser.vector_alerts import tile_point
 from .bot import TelegramHandlers
 from .delivery import Delivery
 from .health import MonitorHealth
-from .live import LiveDeliveryQueue
+from .live import LiveDeliveryQueue, LiveMonitor
 from .monitor_status import boundary_wait, diagnostics
 from .storage import TelegramStore
 from .telegram_transport import configure_telegram
 
 
 class TelegramRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_admin_start_retries_unavailable_chat_menu_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            handlers = TelegramHandlers(1, TelegramStore(Path(folder, "new.db")))
+            monitor = SimpleNamespace(handlers=handlers, stop_event=Event())
+            monitor.configure_owner_menu = LiveMonitor.configure_owner_menu.__get__(monitor)
+            bot = SimpleNamespace(set_my_commands=AsyncMock(side_effect=[BadRequest("Chat not found"), True]),
+                                  send_message=AsyncMock(return_value=SimpleNamespace(message_id=7)))
+            app = SimpleNamespace(bot=bot)
+            await monitor.configure_owner_menu(app)
+            update = SimpleNamespace(effective_chat=SimpleNamespace(type="private", id=1),
+                                     effective_user=SimpleNamespace(id=1))
+            for _ in range(2):
+                await handlers.start(update, SimpleNamespace(bot=bot, application=app))
+            self.assertEqual(bot.set_my_commands.await_count, 2)
+            self.assertIsNone(handlers.retry_owner_menu)
+
     async def test_host_local_opt_in_is_limited_to_telegram_clients(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"LOCALAPPDATA": folder}):
             marker = Path(folder, "ROADSignal", "telegram-direct.enabled")

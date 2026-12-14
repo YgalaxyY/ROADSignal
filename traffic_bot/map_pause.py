@@ -30,6 +30,8 @@ def pause_summary(record):
     observed = parse_time(record.get("observed_at"))
     since = f" · {observed.astimezone(KRASNODAR_TIME):%d.%m %H:%M:%S} МСК" if observed else ""
     lines = [f"⏸ Пауза · {reason}{since}"]
+    if record.get("other_city"):
+        lines.append("Ограничение получено на карте другого города на этом ПК.")
     view = VIEWS.get(record.get("view"))
     trigger = TRIGGERS.get(record.get("trigger"))
     if view or trigger:
@@ -39,7 +41,7 @@ def pause_summary(record):
 
 def pause_notice(record):
     text = f"<b>Сбор ДТП приостановлен</b> · {CITY_NAME}\n{pause_summary(record)}\n\n"
-    if record.get("reason") == "CAPTCHA":
+    if record.get("reason") == "CAPTCHA" and not record.get("other_city"):
         text += ("Парсер прервал переход к проверке и закрыл свои окна. "
                  "В обычном Chrome карта может оставаться открытой.\n\n")
     text += "Бот работает. Новые ДТП временно не отслеживаются. Управление в /admin."

@@ -25,7 +25,7 @@ from traffic_parser.osm_roads import OsmRoads
 from traffic_parser.sector_plan import SECTOR_MODES, sector_profiles
 
 from .bot import TelegramHandlers, log_update_error, show_id, telegram_id
-from .city_config import BOUNDARY, NOVOROSSIYSK, NOVOROSSIYSK_DATABASE, STOP_FILE, share_map_pause
+from .city_config import BOUNDARY, DATABASE, NOVOROSSIYSK, NOVOROSSIYSK_DATABASE, STOP_FILE, share_map_pause
 from .live import PHOTO_PILOT_CYCLES, LiveBrowserStartupError, LiveMonitor, ManagedLiveExit
 from .managed_runtime import run_managed
 from .telegram_transport import configure_telegram, direct_enabled
@@ -305,7 +305,7 @@ def main():
                 store = TelegramStore(db_path, roads=roads)
                 if create_publication_owner or first_city_start:
                     store.add(admin_id, only_new=True)
-                if NOVOROSSIYSK:
+                if managed_live and db_path.resolve() == DATABASE.resolve():
                     share_map_pause()
                 handlers = TelegramHandlers(admin_id, store, live_bounds, live_enabled=live_args is not None,
                                             owner_only=args.owner_only, publications_enabled=publications is not None,

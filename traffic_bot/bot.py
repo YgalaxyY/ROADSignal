@@ -115,6 +115,7 @@ class TelegramHandlers:
         self.live_configured = live_enabled and live_bounds is not None
         self.monitor_phase = "off"
         self.request_map_resume = None
+        self.retry_owner_menu = None
         self.latest_cycle = {}
 
     @property
@@ -187,6 +188,8 @@ class TelegramHandlers:
                 if queued and self.delivery.wake_retry_queue is not None:
                     self.delivery.wake_retry_queue()
                     LOG.info("telegram_owner_chat_ready queued=%d", queued)
+            if self.retry_owner_menu is not None:
+                await self.retry_owner_menu(context.application)
             return
         name = short_text(" ".join(update.effective_user.full_name.split()), 100) or None
         record = self.store.register_start(user_id, name)

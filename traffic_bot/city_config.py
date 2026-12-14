@@ -43,7 +43,20 @@ def share_map_pause(first=KRASNODAR_DATABASE, second=NOVOROSSIYSK_DATABASE):
         if record.get("other_city"):
             return
         target = b if left[0] else a
+        # A confirmed, successful resume clears only this worker's pause.
+        # Do not recreate it a second later while the other city is paused.
+        # The receipt must survive a restart of either supervisor.
+        identity = (record["observed_at"], record["reason"])
+        if target.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='map_pause_receipt'").fetchone():
+            if target.execute("SELECT observed_at, reason FROM map_pause_receipt WHERE slot=1").fetchone() == identity:
+                return
         with target:
-            target.execute("UPDATE telegram_settings SET live_restriction=? "
-                           "WHERE slot=1 AND live_restriction IS NULL",
-                           (json.dumps(dict(record, other_city=True), ensure_ascii=False),))
+            target.execute("BEGIN IMMEDIATE")
+            target.execute("CREATE TABLE IF NOT EXISTS map_pause_receipt "
+                           "(slot INTEGER PRIMARY KEY, observed_at TEXT, reason TEXT)")
+            changed = target.execute("UPDATE telegram_settings SET live_restriction=? "
+                                     "WHERE slot=1 AND live_restriction IS NULL AND NOT EXISTS "
+                                     "(SELECT 1 FROM map_pause_receipt WHERE slot=1 AND observed_at=? AND reason=?)",
+                                     (json.dumps(dict(record, other_city=True), ensure_ascii=False), *identity))
+            if changed.rowcount:
+                target.execute("INSERT OR REPLACE INTO map_pause_receipt VALUES (1, ?, ?)", identity)

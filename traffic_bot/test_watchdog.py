@@ -12,11 +12,33 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from . import city_live
+from .city_config import share_map_pause
+from .storage import TelegramStore
 from .live import LiveMonitor
 from .watchdog import BOT, FULL, GENERATION, RESTART, Watchdog, WorkerProgress, worker_watchdog
 
 
 class WatchdogResumeTests(unittest.TestCase):
+    def test_map_pause_is_shared_once_without_sharing_resume(self):
+        with tempfile.TemporaryDirectory() as folder:
+            a, b = [TelegramStore(Path(folder, name)) for name in ("first.db", "second.db")]
+            for source, target in ((a, b), (b, a)):
+                source.set_live_restriction("HTTP 429", retry_after="60")
+                original = source.live_restriction()
+                share_map_pause(a.path, b.path)
+                self.assertEqual(target.live_restriction(), dict(original, other_city=True))
+                self.assertTrue(target.clear_live_restriction(target.live_restriction()))
+                share_map_pause(a.path, b.path)
+                self.assertIsNone(target.live_restriction())
+                self.assertEqual(source.live_restriction(), original)
+                source.set_live_restriction("CAPTCHA")
+                share_map_pause(a.path, b.path)
+                self.assertEqual(target.live_restriction()["reason"], "CAPTCHA")
+                source.clear_live_restriction(source.live_restriction())
+                share_map_pause(a.path, b.path)
+                self.assertIsNone(source.live_restriction())
+                self.assertTrue(target.clear_live_restriction(target.live_restriction()))
+
     def setUp(self):
         shared = bytearray(RESTART + 1)
         self.worker = WorkerProgress(shared)

@@ -406,9 +406,11 @@ class LiveMonitor:
                     [("admin", "Панель управления и подписчики"), ("status", "Состояние карты и рассылки")],
                     scope=BotCommandScopeChat(chat_id=self.handlers.admin_id),
                 )
+                self.handlers.retry_owner_menu = None
                 LOG.info("telegram_owner_menu_ready")
             except TelegramError as error:
                 # Inline navigation via /start and /admin is independent of the menu shortcut.
+                self.handlers.retry_owner_menu = self.configure_owner_menu
                 LOG.warning("telegram_owner_menu_unavailable error=%s", type(error).__name__)
 
     def schedule_scan_retry(self):
