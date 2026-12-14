@@ -10,7 +10,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from experiments.traffic_canvas.probe import Coordinates
 from traffic_parser.city import CITY_NAME
-from traffic_parser.geo import OVERVIEW_CITY_MARGIN_M, vector_margin_m, verified_overview_location
+from traffic_parser.geo import OVERVIEW_CITY_MARGIN_M, distance_m, vector_margin_m, verified_overview_location
 from traffic_parser.osm_roads import OsmRoads
 
 
@@ -86,16 +86,16 @@ def event_place(event: dict) -> str:
     return place
 
 
-def _matches_vector_pin(event: dict, point: dict, accuracy_m) -> bool:
+def _vector_pin_margin(event: dict, point: dict) -> int | None:
     # History retains the better location when a later screenshot replaces
     # overview_point. Only label the same vector pin as the map button.
     signal = event.get("vector_signal")
     if (not isinstance(signal, dict) or signal.get("point") != point
             or not event.get("trfev") or event.get("origin") != "live"
             or event.get("confirmed") is not True or event.get("data_freshness") != "confirmed"):
-        return False
+        return None
     margin = vector_margin_m(signal.get("zoom"), point["latitude"])
-    return margin < OVERVIEW_CITY_MARGIN_M and accuracy_m == margin
+    return margin if margin < OVERVIEW_CITY_MARGIN_M else None
 
 
 def local_place_hint(event: dict, roads: OsmRoads, route_refs: OsmRoads | None = None) -> str | None:
@@ -113,7 +113,7 @@ def local_place_hint(event: dict, roads: OsmRoads, route_refs: OsmRoads | None =
         overview = verified_overview_location(event)
         if overview is None:
             return None
-        if point is None or not _matches_vector_pin(event, point, accuracy_m):
+        if point is None or accuracy_m is None or accuracy_m != _vector_pin_margin(event, point):
             if point is not None and point != overview["coordinates"]:
                 return None
             point = overview["coordinates"]
@@ -146,6 +146,43 @@ def local_place_hint(event: dict, roads: OsmRoads, route_refs: OsmRoads | None =
     return label
 
 
+def _pin_key(point: dict) -> list:
+    return [round(point["latitude"], 6), round(point["longitude"], 6)]
+
+
+def retained_message_location(event: dict, previous_place_key: str | None) -> dict | None:
+    """Keep the published button when a later frame lost the precise pin."""
+    location = event.get("location") or {}
+    card = event.get("card") or {}
+    if (not previous_place_key or card.get("coordinates") or _live_address(card.get("address"))
+            or _live_address(location.get("address"))
+            or (location and (location.get("method") != "map_overview_projection"
+                              or location.get("accuracy_m") != OVERVIEW_CITY_MARGIN_M))):
+        return None
+    overview = verified_overview_location(event)
+    if not overview or overview["accuracy_m"] != OVERVIEW_CITY_MARGIN_M:
+        return None
+    signal = event.get("vector_signal")
+    pin = _coordinates(signal.get("point")) if isinstance(signal, dict) else None
+    if not pin:
+        return None
+    margin = _vector_pin_margin(event, pin)
+    if margin is None:
+        return None
+    try:
+        previous = json.loads(previous_place_key)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(previous, list) or len(previous) != 2 or previous[1] != _pin_key(pin):
+        return None
+    current = overview["coordinates"]
+    if distance_m((pin["latitude"], pin["longitude"]),
+                  (current["latitude"], current["longitude"])) > OVERVIEW_CITY_MARGIN_M:
+        return None
+    return {"coordinates": pin, "method": "map_overview_projection",
+            "accuracy": "approximate", "accuracy_m": margin}
+
+
 def message_place_key(event: dict) -> str | None:
     """Track the place label and the map button's coordinates actually shown to this chat."""
     place = event_place(event)
@@ -154,7 +191,7 @@ def message_place_key(event: dict) -> str | None:
         point = overview["coordinates"]
     if not place and point is None:
         return None
-    coordinates = [round(point["latitude"], 6), round(point["longitude"], 6)] if point else None
+    coordinates = _pin_key(point) if point else None
     # Null means the line is omitted. The old empty string represented a
     # generic map label, so active messages get a single in-place edit.
     return json.dumps([place or None, coordinates], ensure_ascii=False, separators=(",", ":"))

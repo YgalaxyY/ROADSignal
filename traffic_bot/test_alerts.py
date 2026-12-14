@@ -12,7 +12,7 @@ from traffic_parser.osm_roads import OsmRoads
 
 from .delivery import live_event_url, notification, photo_caption
 from .map_pause import recovery_prompt
-from .ui import local_place_hint, message_place_key, recipient_view
+from .ui import local_place_hint, message_place_key, recipient_view, retained_message_location
 
 
 class AlertTests(unittest.TestCase):
@@ -73,6 +73,26 @@ class AlertTests(unittest.TestCase):
                         {"vector_signal": {"point": frame, "zoom": 13}}, {"vector_signal": None},
                         {"vector_signal": {"point": pin, "zoom": 12}}):
             self.assertIsNone(local_place_hint({**self.event, **invalid}, roads))
+
+    def test_lost_location_can_only_reuse_the_same_published_vector_pin(self):
+        pin = self.event["location"]["coordinates"]
+        frame = dict(pin, latitude=pin["latitude"] + .0007)
+        published = message_place_key(self.event)
+        coarse = dict(coordinates=frame, method="map_overview_projection", accuracy_m=800)
+        self.event.update(origin="live", observation_valid=True, confirmed=True, data_freshness="confirmed",
+                          overview_point=frame, vector_signal={"point": pin, "zoom": 13}, location=coarse)
+        for location in (None, coarse):
+            event = dict(self.event, location=location)
+            retained = retained_message_location(event, published)
+            self.assertEqual(retained["coordinates"], pin)
+            self.assertEqual(message_place_key(dict(event, location=retained)), published)
+            self.assertEqual(event["location"], location)
+        for key in (None, "invalid", message_place_key(self.event)):
+            self.assertIsNone(retained_message_location(self.event, key))
+        for update in ({"location": dict(coarse, accuracy_m=34)}, {"observation_valid": False},
+                       {"card": {"coordinates": frame}}, {"vector_signal": None},
+                       {"overview_point": dict(frame, latitude=pin["latitude"] + .1)}):
+            self.assertIsNone(retained_message_location({**self.event, **update}, published))
 
     def test_coordinates_do_not_hide_an_address_or_landmark(self):
         roads = Mock()

@@ -13,7 +13,7 @@ from experiments.traffic_canvas.core import MAX_MAP_PREVIEW_BYTES
 from traffic_parser.history import utc_now
 from traffic_parser.osm_roads import OsmRoads
 
-from .ui import local_place_hint, message_place_key, parse_time
+from .ui import local_place_hint, message_place_key, parse_time, retained_message_location
 
 
 MAX_PUBLICATION_SEND_ATTEMPTS = 8
@@ -807,6 +807,13 @@ class TelegramStore:
                     return sent_at
         return None
 
+    def _for_message_edit(self, event, previous_place):
+        # Only for a message that already has this pin. Never change the
+        # parser's location, another recipient's copy or first delivery.
+        if location := retained_message_location(event, previous_place):
+            return self._with_place_hint(dict(event, location=location))
+        return event
+
     def pending_message_edits(self, *, recipient_id: int | None = None) -> list[MessageEdit]:
         with self.connection() as db:
             rows = db.execute("""
@@ -829,6 +836,7 @@ class TelegramStore:
             event_status = event["event_status"]
             if event_status == previous_status == "REMOVED":
                 continue
+            event = self._for_message_edit(event, previous_place)
             place = message_place_key(event)
             place_changed = place is not None and place != previous_place
             if event_status == previous_status and not (event_status == "ACTIVE" and (details_pending or place_changed)):
@@ -841,7 +849,9 @@ class TelegramStore:
 
     def can_edit_message(self, edit: MessageEdit) -> bool:
         event = self._live_events((edit.event_key,)).get(edit.event_key)
-        if event is None or event["event_status"] != edit.event_status or message_place_key(event) != edit.place_key:
+        if event is None or event["event_status"] != edit.event_status:
+            return False
+        if message_place_key(self._for_message_edit(event, edit.previous_place_key)) != edit.place_key:
             return False
         with self.connection() as db:
             now = time.time()
