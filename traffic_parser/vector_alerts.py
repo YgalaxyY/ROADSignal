@@ -24,6 +24,9 @@ from .road_event_vector import decode_events
 LOG = logging.getLogger(__name__)
 MAX_SIGNAL_AGE = timedelta(minutes=4)
 MAX_LOCAL_DELAY = 30
+# The two paced camera moves at startup can occupy the entire local
+# processing budget. Allow one short handoff to the initial delivery queue.
+PROJECTION_HANDOFF_SECONDS = 5
 
 
 def tile_point(key, event):
@@ -51,6 +54,7 @@ class VectorAlerts:
         self.waiting = {}
         self.latest = {}
         self.last_layer = {}
+        self.initial_city_layer = None
         self.clock = LayerClock()
         self.positives = {}
         self.errors = 0
@@ -63,6 +67,8 @@ class VectorAlerts:
         self.waiting.pop(slot, None)
         try:
             generation = datetime.strptime(version, "%Y.%m.%d.%H.%M.%S").replace(tzinfo=timezone.utc)
+            if view.name == "city" and self.initial_city_layer is None:
+                self.initial_city_layer = generation
             if not self._fresh(slot, generation, finished):
                 tracker.vector_counts["stale"] += 1
                 view.vector_outcomes[key] = version + "/stale"
@@ -119,7 +125,12 @@ class VectorAlerts:
         self.waiting[slot] = (view, response.request, generation, finished, signal, events)
 
     def _fresh(self, slot, generation, finished):
-        return (monotonic() - finished <= MAX_LOCAL_DELAY
+        delay_limit = MAX_LOCAL_DELAY
+        if (slot[0] == "city" and generation == self.initial_city_layer
+                and self.last_layer.get("city", generation) == generation
+                and self.source.controller.adapter.grid_projection_verified is True):
+            delay_limit += PROJECTION_HANDOFF_SECONDS
+        return (monotonic() - finished <= delay_limit
                 and timedelta() <= datetime.now(timezone.utc) - generation <= MAX_SIGNAL_AGE
                 and generation >= self.latest.get(slot, generation))
 
@@ -138,6 +149,9 @@ class VectorAlerts:
                 continue
             if not self.ready() or len(self.source.coverage_ids) != 1:
                 continue
+            age = monotonic() - finished
+            if age > MAX_LOCAL_DELAY:
+                LOG.info("vector_projection_handoff view=%s age_s=%.3f count=%d", view.name, age, len(events))
             retry = []
             for event in events:
                 try:

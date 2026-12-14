@@ -2,7 +2,7 @@
 
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -116,6 +116,38 @@ class TileTimingTests(unittest.TestCase):
         else:
             self.tracker.request_finished(request)
         return response
+
+    def test_verified_startup_city_keeps_current_signal_through_queue_handoff(self):
+        self.alerts.source.controller.adapter.grid_projection_verified = True
+        self.transfer(self.key)
+        finished = self.tracker.ready_vectors[self.key][2].finished_monotonic
+        self.alerts.ready = lambda: False
+        with patch("traffic_parser.vector_alerts.monotonic", return_value=finished + 29.77), \
+                patch("traffic_parser.vector_alerts.decode_events", return_value=[VectorAccident("id", 128, 128, None)]):
+            self.alerts.receive(self.view)
+            self.alerts.flush()
+        self.processor.record_detail_card.assert_not_called()
+        self.alerts.ready = lambda: True
+        with patch("traffic_parser.vector_alerts.monotonic", return_value=finished + 30.03):
+            self.alerts.flush()
+            self.alerts.flush()
+        self.processor.record_detail_card.assert_called_once()
+
+    def test_projection_handoff_is_bounded_and_only_for_first_verified_city_layer(self):
+        first = datetime.now(timezone.utc) - timedelta(minutes=1)
+        self.alerts.initial_city_layer = first
+        adapter = self.alerts.source.controller.adapter
+        slot = ("city", self.key)
+        with patch("traffic_parser.vector_alerts.monotonic", return_value=100):
+            adapter.grid_projection_verified = False
+            self.assertFalse(self.alerts._fresh(slot, first, 69))
+            adapter.grid_projection_verified = True
+            self.assertTrue(self.alerts._fresh(slot, first, 69))
+            self.assertFalse(self.alerts._fresh(slot, first, 64))
+            self.assertFalse(self.alerts._fresh(("west", self.key), first, 69))
+            self.assertFalse(self.alerts._fresh(slot, first + timedelta(seconds=1), 69))
+            self.alerts.last_layer["city"] = first + timedelta(seconds=1)
+            self.assertFalse(self.alerts._fresh(slot, first, 69))
 
     def test_browser_timing_reaches_each_id_and_is_distinct_from_callbacks(self):
         start = int(time.time()) - 1
