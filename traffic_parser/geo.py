@@ -8,8 +8,44 @@ import numpy as np
 
 from experiments.traffic_canvas.probe import Coordinates, Location
 
+from .road_event_tiles import fractional_row
+
 
 OVERVIEW_CITY_MARGIN_M = 800
+
+
+def vector_margin_m(zoom, latitude):
+    """Error allowance for a typed 256-unit tile point in the Krasnodar views."""
+    if type(zoom) is not int or not 11 <= zoom <= 15:
+        return OVERVIEW_CITY_MARGIN_M
+    # 57 local ID pairs against the selected close-up card anchor differed
+    # by <1.7 source pixels. Use 2.5 pixels and keep the city's 30 m floor.
+    # This is a conservative estimate, not the physical accuracy of a crash report.
+    meters_per_pixel = math.tau * 6_378_137 * math.cos(math.radians(latitude)) / (256 * (1 << zoom))
+    return max(30, math.ceil(2.5 * meters_per_pixel))
+
+
+def _verified_vector_margin(event, latitude, longitude):
+    view = event.get("map_observation") or {}
+    if not isinstance(view, dict) or view.get("vector") is not True:
+        return OVERVIEW_CITY_MARGIN_M
+    proof = view.get("vector_point")
+    zoom = view.get("zoom")
+    if (not isinstance(proof, dict) or not event.get("trfev") or proof.get("trfev") != event["trfev"]
+            or event.get("origin") != "live" or event.get("confirmed") is not True
+            or event.get("data_freshness") != "confirmed" or type(zoom) is not int or not 11 <= zoom <= 15):
+        return OVERVIEW_CITY_MARGIN_M
+    side = 1 << zoom
+    for field, limit in (("x", 256), ("y", 256), ("tile_x", side), ("tile_y", side)):
+        if type(proof.get(field)) is not int or not 0 <= proof[field] < limit:
+            return OVERVIEW_CITY_MARGIN_M
+    # history may keep an earlier vector timestamp after another window
+    # replaces overview_point. Bind the allowance to this actual point.
+    x = ((longitude + 180) * side / 360 - proof["tile_x"]) * 256
+    y = (fractional_row(latitude, side) - proof["tile_y"]) * 256
+    if abs(x - proof["x"]) > .001 or abs(y - proof["y"]) > .001:
+        return OVERVIEW_CITY_MARGIN_M
+    return vector_margin_m(zoom, latitude)
 
 
 def verified_overview_location(event):
@@ -21,7 +57,7 @@ def verified_overview_location(event):
     if (type(latitude) not in (int, float) or type(longitude) not in (int, float)
             or not (-90 <= latitude <= 90 and -180 <= longitude <= 180)):
         return None
-    return {"coordinates": point, "accuracy_m": OVERVIEW_CITY_MARGIN_M}
+    return {"coordinates": point, "accuracy_m": _verified_vector_margin(event, latitude, longitude)}
 
 
 def distance_m(first, second):

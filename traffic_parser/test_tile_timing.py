@@ -2,6 +2,7 @@
 
 import time
 import unittest
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,10 +11,13 @@ from unittest.mock import Mock, patch
 import cv2 as cv
 import numpy as np
 
+from experiments.traffic_canvas.core import Processor
 from experiments.traffic_canvas.state import event_store
 from experiments.traffic_canvas.probe import Location
 
+from .browser import Measurements
 from .detail_preview import DetailPreviewStepper, _required_tiles
+from .geo import vector_margin_m, verified_overview_location
 from .history import ParserState
 from .live_profile import Camera, LiveProfile
 from .road_event_tiles import ROAD_EVENT_TILE_HOST, RoadEventTile, RoadEventTiles, TileTiming
@@ -49,6 +53,8 @@ class TileTimingTests(unittest.TestCase):
 
         result = proof(hit)
         self.assertEqual(result[2].method, "map_detail_vector")
+        self.assertEqual(result[2].accuracy_m, 30)
+        self.assertEqual(proof(hit, anchor=620)[2].accuracy_m, 100)
         self.assertAlmostEqual(result[3], 0, places=1)
         self.assertIsNone(proof(VectorAccident("neighbour", 128, 128, None)))
         self.assertIsNone(proof(hit, hit))
@@ -116,6 +122,105 @@ class TileTimingTests(unittest.TestCase):
         else:
             self.tracker.request_finished(request)
         return response
+
+    def observe_vectors(self, *events):
+        self.transfer(self.key)
+        with patch("traffic_parser.vector_alerts.decode_events", return_value=events):
+            self.alerts.receive(self.view)
+        self.alerts.flush()
+
+    def test_precision_requires_a_consistent_point_and_exact_id(self):
+        self.assertEqual([vector_margin_m(z, 45.03) for z in range(11, 16)], [136, 68, 34, 30, 30])
+        self.alerts.source.name = "yandex_live"
+        self.observe_vectors(VectorAccident("id", 100, 120, None), VectorAccident("id", 100, 120, None, 1))
+        self.processor.record_detail_card.assert_called_once()
+        reply, source, observation, location, _ = self.processor.record_detail_card.call_args.args
+        self.assertEqual(location.accuracy_m, 68)
+        self.assertEqual(observation["vector_signal"]["point"], reply["overview_point"])
+        event = dict(reply, **observation, source=source, confirmed=True, observation_valid=True)
+        self.assertEqual(verified_overview_location(event)["accuracy_m"], 68)
+        view = event["map_observation"]
+        for invalid in (dict(trfev="other"), dict(map_observation={"vector": True}),
+                        dict(overview_point=dict(event["overview_point"], longitude=39.1)),
+                        dict(data_freshness="stale"), dict(map_observation=dict(view, zoom=13))):
+            self.assertEqual(verified_overview_location({**event, **invalid})["accuracy_m"], 800)
+
+    def test_conflicting_points_keep_photo_signal_and_require_coarse_checks(self):
+        hit = VectorAccident("id", 128, 128, None)
+        other = VectorAccident("id", 130, 128, None, 1)
+        self.alerts.accept = lambda event: event["overview_point"]["longitude"] <= tile_point(self.key, hit).longitude
+        self.observe_vectors(hit, other)
+        self.processor.record_detail_card.assert_not_called()
+        self.assertEqual(self.alerts.photo_candidates(), {"id"})
+        self.alerts.accept = lambda event: True
+        self.observe_vectors(hit, other)
+        self.processor.record_detail_card.assert_called_once()
+        self.assertEqual(self.processor.record_detail_card.call_args.args[3].accuracy_m, 800)
+        self.assertNotIn("vector_point", self.processor.record_detail_card.call_args.args[0]["map_observation"])
+
+    def waiting_card(self, *, sector=False):
+        timings = Measurements()
+        timings.reset()
+        state = ParserState(self.enterContext(event_store(":memory:")), timings, "yandex_live")
+        hit = VectorAccident("id", 128, 128, None)
+        point = asdict(tile_point(self.key, hit))
+        earlier = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+        state.register(dict(
+            trfev=hit.identifier, source="yandex_live", origin="live", observation_valid=True,
+            confirmed=True, confirmed_at=earlier, observed_at=earlier, data_freshness="confirmed",
+            overview_point=point, road_event_generation=earlier, area_id="overview:city",
+            map_observation={"detail_only": True, "needs_overview_location": True, "sector": "west"}
+                            if sector else {},
+            location=dict(method="map_overview_projection", coordinates=point, accuracy_m=800),
+            card=dict(title="ДТП", shown_time="2 минуты назад", description="Левый ряд"),
+        ))
+        self.alerts.state = state
+        self.alerts.source.name = "yandex_live"
+        self.alerts.source.road_event_generation = None
+        self.alerts.pending = state.active_event
+        self.alerts.accept = lambda e: e["location"]["accuracy_m"] <= 70
+        self.alerts.on_refined = Mock()
+        self.alerts.processor = Processor(Mock(), state, Mock(), on_confirmed=self.alerts.on_refined,
+                                          fast_overview_preview=self.alerts.accept)
+        return state, hit
+
+    def test_fresh_vector_refines_a_waiting_city_card_once_without_resetting_card_time(self):
+        state, hit = self.waiting_card()
+        prior = state.active_event(hit.identifier)
+        self.observe_vectors(hit)
+        refined = state.active_event(hit.identifier)
+        self.assertEqual(refined["location"]["accuracy_m"], 68)
+        self.assertEqual(refined["location"]["coordinates"], refined["vector_signal"]["point"])
+        self.assertEqual(refined["card"]["shown_time"], prior["card"]["shown_time"])
+        self.assertEqual(refined["card_time_read_at"], prior["card_time_read_at"])
+        self.assertEqual(refined["confirmed_at"], prior["confirmed_at"])
+        self.assertEqual(verified_overview_location(refined)["accuracy_m"], 68)
+        self.observe_vectors(hit)
+        self.alerts.on_refined.assert_called_once_with(refined)
+        self.alerts.detail_jobs.note_sector_confirmation.assert_called_once_with(hit.identifier)
+
+    def test_refined_sector_card_already_published_by_processor_is_not_replayed(self):
+        state, hit = self.waiting_card(sector=True)
+        self.observe_vectors(hit)
+        self.assertEqual(state.active_event("id")["location"]["accuracy_m"], 68)
+        self.alerts.on_refined.assert_called_once()
+        self.alerts.detail_jobs.note_sector_confirmation.assert_called_once_with(hit.identifier)
+
+    def test_no_revival_from_old_vector_removed_or_non_pending_id(self):
+        state, hit = self.waiting_card()
+        self.alerts.source.road_event_generation = datetime.now(timezone.utc) + timedelta(seconds=1)
+        self.observe_vectors(hit)
+        self.alerts.source.road_event_generation = None
+        self.alerts.pending = lambda _: None
+        self.observe_vectors(hit)
+        self.alerts.pending = state.active_event
+        self.observe_vectors(VectorAccident("id", 190, 128, None))
+        self.assertEqual(state.active_event("id")["location"]["accuracy_m"], 800)
+        with state.database:
+            state.database.execute("UPDATE parser_events SET status='REMOVED' WHERE trfev='id'")
+        self.observe_vectors(hit)
+        self.assertIsNone(state.active_event("id"))
+        self.alerts.on_refined.assert_not_called()
 
     def test_verified_startup_city_keeps_current_signal_through_queue_handoff(self):
         self.alerts.source.controller.adapter.grid_projection_verified = True

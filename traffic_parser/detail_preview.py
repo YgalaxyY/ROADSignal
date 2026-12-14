@@ -38,6 +38,10 @@ FAILED_TILE_GRACE_SECONDS = 8
 ANCHOR_EDGE_CSS = 28
 ANCHOR_MATCH_CSS = 22
 LOCAL_TILE_RADIUS_M = 65
+# Tighten the boundary check only when the selected card anchor agrees
+# with the unique, same-ID point from the same z16/17 layer.
+DETAIL_ANCHOR_AGREEMENT_M = 10
+DETAIL_VECTOR_MARGIN_M = 30
 KRASNODAR_TIME = timezone(timedelta(hours=3))
 RELATIVE_CARD_DAY = re.compile(r"\b(?:сегодня|вчера|today|yesterday|bugün|dün)\b", re.I)
 RELATIVE_CARD_AGE = re.compile(r"\b(?:назад|ago|önce)\b", re.I)
@@ -600,8 +604,8 @@ class DetailPreviewStepper(BackgroundMapPage):
                 (point.latitude, point.longitude), (original.coordinates.latitude, original.coordinates.longitude)
         ) > max(DETAIL_PROJECTION_MARGIN_M, original.accuracy_m or 0)):
             return None
-        location = Location(geometry["card"]["address"], point, "map_detail_vector",
-                            "approximate", DETAIL_PROJECTION_MARGIN_M)
+        margin = DETAIL_VECTOR_MARGIN_M if offset <= DETAIL_ANCHOR_AGREEMENT_M else DETAIL_PROJECTION_MARGIN_M
+        location = Location(geometry["card"]["address"], point, "map_detail_vector", "approximate", margin)
         return key, request, location, offset
 
     def _publish_location(self, location, on_location):

@@ -356,8 +356,18 @@ def run(source, detector, cycle_config, state_path, output_directory=None, outpu
                     return (coverage_ready() and (stop_event is None or not stop_event.is_set())
                             and (first_delivery_ready is None or first_delivery_ready()))
 
+                def pending_boundary(identifier):
+                    if (first_delivery_pending is None or sector_needs_location is None
+                            or first_delivery_pending(identifier) is not True):
+                        return None
+                    active = state.active_event(identifier)
+                    if active is not None and sector_needs_location(active):
+                        return active
+                    return None
+
                 source.tile_detection.enable_vectors(VectorAlerts(
-                    source, state, processor, vector_ready, fast_overview_preview, detail_jobs))
+                    source, state, processor, vector_ready, fast_overview_preview, detail_jobs,
+                    pending=pending_boundary, on_refined=publish_confirmed))
                 source.layer_clock = source.tile_detection.vectors.clock
                 LOG.info("vector_monitor_enabled views=%s", ",".join(source.tile_detection.views))
 

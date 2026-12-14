@@ -329,7 +329,7 @@ class SectorRefinement:
                          identifier, location.method, location.accuracy_m, bool(accepted))
                 last_view = self.stepper.target.camera.zoom >= 17 or job.attempts >= job.attempt_limit
                 if not accepted and last_view and location.method == "map_detail_vector":
-                    # The 100 m circle may straddle the border. The stepper
+                    # The vector's uncertainty may straddle the border. The stepper
                     # can still check for a centered icon on the same page.
                     return False
                 if accepted or last_view:

@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -15,7 +16,12 @@ from telegram.error import NetworkError, RetryAfter
 
 from experiments.traffic_canvas.coverage import Bounds
 from experiments.traffic_canvas.state import event_store
+from traffic_parser.city_boundary import CityBoundary
+from traffic_parser.geo import vector_margin_m
 from traffic_parser.history import ParserState
+from traffic_parser.road_event_tiles import RoadEventTile
+from traffic_parser.road_event_vector import VectorAccident
+from traffic_parser.vector_alerts import tile_point
 
 from .delivery import Delivery
 from .health import MonitorHealth
@@ -65,6 +71,55 @@ class FirstTextTests(unittest.IsolatedAsyncioTestCase):
             ParserState(db, None, "yandex_live")
             db.execute("INSERT INTO parser_events (trfev, payload) VALUES (?, ?)", (identifier, json.dumps(event)))
         self.assertTrue(self.store.enqueue("live:" + identifier, event, initial_text=True))
+
+    async def test_verified_vector_promotes_pending_boundary_text_only_once(self):
+        tile = RoadEventTile(2491, 1474, 12)
+        hit = VectorAccident("near", 128, 128, None)
+        coords = asdict(tile_point(tile, hit))
+        lat, lon = coords["latitude"], coords["longitude"]
+        bounds = Bounds(lon - .05, lat - .05, lon + .05, lat + .05)
+        self.delivery.live_bounds = bounds
+
+        def boundary(west):
+            ring = ((west, bounds.south), (bounds.east, bounds.south), (bounds.east, bounds.north),
+                    (west, bounds.north), (west, bounds.south))
+            return CityBoundary(((ring,),), bounds)
+
+        self.delivery.live_boundary = boundary(lon - .002)
+        old = dict(trfev="near", source="yandex_live", origin="live", data_freshness="confirmed",
+                   event_url=f"https://yandex.com/maps/35/krasnodar/traffic/?ll={lon},{lat}&trfev=near",
+                   observation_valid=True, confirmed=True, overview_point=coords, card={},
+                   location=dict(method="map_overview_projection", coordinates=coords, accuracy_m=800))
+        key = "live:near"
+        self.assertTrue(self.store.enqueue(key, old))
+        self.assertEqual(self.delivery.early_rejection_reason(key, old), "live_boundary_uncertain")
+        proof = dict(trfev="near", tile_x=tile.x, tile_y=tile.y, x=hit.x, y=hit.y)
+        update = dict(old, location=dict(old["location"], accuracy_m=vector_margin_m(tile.z, lat)),
+                      map_observation=dict(vector=True, zoom=tile.z, vector_point=proof))
+        self.assertIsNone(self.delivery.early_rejection_reason(key, update))
+        proof["trfev"] = "other"
+        self.assertEqual(self.delivery.early_rejection_reason(key, update), "live_boundary_uncertain")
+        proof["trfev"] = "near"
+        self.delivery.live_boundary = boundary(lon + .002)
+        self.assertEqual(self.delivery.early_rejection_reason(key, update), "outside_live_boundary")
+        self.delivery.live_boundary = boundary(lon - .0001)
+        self.assertEqual(self.delivery.early_rejection_reason(key, update), "live_boundary_uncertain")
+        self.delivery.live_boundary = boundary(lon - .002)
+        with event_store(self.store.live_parser_path) as db, db:
+            ParserState(db, None, "yandex_live")
+            db.execute("INSERT INTO parser_events (trfev, payload) VALUES (?, ?)", ("near", json.dumps(update)))
+        self.assertTrue(self.store.enqueue(key, update, initial_text=True))
+        self.assertFalse(self.store.enqueue(key, update, initial_text=True))
+        chats = []
+
+        async def send_message(chat_id, **kwargs):
+            chats.append(chat_id)
+            return SimpleNamespace(message_id=7)
+
+        bot = SimpleNamespace(send_message=send_message)
+        self.assertEqual(await self.delivery.send(bot, early=True), (3, 0))
+        self.assertEqual(await self.delivery.send(bot, early=True), (0, 0))
+        self.assertEqual(sorted(chats), [1, 2, 3])
 
     async def test_slow_chat_cannot_block_peers_or_duplicate_initial_text(self):
         self.add_event("first")

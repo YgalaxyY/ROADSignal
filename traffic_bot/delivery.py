@@ -65,7 +65,8 @@ def alert_overview_location(event: dict) -> dict | None:
         return None
     observation = event.get("map_observation") or {}
     box = observation.get("capture_box_css") or {}
-    if observation.get("zoom") == 11 and (box.get("width"), box.get("height")) == (860, 720):
+    if (observation.get("vector") is not True and observation.get("zoom") == 11
+            and (box.get("width"), box.get("height")) == (860, 720)):
         location["accuracy_m"] = Z11_OVERVIEW_MARGIN_M
     return location
 
@@ -307,9 +308,17 @@ class Delivery:
         accuracy = location.get("accuracy_m")
         if accuracy is not None and (type(accuracy) not in (int, float) or not 0 <= accuracy < math.inf):
             return "uncertain"
+        vector = (event.get("map_observation") or {}).get("vector") is True
+        if vector and location.get("method") == "map_overview_projection":
+            # Recheck the link between the typed tile, ID and coordinates on
+            # persisted deliveries too. A fallback screenshot has a wider margin.
+            overview = alert_overview_location(event)
+            if overview is None or point != overview["coordinates"]:
+                return "uncertain"
+            accuracy = max(accuracy or 0, overview["accuracy_m"])
         margin = max(CITY_BOUNDARY_MARGIN_M, accuracy or 0)
         position = self.live_boundary.classify(point, margin_m=margin)
-        if position != "uncertain" or self.recipient_id is None:
+        if position != "uncertain" or self.recipient_id is None or vector or location.get("method") == "map_detail_vector":
             return position
         # A verified pin inside the polygon can warn the owner even when its
         # error circle crosses a ring. Exterior pins, holes and the line itself
