@@ -12,10 +12,9 @@ _HINT_PREFIXES = (
     "Ориентир по общему плану — ", "Ориентир на карте — ",
     "Улицы рядом с примерной точкой — ", "Ориентир — ",
 )
-_COORDINATES = re.compile(r"[+-]?\d{1,3}\.\d+[,;\s]+[+-]?\d{1,3}\.\d+")
 
 
-def _place_line(event: dict, has_map: bool) -> str:
+def _place_line(event: dict) -> str:
     # Keep the original label and precision in the store's edit key. Only the
     # public presentation drops the radius and abbreviates the landmark.
     place = " ".join(event_place(event).split())
@@ -29,8 +28,8 @@ def _place_line(event: dict, has_map: bool) -> str:
     place = re.sub(r" \(радиус около \d+ м\)$", "", place)
     for prefix in _HINT_PREFIXES:
         place = place.removeprefix(prefix)
-    if not place or _COORDINATES.search(place):
-        return "📍 Место указано на карте" if has_map else ""
+    if not place:
+        return ""
     if approximate:
         # A nearby OSM junction is a pair of landmarks, not a verified crash site.
         place = place.removeprefix("У перекрёстка ").removeprefix("перекрёсток ")
@@ -38,12 +37,12 @@ def _place_line(event: dict, has_map: bool) -> str:
     return f"📍 <b>{field(place, 160)}</b>"
 
 
-def live_notification(event: dict, *, has_map: bool, description_limit: int) -> str:
+def live_notification(event: dict, *, description_limit: int) -> str:
     removed = (event.get("event_status") or event.get("status")) == "REMOVED"
     title = f"✅ ДТП снято с карты · {CITY_NAME}" if removed else f"🚨 ДТП · {CITY_NAME}"
     sections = [f"<b>{title}</b>"]
     details = []
-    if place := _place_line(event, has_map):
+    if place := _place_line(event):
         details.append(place)
     if event.get("estimated_near_boundary"):
         details.append(f"Место у границы {CITY_NAME}а указано приблизительно.")

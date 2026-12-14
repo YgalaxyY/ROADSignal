@@ -102,9 +102,10 @@ def is_publication_alert(event_key: str, event: dict) -> bool:
 
 
 class TelegramStore:
-    def __init__(self, path: Path, *, roads: OsmRoads | None = None):
+    def __init__(self, path: Path, *, roads: OsmRoads | None = None, route_refs: OsmRoads | None = None):
         self.path = path
         self.roads = roads
+        self.route_refs = route_refs
         with self.connection() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS telegram_recipients (
@@ -459,7 +460,7 @@ class TelegramStore:
 
     def _with_place_hint(self, event):
         event.pop("place_hint", None)
-        if self.roads is not None and (place := local_place_hint(event, self.roads)):
+        if self.roads is not None and (place := local_place_hint(event, self.roads, self.route_refs)):
             event["place_hint"] = place
         return event
 

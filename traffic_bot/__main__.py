@@ -19,7 +19,7 @@ from experiments.traffic_canvas.core import CycleConfig
 from experiments.traffic_canvas.coverage import Bounds
 from experiments.traffic_canvas.probe import decode_image
 from traffic_parser.city_boundary import CityBoundary
-from traffic_parser.city import CITY_NAME
+from traffic_parser.city import CITY_NAME, CITY_SLUG
 from traffic_parser.live_profile import LiveProfile
 from traffic_parser.osm_roads import OsmRoads
 from traffic_parser.sector_plan import SECTOR_MODES, sector_profiles
@@ -210,6 +210,7 @@ def main():
     live_args = None
     live_boundary = None
     roads = None
+    route_refs = None
     sector_profile = None
     managed_live = args.managed_stop_file is not None
     if args.live_profile:
@@ -236,6 +237,9 @@ def main():
                 raise ValueError("Для полных LIVE-уведомлений нужен профиль со снимками вне разового пилота.")
             if profile.osm_roads is not None:
                 roads = OsmRoads.load(profile.osm_roads)
+                refs_path = Path("assets") / CITY_SLUG / "road-refs.json"
+                if refs_path.is_file():
+                    route_refs = OsmRoads.load(refs_path)
             if args.single_event_pilot and (profile.grid is not None or profile.refresh != "in_place"):
                 raise ValueError("Для --single-event-pilot задайте один вид без сетки с refresh = 'in_place'.")
             if args.single_event_pilot:
@@ -302,7 +306,7 @@ def main():
             if not args.identify:
                 db_path.parent.mkdir(parents=True, exist_ok=True)
                 create_publication_owner = publications is not None and not db_path.exists()
-                store = TelegramStore(db_path, roads=roads)
+                store = TelegramStore(db_path, roads=roads, route_refs=route_refs)
                 if create_publication_owner or first_city_start:
                     store.add(admin_id, only_new=True)
                 if managed_live and db_path.resolve() == DATABASE.resolve():

@@ -1,14 +1,18 @@
 """Offline contract of the first Telegram text and edits of the same LIVE alert."""
 
+import json
 import unittest
+from pathlib import Path
 from unittest.mock import Mock
 
 from traffic_parser.city import CITY_CENTER, CITY_NAME, CITY_SLUG
+from traffic_parser.geo import vector_margin_m
 from traffic_parser.live_profile import CITY_MAP_PATH
+from traffic_parser.osm_roads import OsmRoads
 
 from .delivery import live_event_url, notification, photo_caption
 from .map_pause import recovery_prompt
-from .ui import local_place_hint, recipient_view
+from .ui import local_place_hint, message_place_key, recipient_view
 
 
 class AlertTests(unittest.TestCase):
@@ -48,6 +52,55 @@ class AlertTests(unittest.TestCase):
         self.assertIn("trfev=test-alert", keyboard.inline_keyboard[0][0].url)
         self.assertEqual(notification(dict(self.event, current_delivery=True)), (text, keyboard))
 
+    def test_sector_frame_keeps_vector_landmark_for_photo_and_removal(self):
+        roads = Mock()
+        roads.place_near.return_value = "Трамвайная улица"
+        pin = self.event["location"]["coordinates"]
+        self.event["location"].update(method="map_overview_projection", accuracy_m=vector_margin_m(13, pin["latitude"]))
+        self.event.update(origin="live", observation_valid=True, confirmed=True, data_freshness="confirmed",
+                          overview_point=pin, vector_signal={"point": pin, "zoom": 13})
+        self.event["place_hint"] = local_place_hint(self.event, roads)
+        original = message_place_key(self.event)
+        self.assertIn("Ориентир · <b>Трамвайная улица</b>", notification(self.event)[0])
+        frame = dict(pin, latitude=pin["latitude"] + .0007)
+        self.event.update(overview_point=frame, map_observation={"sector": "east", "detail_only": True})
+        for status in ("ACTIVE", "REMOVED"):
+            self.event.update(event_status=status, place_hint=local_place_hint(self.event, roads))
+            self.assertEqual(message_place_key(self.event), original)
+            self.assertEqual(roads.place_near.call_args.args[0].latitude, pin["latitude"])
+            self.assertIn("Ориентир · <b>Трамвайная улица</b>", photo_caption(self.event)[0])
+        for invalid in ({"observation_valid": False}, {"confirmed": False},
+                        {"vector_signal": {"point": frame, "zoom": 13}}, {"vector_signal": None},
+                        {"vector_signal": {"point": pin, "zoom": 12}}):
+            self.assertIsNone(local_place_hint({**self.event, **invalid}, roads))
+
+    def test_coordinates_do_not_hide_an_address_or_landmark(self):
+        roads = Mock()
+        roads.place_near.return_value = "Трамвайная улица"
+        self.event["card"]["address"] = "45.030000, 39.030000"
+        self.event["place_hint"] = local_place_hint(self.event, roads)
+        self.assertIn("Ориентир · <b>Трамвайная улица</b>", notification(self.event)[0])
+        self.event["location"]["address"] = "Стахановская улица"
+        self.assertIn("Ориентир · <b>Стахановская улица</b>", photo_caption(self.event)[0])
+        self.event["card"]["address"] = "улица Калинина (45.030000, 39.030000)"
+        text, _ = notification(self.event)
+        self.assertIn("📍 <b>улица Калинина</b>", text)
+        self.assertNotIn("45.03", text)
+
+    def test_route_number_is_only_a_fallback_with_a_source(self):
+        refs = OsmRoads.load(Path("assets/krasnodar/road-refs.json"))
+        roads = Mock()
+        roads.place_near.return_value = None
+        self.event["location"]["coordinates"] = {"latitude": 45.056703, "longitude": 38.875122}
+        self.event["place_hint"] = local_place_hint(self.event, roads, refs)
+        self.assertIn("Ориентир · <b>дорога А-289 (по OpenStreetMap)</b>", notification(self.event)[0])
+        roads.place_near.return_value = "улица Калинина"
+        self.assertIn("улица Калинина", local_place_hint(self.event, roads, refs))
+        roads.place_near.return_value = None
+        ambiguous = Mock()
+        ambiguous.place_near.return_value = "А-289, 03К-580"
+        self.assertIsNone(local_place_hint(self.event, roads, ambiguous))
+
     def test_photo_after_refinement_and_removal_preserves_observed_period(self):
         self.event["location"]["address"] = "У перекрёстка «А» и «Б» (© OpenStreetMap contributors)"
         text, keyboard = notification(self.event)
@@ -76,8 +129,11 @@ class AlertTests(unittest.TestCase):
 
     def test_missing_address_uses_only_available_button_and_boundary_warning(self):
         self.event.update(card={"address": "45.030000, 39.030000"}, estimated_near_boundary=True)
-        text, _ = notification(self.event)
-        self.assertIn("📍 Место указано на карте", text)
+        text, keyboard = notification(self.event)
+        self.assertIsNotNone(keyboard)
+        self.assertNotIn("📍", text)
+        self.assertNotIn("Место указано на карте", text)
+        self.assertIsNone(json.loads(message_place_key(self.event))[0])
         self.assertIn(f"у границы {CITY_NAME}а указано приблизительно", text)
         self.assertNotIn("45.03", text)
         self.assertNotIn("🚗", text)

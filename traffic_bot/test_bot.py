@@ -959,7 +959,7 @@ dpr = 1
         button = message["reply_markup"]["inline_keyboard"][0][0]
         self.assertEqual(parse_qs(urlsplit(button["url"]).query)["trfev"], ["fixture-trfev"])
         self.assertNotIn("45.035470", message["text"])
-        self.assertIn("Место указано на карте", message["text"])
+        self.assertNotIn("📍", message["text"])
         persisted, = self.store.incidents(0, 1)
         self.assertIsNone(persisted["location"])
         self.assertEqual(persisted["verified_window_bounds"], {
@@ -1161,7 +1161,7 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(markup.inline_keyboard[0][0].url, event["event_url"])
 
         text, link_markup = notification({**event, "card": {"shown_time": "2026-12-02T14:41:00Z"}})
-        self.assertIn("📍 Место указано на карте", text)
+        self.assertNotIn("📍", text)
         self.assertEqual(link_markup.inline_keyboard[0][0].url, event["event_url"])
         self.assertNotIn("Время в карточке", text)
         self.assertNotIn("45.04", text)

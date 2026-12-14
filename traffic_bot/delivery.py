@@ -123,7 +123,7 @@ def notification(event: dict, *, description_limit: int = 1200) -> tuple[str, In
     markup = InlineKeyboardMarkup([[InlineKeyboardButton("Открыть в Яндекс Картах", url=url)]]) if url else None
 
     if source == "yandex_live":
-        return live_notification(event, has_map=bool(markup), description_limit=description_limit), markup
+        return live_notification(event, description_limit=description_limit), markup
     sections = ["<b>🧪 Проверка доставки</b>"]
     if place := field(event_place(event), 340):
         sections.append(f"📍 <b>{place}</b>")

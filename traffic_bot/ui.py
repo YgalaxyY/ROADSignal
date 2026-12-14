@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 from datetime import datetime, timedelta, timezone
 from html import escape
 
@@ -9,12 +10,16 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from experiments.traffic_canvas.probe import Coordinates
 from traffic_parser.city import CITY_NAME
-from traffic_parser.geo import verified_overview_location
+from traffic_parser.geo import OVERVIEW_CITY_MARGIN_M, vector_margin_m, verified_overview_location
 from traffic_parser.osm_roads import OsmRoads
 
 
 KRASNODAR_TIME = timezone(timedelta(hours=3), "МСК")
 PAGE_SIZE = 5
+_COORDINATES = re.compile(
+    r"(?:координаты\s*:\s*)?\(?\s*[+-]?\d{1,3}\.\d+[,;\s]+[+-]?\d{1,3}\.\d+\s*\)?",
+    re.IGNORECASE,
+)
 OSM_DATA_CREDIT = 'Улицы и граница города · <a href="https://www.openstreetmap.org/copyright">© OpenStreetMap</a>'
 SUBSCRIPTION = {
     "active": "🟢 Подписка активна",
@@ -54,15 +59,22 @@ def event_coordinates(event: dict, *, prefer_card=False) -> dict | None:
     return _coordinates(location.get("coordinates") or card.get("coordinates"))
 
 
+def _live_address(value) -> str:
+    address = short_text(value, 300)
+    if _COORDINATES.search(address):
+        return _COORDINATES.sub(" ", address).strip(" \t\n,;·—-")
+    return address
+
+
 def event_place(event: dict) -> str:
     card = event.get("card") or {}
     location = event.get("location") or {}
     if event.get("source") == "yandex_live":
-        if address := short_text(card.get("address"), 300):
+        if address := _live_address(card.get("address")):
             return address
-        if address := short_text(location.get("address"), 300):
+        if address := _live_address(location.get("address")):
             return address + (" (приблизительно)" if location.get("accuracy") == "approximate" else "")
-        return short_text(event.get("place_hint"), 300)
+        return _live_address(event.get("place_hint"))
     address = short_text(location.get("address"), 300) or short_text(card.get("address"), 300)
     place = address
     if not address and (point := event_coordinates(event)):
@@ -74,12 +86,24 @@ def event_place(event: dict) -> str:
     return place
 
 
-def local_place_hint(event: dict, roads: OsmRoads) -> str | None:
+def _matches_vector_pin(event: dict, point: dict, accuracy_m) -> bool:
+    # History retains the better location when a later screenshot replaces
+    # overview_point. Only label the same vector pin as the map button.
+    signal = event.get("vector_signal")
+    if (not isinstance(signal, dict) or signal.get("point") != point
+            or not event.get("trfev") or event.get("origin") != "live"
+            or event.get("confirmed") is not True or event.get("data_freshness") != "confirmed"):
+        return False
+    margin = vector_margin_m(signal.get("zoom"), point["latitude"])
+    return margin < OVERVIEW_CITY_MARGIN_M and accuracy_m == margin
+
+
+def local_place_hint(event: dict, roads: OsmRoads, route_refs: OsmRoads | None = None) -> str | None:
     """Describe a landmark beside the projected pin without assigning the crash to that road."""
     location = event.get("location") or {}
     card = event.get("card") or {}
-    if (event.get("source") != "yandex_live" or short_text(card.get("address"), 300)
-            or short_text(location.get("address"), 300)):
+    if (event.get("source") != "yandex_live" or _live_address(card.get("address"))
+            or _live_address(location.get("address"))):
         return None
     card_point = _coordinates(card.get("coordinates"))
     point = card_point or _coordinates(location.get("coordinates"))
@@ -87,10 +111,13 @@ def local_place_hint(event: dict, roads: OsmRoads) -> str | None:
     coarse = card_point is None and (point is None or location.get("method") == "map_overview_projection")
     if coarse:
         overview = verified_overview_location(event)
-        if overview is None or (point is not None and point != overview["coordinates"]):
+        if overview is None:
             return None
-        point = overview["coordinates"]
-        accuracy_m = overview["accuracy_m"]
+        if point is None or not _matches_vector_pin(event, point, accuracy_m):
+            if point is not None and point != overview["coordinates"]:
+                return None
+            point = overview["coordinates"]
+            accuracy_m = overview["accuracy_m"]
     if abs(point["latitude"]) == 90:
         return None
     # Match the map landmark at the location of the pin; its uncertainty belongs
@@ -105,6 +132,13 @@ def local_place_hint(event: dict, roads: OsmRoads) -> str | None:
         label = f"{prefix} — {place}"
     elif nearby := roads.place_near(pin, 100, list_landmarks=True):
         label = f"Улицы рядом с примерной точкой — {nearby}"
+    elif route_refs is not None:
+        # A route number can differ between map providers. Keep its source
+        # visible and do not choose between competing numbers at junctions.
+        route = route_refs.place_near(pin, 25, list_landmarks=True)
+        if not route or "," in route:
+            return None
+        label = f"Ориентир — дорога {route} (по OpenStreetMap)"
     else:
         return None
     if type(accuracy_m) in (float, int) and math.isfinite(accuracy_m) and accuracy_m > 0:
@@ -121,7 +155,9 @@ def message_place_key(event: dict) -> str | None:
     if not place and point is None:
         return None
     coordinates = [round(point["latitude"], 6), round(point["longitude"], 6)] if point else None
-    return json.dumps([place, coordinates], ensure_ascii=False, separators=(",", ":"))
+    # Null means the line is omitted. The old empty string represented a
+    # generic map label, so active messages get a single in-place edit.
+    return json.dumps([place or None, coordinates], ensure_ascii=False, separators=(",", ":"))
 
 
 def field(value, limit):

@@ -45,7 +45,7 @@ def _named_road(element: object) -> _Road | None:
     tags, geometry = element.get("tags"), element.get("geometry")
     if not isinstance(tags, dict) or not isinstance(geometry, list):
         return None
-    highway, name = tags.get("highway"), tags.get("name")
+    highway, name = tags.get("highway"), tags.get("name") or tags.get("ref")
     if not isinstance(highway, str) or highway.removesuffix("_link") not in MOTOR_ROADS:
         return None
     if not isinstance(name, str) or not (name := " ".join(name.split())):
