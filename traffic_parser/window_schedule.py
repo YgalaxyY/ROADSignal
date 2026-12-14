@@ -11,10 +11,6 @@ from .yandex import ROAD_EVENT_MAX_AGE
 
 
 LOG = logging.getLogger(__name__)
-# Spread only optional reloads of healthy pages across one generation.
-# Existing vector reads, cards, missing windows and photos keep their turns.
-RELOAD_SPACING_SECONDS = 10
-MAX_RELOAD_DEFERRAL_SECONDS = 60
 MAX_PASSIVE_DELAY_SECONDS = 30
 
 
@@ -24,7 +20,6 @@ class WindowSchedule:
         self.group = group
         self.stop_event = stop_event
         self.adapter = source.controller.adapter
-        self.next_routine_reload = 0.0
         self.readers = {name: SectorCardReader(source) for name in group.views}
         self.adapter.independent_views = True
         LOG.info("window_schedule independent=%s per_view_interval_ms=%d",
@@ -80,28 +75,27 @@ class WindowSchedule:
                 recovered = True
             if reader.busy or (watch.navigated_at is not None and self.source.tile_priority_pending(name)):
                 busy.add(name)
-            elif (watch.navigated_at is not None and watch.refresh_requested_at is not None
-                  and now < self.next_routine_reload
-                  and now - watch.refresh_requested_at < MAX_RELOAD_DEFERRAL_SECONDS
-                  and watch.unavailable_since is None
-                  and not (self.group.boundary_view is watch and now < self.group.boundary_until)):
-                busy.add(name)
+        # Only district document loads share a deadline. Capture, first
+        # card reads and incoming vectors run even during startup/recovery.
         view = self.group._target(now, exclude=busy)
         if view is not None:
             before = self.adapter.last_window_action(view.slot)
             due = view.navigation_wait_since(now)
             refreshing = view.navigated_at is not None
-            if view.background.page is None:
-                # Do not transfer a prior page's checked icons to its replacement.
-                self.readers[view.name].reset()
+            previous_page = view.background.page
             view.tick(allow_action=True, allow_frame=False, refresh_only=refreshing,
                       stop_event=self.stop_event)
+            if previous_page is not view.background.page:
+                # Do not transfer a prior page's checked icons to its replacement.
+                self.readers[view.name].reset()
             after = self.adapter.last_window_action(view.slot)
             if before != after:
-                if refreshing:
-                    self.next_routine_reload = after + RELOAD_SPACING_SECONDS
                 self.group._navigation_used(after, view)
                 LOG.info("sector_window_action view=%s waited_s=%.2f", view.name, now - due if due else 0)
+            else:
+                # A page with an invalid DOM cannot take every tick while
+                # another district is waiting. No navigation was consumed.
+                self.group.last_turn[view.name] = now
         self._capture(idle=False)
 
     def capture_idle(self, deadline):

@@ -1,13 +1,16 @@
 """Run the Windows city monitor continuously and supervise local process faults."""
 
 import argparse
+import json
 import logging
+import math
 import os
 import sqlite3
 import subprocess
 import sys
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime
 from hashlib import sha256
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -30,6 +33,9 @@ START_DELAY = 5
 MAX_DELAY = 120
 STABLE_RUN_SECONDS = 600
 FINAL_EXIT_CODES = (ManagedLiveExit.STOPPED, 2, ManagedLiveExit.RESTRICTED, ManagedLiveExit.IN_USE, 130, 0xC000013A)
+# Internal outcome, distinct from all process exit codes. A replacement must
+# see the durable pause both in the supervisor and in the child before startup.
+RETRY_PAUSED_WORKER = "retry_paused_worker"
 
 
 @dataclass(frozen=True)
@@ -54,14 +60,51 @@ CITY = Supervisor(DATABASE, STOP_FILE, INSTANCE)
 
 
 def saved_restriction(database=DATABASE):
-    if not database.is_file():
-        return False
-    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        columns = {field[1] for field in db.execute("PRAGMA table_info(telegram_settings)")}
-        if "live_restriction" not in columns:
+    """Return None on unknown state. Only an explicit SQL NULL means no pause."""
+    try:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=.25)) as db:
+            row = db.execute("SELECT live_restriction FROM telegram_settings WHERE slot = 1").fetchone()
+        if row is None:
+            return None
+        if row[0] is None:
             return False
-        row = db.execute("SELECT live_restriction FROM telegram_settings WHERE slot = 1").fetchone()
-        return row is not None and row[0] is not None
+        record = json.loads(row[0])
+        if not isinstance(record, dict) or not isinstance(record.get("reason"), str) or not record["reason"].strip():
+            return None
+        observed = datetime.fromisoformat(record["observed_at"])
+        deadline = record.get("retry_not_before", 0)
+        if observed.utcoffset() is None or type(deadline) not in (int, float) or not math.isfinite(deadline):
+            return None
+        return True
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, OverflowError) as error:
+        if isinstance(error, sqlite3.OperationalError) and (
+                getattr(error, "sqlite_errorcode", 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                or str(error) in ("database is locked", "database table is locked", "database is busy")):
+            raise
+        LOG.error("supervisor_pause_read_failed error=%s", type(error).__name__)
+        return None
+
+
+def _read_pause(supervisor, *, initial_start=False):
+    if initial_start:
+        # Leave first-time setup and owner validation to the ordinary CLI.
+        # File loss during recovery is never equivalent to that initial launch.
+        try:
+            supervisor.database.stat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+    waiting = False
+    while not supervisor.stop_file.exists():
+        try:
+            return saved_restriction(supervisor.database)
+        except sqlite3.OperationalError:
+            if not waiting:
+                LOG.warning("База занята. Ожидаю локальной проверки паузы перед запуском.")
+                waiting = True
+            sleep(1)
+    return None
 
 
 def worker_command(*, owner_only=False, overview_zoom=11, north_sector=False, sectors=None, stop_file=STOP_FILE):
@@ -85,11 +128,11 @@ def stop_monitor(stop_file):
     LOG.info("Запрошена штатная остановка LIVE · %s", stop_file.name)
 
 
-def run_worker(command, stop_file=STOP_FILE):
+def run_worker(command, stop_file=STOP_FILE, *, require_pause=False):
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     manual = forced = False
     deadline = None
-    with worker_watchdog() as (watchdog, env), subprocess.Popen(
+    with worker_watchdog(require_pause=require_pause) as (watchdog, env), subprocess.Popen(
             command, creationflags=flags, start_new_session=os.name != "nt", env=env) as worker:
         LOG.info("watchdog_started pid=%d stop=%s", worker.pid, stop_file.name)
         while True:
@@ -99,13 +142,9 @@ def run_worker(command, stop_file=STOP_FILE):
                 except subprocess.TimeoutExpired:
                     now = monotonic()
                     manual = manual or stop_file.exists()
-                    if not manual:
-                        if not watchdog.restart_requested:
-                            # A confirmed resume invalidates the old stall deadline.
-                            deadline = None
-                        if watchdog.paused:
-                            # The bot can remain up indefinitely with the map suspended.
-                            continue
+                    if not manual and not watchdog.restart_requested:
+                        # A pause or confirmed resume invalidates the old stall deadline.
+                        deadline = None
                     if deadline is None and (manual or watchdog.stalled(now)):
                         deadline = now + GRACE_SECONDS
                     if deadline is not None and now >= deadline and (manual or watchdog.restart_requested):
@@ -115,8 +154,13 @@ def run_worker(command, stop_file=STOP_FILE):
                     continue
                 if manual or stop_file.exists():
                     return ManagedLiveExit.STOPPED
-                if watchdog.paused:
-                    return ManagedLiveExit.RESTRICTED
+                if watchdog.paused and (result not in FINAL_EXIT_CODES or (
+                        result == ManagedLiveExit.RESTRICTED and watchdog.restart_requested)):
+                    # The cooperative watcher preserves RESTRICTED on a paused
+                    # heartbeat timeout. Explicit terminal errors still win.
+                    return RETRY_PAUSED_WORKER
+                if result in FINAL_EXIT_CODES:
+                    return result
                 return ManagedLiveExit.RETRY if forced else result
             except KeyboardInterrupt:
                 manual = True
@@ -127,21 +171,47 @@ def supervise(resume_live, *, owner_only=False, overview_zoom=11, north_sector=F
     stop_file = supervisor.stop_file
     stop_file.unlink(missing_ok=True)
     delay = START_DELAY
+    require_pause = False
+    initial_start = not resume_live
     command = worker_command(owner_only=owner_only, overview_zoom=overview_zoom, north_sector=north_sector,
                              sectors=sectors, stop_file=stop_file)
     while not stop_file.exists():
-        if not resume_live and saved_restriction(supervisor.database):
+        paused = _read_pause(supervisor, initial_start=initial_start)
+        initial_start = False
+        if stop_file.exists():
+            return ManagedLiveExit.STOPPED
+        if paused is None:
+            LOG.error("Состояние паузы неизвестно. Запуск LIVE отменён.")
+            return 2
+        if require_pause and not paused:
+            LOG.error("Запись паузы отсутствует. Автоматический запуск LIVE отменён.")
+            return ManagedLiveExit.RESTRICTED
+        if not resume_live and paused:
             LOG.info("Запуск Telegram при сохранённой паузе источника LIVE")
         arguments = [*command, "--resume-live"] if resume_live else command
+        require_pause = paused and not resume_live
         resume_live = False
+        if stop_file.exists():
+            return ManagedLiveExit.STOPPED
         started = monotonic()
-        result = run_worker(arguments, stop_file)
-        if result in FINAL_EXIT_CODES or stop_file.exists():
+        result = run_worker(arguments, stop_file, require_pause=require_pause)
+        if stop_file.exists():
+            return ManagedLiveExit.STOPPED
+        if result in FINAL_EXIT_CODES:
             LOG.info("Процесс LIVE завершён · код %s", result)
             return result
-        if saved_restriction(supervisor.database):
-            LOG.warning("LIVE · сохранена пауза источника, автоматический перезапуск отменён")
+        # A browser may have stopped before its pause could be persisted.
+        # Never turn such a stop into an ordinary full-monitor restart.
+        paused = _read_pause(supervisor)
+        if stop_file.exists():
+            return ManagedLiveExit.STOPPED
+        if paused is None:
+            LOG.error("Состояние паузы неизвестно. Перезапуск LIVE отменён.")
+            return 2
+        if result == RETRY_PAUSED_WORKER and not paused:
+            LOG.error("Worker приостановил карту без подтверждённой записи паузы. Перезапуск отменён.")
             return ManagedLiveExit.RESTRICTED
+        require_pause = paused
         if monotonic() - started >= STABLE_RUN_SECONDS:
             delay = START_DELAY
         LOG.warning("LIVE завершился с кодом %s. Повтор через %s с", result, delay)

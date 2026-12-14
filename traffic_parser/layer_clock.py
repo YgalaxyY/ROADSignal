@@ -62,13 +62,14 @@ class LayerClock:
         received = self.views.get(view)
         return bool(received and png and received[0] > png and now < received[1] + PAINT_GRACE)
 
-    def wait_for_sector(self, view, generation, city, city_at, now, grace):
+    def wait_for_sector(self, view, generation, city, city_at, now, grace, *, full_frame=False):
         """A single newer batch can arrive naturally. A second one ends the grace.
 
         Time starts at the earliest sighting of that batch, never at the most
-        recent probe. A slow or absent vector response cannot restart the wait.
+        recent probe. A complete image can establish a healthy view even when
+        that window has not yielded a vector response.
         """
-        if view not in self.views:
+        if not full_frame and view not in self.views:
             return False
         newest = max(self.samples, default=generation)
         if city is not None:

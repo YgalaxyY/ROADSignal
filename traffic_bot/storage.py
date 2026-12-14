@@ -117,6 +117,11 @@ class TelegramStore:
                     last_replay TEXT
                 );
                 INSERT OR IGNORE INTO telegram_settings (slot) VALUES (1);
+                CREATE TABLE IF NOT EXISTS telegram_monitor_notice (
+                    admin_id INTEGER PRIMARY KEY,
+                    message_id INTEGER NOT NULL,
+                    revision TEXT NOT NULL
+                );
             """)
             db.execute("BEGIN IMMEDIATE")
             for table, fields in (
@@ -370,6 +375,21 @@ class TelegramStore:
     def set_sending(self, enabled: bool):
         with self.connection() as db:
             db.execute("UPDATE telegram_settings SET sending_enabled = ? WHERE slot = 1", (enabled,))
+
+    def monitor_notice(self, admin_id):
+        with self.connection() as db:
+            return db.execute("SELECT message_id, revision FROM telegram_monitor_notice WHERE admin_id = ?",
+                              (admin_id,)).fetchone()
+
+    def save_monitor_notice(self, admin_id, message_id, revision):
+        with self.connection() as db:
+            db.execute("INSERT OR REPLACE INTO telegram_monitor_notice VALUES (?, ?, ?)",
+                       (admin_id, message_id, revision))
+
+    def clear_monitor_notice(self, admin_id, message_id):
+        with self.connection() as db:
+            db.execute("DELETE FROM telegram_monitor_notice WHERE admin_id = ? AND message_id = ?",
+                       (admin_id, message_id))
 
     def live_restriction(self) -> dict | None:
         with self.connection() as db:

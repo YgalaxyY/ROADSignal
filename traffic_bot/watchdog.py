@@ -18,7 +18,7 @@ GENERATION_WARNING_SECONDS = 300
 
 # Independent single-writer bytes. The parent timestamps changes on its own
 # monotonic clock. No SQLite lock, log rotation, or working asyncio loop needed.
-BOT, CYCLE, FULL, GENERATION, PAUSED, SESSION, RESTART = range(7)
+BOT, CYCLE, FULL, GENERATION, PAUSED, SESSION, REQUIRE_PAUSE, PAUSED_RESTART, RESTART = range(9)
 LIMITS = {
     # First pulse from process creation, then maximum silence after a pulse.
     BOT: ("telegram_loop", 150, 45),
@@ -30,7 +30,8 @@ LIMITS = {
 def _restart_requested(shared):
     # Zero means no request. A late write by the parent for the old browser
     # must not stop a new one, even if the entire pause happened between polls.
-    return not shared[PAUSED] and shared[RESTART] == shared[SESSION] + 1
+    slot = PAUSED_RESTART if shared[PAUSED] else RESTART
+    return shared[slot] == shared[SESSION] + 1
 
 
 class WorkerProgress:
@@ -61,6 +62,11 @@ class WorkerProgress:
     def pause(self):
         self.shared[PAUSED] = 1
 
+    @property
+    def require_pause(self):
+        """A control-only launch must see the stored pause before allowing any map work."""
+        return bool(self.shared[REQUIRE_PAUSE])
+
     def resume(self):
         """Start a new watch period after the owner confirmed map access."""
         if not self.shared[PAUSED]:
@@ -69,6 +75,7 @@ class WorkerProgress:
         for slot in (*LIMITS, GENERATION):
             self.shared[slot] = 0
         self.shared[SESSION] = (self.shared[SESSION] + 1) % 255
+        self.shared[REQUIRE_PAUSE] = 0
         self.shared[PAUSED] = 0
 
     @property
@@ -94,16 +101,18 @@ class Watchdog:
 
     def stalled(self, now):
         sample = bytes(self.shared)
-        if sample[PAUSED]:
-            return None
         if sample[SESSION] != self.previous[SESSION]:
             self.started = now
             self.previous = bytes(len(sample))
             self.last.clear()
             self.warned = False
             self.shared[RESTART] = 0
+            self.shared[PAUSED_RESTART] = 0
             LOG.info("watchdog_resumed session=%s", sample[SESSION])
-        for slot in (*LIMITS, GENERATION):
+        # A map pause suspends only the map deadlines. The Telegram loop
+        # must still process commands, including the owner's confirmation.
+        paused = sample[PAUSED]
+        for slot in ((BOT,) if paused else (*LIMITS, GENERATION)):
             if sample[slot] != self.previous[slot]:
                 if slot not in self.last and slot in LIMITS:
                     LOG.info("watchdog_first_progress stage=%s elapsed_s=%.1f", LIMITS[slot][0], now - self.started)
@@ -114,24 +123,30 @@ class Watchdog:
                     self.warned = False
         self.previous = sample
         # A provider publishing the same timestamp is not a local deadlock.
-        if GENERATION in self.last and now - self.last[GENERATION] >= GENERATION_WARNING_SECONDS and not self.warned:
+        if (not paused and GENERATION in self.last and now - self.last[GENERATION] >= GENERATION_WARNING_SECONDS
+                and not self.warned):
             LOG.warning("watchdog_layer_unchanged seconds=%.1f", now - self.last[GENERATION])
             self.warned = True
         for slot, (stage, startup, running) in LIMITS.items():
+            if paused and slot != BOT:
+                continue
             silence = now - self.last.get(slot, self.started)
             if silence >= (running if slot in self.last else startup):
                 LOG.warning("watchdog_stall stage=%s startup=%s silence_s=%.1f", stage, slot not in self.last, silence)
-                self.shared[RESTART] = sample[SESSION] + 1
+                self.shared[PAUSED_RESTART if paused else RESTART] = sample[SESSION] + 1
                 return stage
         return None
 
 
 @contextmanager
-def worker_watchdog():
+def worker_watchdog(*, require_pause=False):
     # Each launch gets a private mapping. A previous incarnation cannot renew it.
     with TemporaryDirectory(prefix="roadsignal-", ignore_cleanup_errors=True) as directory:
         path = Path(directory) / "progress"
-        path.write_bytes(bytes(RESTART + 1))
+        initial = bytearray(RESTART + 1)
+        if require_pause:
+            initial[PAUSED] = initial[REQUIRE_PAUSE] = 1
+        path.write_bytes(initial)
         with path.open("r+b") as handle, mmap.mmap(handle.fileno(), 0) as shared:
             yield Watchdog(shared), {**os.environ, WATCHDOG_ENV: str(path)}
 

@@ -217,6 +217,12 @@ class TelegramHandlers:
         respond = partial(show, context.bot, user_id, query=query)
         if section == "admin":
             action, *args = payload.split(":")
+            if action not in ("map_help", "map_confirm") and query.message is not None:
+                # The owner may turn a pause message into an interactive
+                # panel. Don't overwrite a menu they are now using.
+                active_notice = self.store.monitor_notice(user_id)
+                if active_notice and active_notice[0] == query.message.message_id:
+                    self.store.clear_monitor_notice(user_id, active_notice[0])
             await self.admin_action(action, context.bot, args, respond)
         elif payload in ("home", "status", "about"):
             record = self.store.recipient(user_id)

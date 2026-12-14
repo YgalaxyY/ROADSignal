@@ -56,7 +56,6 @@ class WindowTests(unittest.TestCase):
     def test_busy_readers_do_not_reserve_peers_and_global_halt_stops_every_view(self):
         self.assertEqual(len(set(map(id, self.schedule.readers.values()))), 5)
         self.group.views["center"].frames = 1
-        self.group._navigation_used(100, self.group.views["center"])
         self.adapter._window_actions["center"] = 100
         self.assertIsNotNone(self.group._target(100, exclude={"west", "east", "north"}))
         self.adapter.halt("HTTP 429", access_restriction="HTTP 429")
@@ -97,20 +96,38 @@ class WindowTests(unittest.TestCase):
         old = datetime(2026, 12, 13, 14, 0, tzinfo=timezone.utc)
         new = old.replace(minute=1)
         east = self.group.views["east"]
-        east.navigated_at = 55
+        east.navigated_at = 60
         clock.observe("east", old, 60, 90)
         clock.observe("city", new, 100, 80)
         east.latest_city_generation = new
         self.assertIsNone(east._refresh_reason(old, 101))
-        self.assertEqual(east._refresh_reason(old, 130), "newer_peer")
-        clock.observe("east", new, 131, 111)
-        self.assertIsNone(east._refresh_reason(new, 132))
-        clock.observe("city", old.replace(minute=3), 133, 80)
-        self.assertEqual(east._refresh_reason(new, 134), "newer_peer")
+        # Neither the same generation on another page nor the city PNG
+        # arriving later can restart the grace indefinitely.
+        clock.observe("north", new, 149, 129)
+        east.latest_city_at = 165
+        self.assertIsNone(east._refresh_reason(old, 174))
+        self.assertEqual(east._refresh_reason(old, 175), "newer_peer")
+        clock.observe("east", new, 176, 156)
+        self.assertIsNone(east._refresh_reason(new, 177))
+        clock.observe("city", old.replace(minute=3), 178, 80)
+        self.assertEqual(east._refresh_reason(new, 179), "newer_peer")
+
+    def test_one_version_grace_for_healthy_image_without_vectors_has_a_deadline(self):
+        east = self.group.views["east"]
+        old = datetime(2026, 12, 13, 14, 0, tzinfo=timezone.utc)
+        east.navigated_at = 1
+        east.latest_city_generation, east.latest_city_at = old.replace(minute=1), 100
+        east.last_full_batch = (old.strftime("%Y.%m.%d.%H.%M.%S"), (1,))
+        for clock in (self.source.layer_clock, None):
+            self.source.layer_clock = clock
+            self.assertIsNone(east._refresh_reason(old, 165))
+            self.assertEqual(east._refresh_reason(old, 175), "behind_city")
+        east.latest_city_generation = old.replace(minute=2)
+        self.assertEqual(east._refresh_reason(old, 101), "behind_city")
 
     def test_long_running_sector_waits_for_new_batch_and_cancels_unneeded_reload(self):
         clock = self.source.layer_clock
-        old = datetime(2026, 12, 13, 14, 0, tzinfo=timezone.utc)
+        old = datetime(2020, 1, 1, tzinfo=timezone.utc)
         new = old.replace(minute=1)
         east = self.group.views["east"]
         east.background.page = page = self.attach("east")
@@ -120,18 +137,31 @@ class WindowTests(unittest.TestCase):
         clock.observe("east", old, 60, 90)
         clock.observe("city", new, 100, 80)
         east.latest_city_generation = new
-        self.assertIsNone(east._refresh_reason(old, 129))
-        self.assertEqual(east._refresh_reason(old, 130), "newer_peer")
-        east.refresh_requested_at = 130
+        self.assertIsNone(east._refresh_reason(old, 174))
+        self.assertEqual(east._refresh_reason(old, 175), "newer_peer")
+        east.refresh_requested_at = 175
         east._geometry = Mock(return_value={})
         east._batch = Mock(return_value=((new.strftime("%Y.%m.%d.%H.%M.%S"), (1,)), new, None))
-        with patch("traffic_parser.sector_watch.monotonic", return_value=132):
+        with patch("traffic_parser.sector_watch.monotonic", return_value=177):
             east.tick(allow_action=True, allow_frame=False, refresh_only=True)
         page.reload.assert_not_called()
         self.assertIsNone(east.refresh_requested_at)
-        self.assertEqual(east.next_at, 132)
+        self.assertEqual(east.next_at, 177)
+        self.source.road_event_generation = new
+        east._capture = Mock(return_value="frame")
+        # The next passive capture must not instantly queue another
+        # stationary-layer reload merely because the page itself is old.
+        with patch("traffic_parser.sector_watch.monotonic", return_value=178) as now:
+            self.assertEqual(east.tick(allow_action=False, allow_frame=True), "frame")
+            self.assertIsNone(east.refresh_requested_at)
+            now.return_value = 297
+            east.tick(allow_action=False, allow_frame=True)
+            self.assertIsNone(east.refresh_requested_at)
+            now.return_value = max(east.next_at, 300)
+            east.tick(allow_action=False, allow_frame=True)
+            self.assertEqual(east.refresh_requested_at, now.return_value)
 
-    def test_optional_reload_spacing_does_not_block_missing_window_or_capture(self):
+    def test_load_spacing_allows_capture_card_vector_and_photo(self):
         for view in self.group.views.values():
             view.next_at = 9999
         east, west, south = (self.group.views[k] for k in ("east", "west", "south"))
@@ -139,22 +169,63 @@ class WindowTests(unittest.TestCase):
         east.navigated_at, east.refresh_requested_at = 1, 100
         east.tick = Mock(return_value=None)
         east.next_at = 102
-        self.schedule.next_routine_reload = 110
+        self.group._navigation_used(100, south)
         west.next_at = 100
-        west.tick = Mock()
+        west.recovery_since = 1
+        west.tick = Mock(side_effect=lambda **kw: self.adapter._window_actions.update(west=115))
+        self.adapter.drain_vectors = Mock()
+        reader = self.schedule.readers["north"] = Mock(busy=True)
         with patch("traffic_parser.window_schedule.monotonic", return_value=103) as clock:
             self.schedule.advance()
-            west.tick.assert_called_once()
+            reader.step.assert_called_once_with(allow_action=True, stop_event=None)
+            self.adapter.drain_vectors.assert_called()
+            self.assertTrue(self.adapter.action_ready(103, "detail"))
+            self.assertTrue(self.adapter.action_ready(103))
+            west.tick.assert_not_called()
             east.tick.assert_called_once_with(allow_action=False, allow_frame=True, stop_event=None)
-            east.next_at = west.next_at = 9999
-            clock.return_value = 110
+            east.next_at = 9999
+            clock.return_value = 115
+            self.schedule.advance()
+            west.tick.assert_called_once()
+            west.next_at = 9999
+            self.group.boundary_view, self.group.boundary_until = east, 200
+            clock.return_value = 129.99
+            self.schedule.advance()
+            self.assertEqual(east.tick.call_count, 1)
+            clock.return_value = 130
             self.schedule.advance()
             east.tick.assert_called_with(allow_action=True, allow_frame=False, refresh_only=True, stop_event=None)
-            self.schedule.next_routine_reload = 169
-            clock.return_value = 161
-            self.schedule.advance()
-            self.assertEqual(east.tick.call_count, 3)
             self.assertIsNone(south.background.page)
+
+    def test_five_openings_staggered_even_if_first_paint_is_slow(self):
+        started = []
+        with patch("traffic_parser.window_schedule.monotonic", return_value=100) as clock:
+            def open_view(view, **kwargs):
+                started.append((view.name, clock.return_value))
+                view.navigated_at = self.adapter._window_actions[view.slot] = clock.return_value
+                view.background.page = self.attach(view.slot)
+                view.next_at = 9999
+
+            for view in self.group.views.values():
+                view.tick = Mock(side_effect=lambda view=view, **kw: open_view(view, **kw))
+            for now in range(100, 161):
+                clock.return_value = now
+                self.schedule.advance()
+        self.assertEqual(started, list(zip(self.group.views, range(100, 161, 15))))
+
+    def test_repeated_recovery_and_boundary_preferences_cannot_starve_other_views(self):
+        center = self.group.views["center"]
+        center.recovery_since = 1
+        served = []
+        for now in range(100, 251, 15):
+            self.group.boundary_view, self.group.boundary_until = center, now + 30
+            target = self.group._target(now)
+            served.append(target.name)
+            self.group._navigation_used(now, target)
+            if target is not center:
+                target.next_at = 9999
+            self.assertIsNone(self.group._target(now + 14.99))
+        self.assertEqual(set(served[:8]), set(self.group.views))
 
     def test_full_frame_health_and_local_recovery_are_independent(self):
         view = self.group.views["south"]
@@ -256,7 +327,36 @@ class WindowTests(unittest.TestCase):
             page.close.assert_not_called()
             self.adapter._window_actions["east"] = 173
             now.return_value = 174
-            west.tick(allow_action=False, allow_frame=True, stop_event=None)
+            self.assertEqual(west.tick(allow_action=False, allow_frame=True, stop_event=None), "local")
+            page.close.assert_not_called()
+            self.assertEqual(west.navigation_wait_since(174), 174)
+            replacement = Mock()
+            replacement.is_closed.return_value = False
+
+            def open_replacement():
+                west.background.page = replacement
+                return True
+
+            west.background.open = Mock(side_effect=open_replacement)
+            west._navigate = Mock()
+            now.return_value = 188
+            west.tick(allow_action=True, allow_frame=False, refresh_only=True)
             page.close.assert_called_once()
-            self.assertEqual(west.next_at, 174)
+            west._navigate.assert_called_once_with(replacement, None)
+            self.assertEqual(west.next_at, 188)
             self.assertEqual(west.retry_seconds, 120)
+
+    def test_partial_window_recovers_naturally_while_waiting_for_its_slot(self):
+        west = self.group.views["west"]
+        west.background.page = page = self.attach("west")
+        west.navigated_at, west.partial_since = 100, 103
+        generation = self.source.road_event_generation
+        west._geometry = Mock(return_value={})
+        west._batch = Mock(return_value=(("new", (1,)), generation, None))
+        with patch("traffic_parser.sector_watch.monotonic", return_value=140):
+            self.assertEqual(west.navigation_wait_since(140), 130)
+            west.tick(allow_action=True, allow_frame=False, refresh_only=True)
+            self.assertIsNone(west.navigation_wait_since(140))
+            self.assertEqual(west.next_at, 140)
+            page.close.assert_not_called()
+            page.reload.assert_not_called()

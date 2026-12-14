@@ -9,6 +9,8 @@ from .monitor_status import window_status
 
 LOG = logging.getLogger(__name__)
 SECTOR_NOTICE = "Более двух минут нет полного свежего кадра участка. Проверьте окна в /admin."
+STABLE_SECONDS = 180
+PERSISTENT_SECONDS = 180
 
 
 class MonitorHealth:
@@ -17,10 +19,29 @@ class MonitorHealth:
         self.version = None
         self.oldest = None
         self.problem = None
+        self.problem_since = self.stable_since = None
         self.next_check = 0.0
         self.windows = {}
         self.impaired_since = {}
         self.next_window_log = 0.0
+
+    def stable(self, expected_sectors=0):
+        """A single initial frame does not prove that the restarted scanner is healthy."""
+        now = monotonic()
+        sectors = self.windows.get("sector_health", {})
+        return (self.version is not None and self.problem is None and self.stable_since is not None
+                and now - self.stable_since >= STABLE_SECONDS and now - self.last_full < 60
+                and now - self.advanced < GENERATION_WARNING_SECONDS
+                and len(sectors) >= expected_sectors
+                and all(row.get("last_full_at") for row in sectors.values())
+                and not any(now - since >= 90 for since in self.impaired_since.values()))
+
+    def persistent_warning(self):
+        # A local recovery is recorded in /admin. Escalate only prolonged
+        # degradation of the city, its layer or the first dispatch queue.
+        if (self.problem and self.problem != SECTOR_NOTICE and self.problem_since is not None
+                and monotonic() - self.problem_since >= PERSISTENT_SECONDS):
+            return "⚠️ ROADSignal\n" + self.problem
 
     def observe(self, record):
         self.windows = {"sector_health": record.get("sector_health", {}),
@@ -75,7 +96,12 @@ class MonitorHealth:
             problem = SECTOR_NOTICE
         elif self.impaired_since and self.problem == SECTOR_NOTICE:
             problem = self.problem
+        if problem or self.version is None or now - self.last_full >= 60:
+            self.stable_since = None
+        elif self.stable_since is None:
+            self.stable_since = now
         if problem != self.problem:
+            self.problem_since = now if problem else None
             self.problem = problem
             LOG.info("managed_health full_age_s=%.1f layer_unchanged_s=%.1f issue=%s",
                      now - self.last_full, now - self.advanced, problem)

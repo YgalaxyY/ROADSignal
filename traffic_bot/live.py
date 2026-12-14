@@ -26,6 +26,7 @@ from traffic_parser.yandex import YandexMapAdapter, YandexMapsSource
 from .delivery import alert_overview_location
 from .health import MonitorHealth
 from .map_pause import pause_notice
+from .monitor_notice import MonitorNotice, RECOVERED
 from .panel import last_success
 from .watchdog import BOT, WorkerProgress
 
@@ -58,6 +59,7 @@ class LiveMapAdapter(YandexMapAdapter):
         self.restriction_saved = False
         self.resuming = None
         self.next_guard_check = 0.0
+        self.guard_unreadable = False
 
     def check_halted(self):
         super().check_halted()
@@ -68,8 +70,11 @@ class LiveMapAdapter(YandexMapAdapter):
             self.next_guard_check = now + .5
             try:
                 restriction = self.store.live_restriction()
-            except sqlite3.Error:
-                self.halt("Не удалось проверить сохранённую паузу доступа.")
+            except (OSError, sqlite3.Error):
+                # Stop this browser immediately. Only the local DB can prove
+                # that another scan may start. No access restriction was seen.
+                self.guard_unreadable = True
+                super().halt("Не удалось проверить сохранённую паузу доступа.")
                 super().check_halted()
                 return
             if restriction is not None and restriction != self.resuming:
@@ -269,6 +274,9 @@ class LiveMonitor:
         self.independent_telegram = False
         self.telegram_ready = True
         self.deferred_notice = None
+        self.next_scan_at = None
+        self.local_failures = 0
+        self.last_warning = None
 
     def ensure_delivery_queue(self, application):
         if self.delivery_task is None or self.delivery_task.done():
@@ -310,6 +318,11 @@ class LiveMonitor:
 
     async def start(self, application, *, stop_file=None):
         restriction = self.handlers.store.live_restriction()
+        if getattr(self.progress, "require_pause", False) is True and (not restriction or self.resume_live):
+            LOG.error("paused_worker_missing_restriction")
+            self.managed_exit = 2
+            self.stop_event.set()
+            return
         if restriction is not None:
             remaining = restriction.get("retry_not_before", 0) - time()
             if not self.resume_live or remaining > 0:
@@ -324,6 +337,7 @@ class LiveMonitor:
                          restriction["reason"], restriction["observed_at"])
                 return
             LOG.info("LIVE · ожидается первое успешное чтение карты для снятия сохранённой паузы")
+        self.recovery_pending = self.managed
         background_delivery = (self.complete_alerts and self.profile.overview is not None
                                and self.cycle_config.cycles is None and not self.single_event_pilot)
         if background_delivery:
@@ -338,7 +352,7 @@ class LiveMonitor:
         if browser_started is not None:
             scan = self.task  # The managed watcher clears self.task on a map restriction.
             await asyncio.wait((browser_started, scan), return_when=asyncio.FIRST_COMPLETED)
-            if scan.done() and scan.result() and not self.stop_event.is_set():
+            if not self.independent_telegram and scan.done() and scan.result() and not self.stop_event.is_set():
                 # PTB can stop waiting for post_init on SIGTERM while its task still runs.
                 # Observe the exception even then. Normal startup still propagates it to main.
                 asyncio.current_task().add_done_callback(asyncio.Future.exception)
@@ -397,6 +411,69 @@ class LiveMonitor:
                 # Inline navigation via /start and /admin is independent of the menu shortcut.
                 LOG.warning("telegram_owner_menu_unavailable error=%s", type(error).__name__)
 
+    def schedule_scan_retry(self):
+        """Only for a closed local scanner. A hard block always wins over a retry."""
+        if not self.independent_telegram or self.managed_exit != ManagedLiveExit.RETRY or self.local_failures >= 3:
+            return False
+        delay = 5 * 2 ** self.local_failures
+        self.local_failures += 1
+        self.task = None
+        self.next_scan_at = monotonic() + delay
+        self.handlers.set_monitor_status("starting")
+        LOG.warning("local_scan_retry attempt=%s wait_s=%s", self.local_failures, delay)
+        return True
+
+    def restart_scan(self, application, stop_file):
+        if self.stop_event.is_set() or stop_file.exists() or self.task is not None:
+            return
+        try:
+            restriction = self.handlers.store.live_restriction()
+        except (OSError, sqlite3.Error) as error:
+            self.next_scan_at = monotonic() + 5
+            LOG.warning("local_scan_wait_for_db error=%s", type(error).__name__)
+            return
+        self.next_scan_at = None
+        if restriction:
+            self.pause_scan(application.bot, restriction)
+            return
+        self.health = MonitorHealth()
+        self.managed_exit = ManagedLiveExit.STOPPED
+        self.recovery_pending = True
+        self.ensure_delivery_queue(application)
+        self.task = asyncio.create_task(asyncio.to_thread(
+            self.scan, application.bot, asyncio.get_running_loop(), stop_file=stop_file))
+        LOG.info("local_scan_restarted attempt=%s", self.local_failures)
+
+    def pause_scan(self, bot, restriction):
+        self.managed_exit = ManagedLiveExit.RESTRICTED
+        self.handlers.set_monitor_status("failed")
+        if self.progress is not None:
+            self.progress.pause()
+        self.task = None
+        self.next_scan_at = None
+        self.recovery_pending = False
+        LOG.info("Telegram работает, источник LIVE на паузе")
+        if restriction and self.handlers.request_map_resume:
+            self.send_diagnostic(bot, *pause_notice(restriction))
+        else:
+            self.send_diagnostic(bot, "🔴 Сбор ДТП остановлен. Бот работает. "
+                                 "Проверьте журнал и состояние источника в /admin.")
+
+    def check_health(self, bot):
+        self.health.check(self.handlers.store, self.handlers.delivery.recipient_id)
+        warning = self.health.persistent_warning()
+        if warning and warning != self.last_warning:
+            self.last_warning = warning
+            self.recovery_pending = True
+            self.send_diagnostic(bot, warning)
+        expected = len(self.sector_profile) if isinstance(self.sector_profile, dict) else int(bool(self.sector_profile))
+        if self.recovery_pending and self.health.stable(expected):
+            self.recovery_pending = False
+            self.last_warning = None
+            self.local_failures = 0
+            LOG.info("monitor_stable expected_sectors=%s", expected)
+            self.send_diagnostic(bot, RECOVERED)
+
     async def watch_managed(self, application, stop_file):
         while not self.stop_event.is_set():
             manual = stop_file.exists()
@@ -421,11 +498,15 @@ class LiveMonitor:
             if self.independent_telegram or application.running:
                 if self.progress is not None:
                     self.progress.pulse(BOT)
-                if self.task is not None and self.task.done():
+                if self.next_scan_at is not None:
+                    if monotonic() >= self.next_scan_at:
+                        self.restart_scan(application, stop_file)
+                elif self.task is not None and self.task.done():
                     try:
                         self.task.result()
                     except Exception as error:
-                        self.managed_exit = ManagedLiveExit.RETRY
+                        if self.managed_exit != ManagedLiveExit.RESTRICTED:
+                            self.managed_exit = ManagedLiveExit.RETRY
                         # Keep the failing code path, never request URLs, locals or exception text.
                         frames = traceback.extract_tb(error.__traceback__, limit=-6)
                         LOG.error("LIVE · непредвиденное завершение · %s · %s", type(error).__name__,
@@ -438,41 +519,25 @@ class LiveMonitor:
                         LOG.warning("map_pause_read_failed error=%s", type(error).__name__)
                         await asyncio.sleep(0.5)
                         continue
-                    if restriction:
-                        # A failed recovery keeps the bot, the original pause and its controls.
-                        self.managed_exit = ManagedLiveExit.RESTRICTED
-                        self.handlers.set_monitor_status("failed")
-                        if self.progress is not None:
-                            self.progress.pause()
-                    if self.managed_exit != ManagedLiveExit.RESTRICTED:
+                    if restriction or self.managed_exit == ManagedLiveExit.RESTRICTED:
+                        self.pause_scan(application.bot, restriction)
+                    elif not self.schedule_scan_retry():
                         if self.independent_telegram:
                             self.stop_event.set()
                         else:
                             application.stop_running()
                         return
-                    self.task = None
-                    self.recovery_pending = False
-                    LOG.info("Telegram работает, источник LIVE на паузе")
-                    if restriction and self.handlers.request_map_resume:
-                        self.send_diagnostic(application.bot, *pause_notice(restriction))
-                    else:
-                        self.send_diagnostic(application.bot, "🔴 Сбор ДТП остановлен. Бот работает. "
-                                             "Проверьте журнал и состояние источника в /admin.")
                 elif self.task is not None and self.managed_exit != ManagedLiveExit.RESTRICTED:
-                    if self.recovery_pending and self.handlers.monitor_phase == "running":
-                        self.recovery_pending = False
-                        self.send_diagnostic(application.bot, "🟢 Сбор ДТП возобновлён. Получен полный свежий кадр города.")
-                    elif notice := self.health.check(self.handlers.store, self.handlers.delivery.recipient_id):
-                        self.send_diagnostic(application.bot, notice)
+                    self.check_health(application.bot)
             await asyncio.sleep(0.5)
 
     def send_diagnostic(self, bot, text, markup=None):
         if not self.telegram_ready:
             self.deferred_notice = (text, markup)
             return
-        if self.diagnostic is not None and not self.diagnostic.done():
-            self.diagnostic.cancel()
-        self.diagnostic = asyncio.create_task(self.notify_admin(bot, text, markup))
+        if self.diagnostic is None:
+            self.diagnostic = MonitorNotice(self.handlers.store, self.handlers.admin_id)
+        self.diagnostic.update(bot, text, markup)
 
     async def stop(self, _application):
         self.handlers.request_map_resume = None
@@ -485,9 +550,7 @@ class LiveMonitor:
                 await self.stop_watcher
             self.stop_watcher = None
         if self.diagnostic is not None:
-            self.diagnostic.cancel()
-            with suppress(asyncio.CancelledError):
-                await self.diagnostic
+            await self.diagnostic.close()
             self.diagnostic = None
         try:
             if self.task is not None:
@@ -864,7 +927,8 @@ class LiveMonitor:
                 stop_reason = "остановка" if self.stop_event.is_set() else "лимит циклов"
         except (SourceHalted, OSError, PlaywrightError, ValueError, sqlite3.Error) as error:
             loop.call_soon_threadsafe(self.handlers.set_monitor_status, "failed")
-            if isinstance(error, SourceHalted) or adapter.access_restriction is not None:
+            if ((isinstance(error, SourceHalted) and not adapter.guard_unreadable)
+                    or adapter.access_restriction is not None):
                 if self.progress is not None:
                     self.progress.pause()
                 self.managed_exit = ManagedLiveExit.RESTRICTED

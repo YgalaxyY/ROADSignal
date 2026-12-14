@@ -35,6 +35,11 @@ MAX_RETRY_SECONDS = 180
 HEARTBEAT_SECONDS = 30
 NO_FRAME_SECONDS = 3 * HEARTBEAT_SECONDS
 LAYER_RECHECK_SECONDS = 4 * ROAD_EVENT_REFRESH_SECONDS
+# Allow one whole 60 s batch period plus one normal map action for a
+# healthy district to catch up naturally. Two newer batches end this wait.
+PEER_GRACE_SECONDS = 75
+DISTRICT_LOAD_SPACING_SECONDS = 15
+DISTRICT_PRIORITY_SECONDS = 60
 IO_BUDGET_MS = 600
 
 _GEOMETRY = """(map, selectors) => {
@@ -107,6 +112,7 @@ class SectorWatch:
         self.latest_city_generation = None
         self.latest_city_at = None
         self.current_generation = None
+        self.layer_updated_at = None
         self.refresh_version = None
         self.refresh_delay = ROAD_EVENT_REFRESH_SECONDS
         self.refresh_requested_at = None
@@ -127,6 +133,7 @@ class SectorWatch:
     def close(self):
         self.background.close()
         self.current_generation = None
+        self.layer_updated_at = None
         self.started_at = self.navigated_at = self.unavailable_since = None
         self.waiting_for_full_since = None
         self.awaiting_frame_since = None
@@ -187,6 +194,15 @@ class SectorWatch:
         self.recovery_since = self.recovery_since or self.last_frame_at or self.started_at or monotonic()
         self.close()
 
+    def _partial_retry_at(self):
+        deadline = self.partial_since + ROAD_EVENT_INCOMPLETE_GRACE_SECONDS
+        if self.adapter.independent_views:
+            deadline = max(deadline, self.navigated_at + self.retry_seconds)
+            last_action = self.adapter.last_window_action(self.slot)
+            if last_action is not None:
+                deadline = max(deadline, last_action + self.profile.min_interval_ms / 1000)
+        return deadline
+
     def navigation_wait_since(self, now):
         page = self.background.page
         if page is None:
@@ -195,6 +211,9 @@ class SectorWatch:
             return None
         if self.navigated_at is None:
             return self.started_at
+        if self.adapter.independent_views and self.partial_since is not None:
+            due = self._partial_retry_at()
+            return due if now >= due and not trfev_from_url(page.url) else None
         first_mismatch = self.behind_city and self.refresh_version is None
         if (first_mismatch or now - self.navigated_at >= self.refresh_delay) and not trfev_from_url(page.url):
             return self.refresh_requested_at
@@ -240,6 +259,13 @@ class SectorWatch:
                         or not self.adapter.action_ready(now, self.slot) or self._geometry() is None):
                     return None
                 batch, generation, reason = self._batch()
+                if self.adapter.independent_views and self.partial_since is not None:
+                    if reason == "partial" and allow_action:
+                        self._retry(reason, waited=now - self.navigated_at)
+                        return self._tick(True, False, stop_event)
+                    self.partial_since = None
+                    self.next_at = now
+                    return None
                 if generation is not None and (batch or reason == "stale_version"):
                     if batch and batch[0] != self.version:
                         # The browser already advanced. Inspect those pixels before reloading.
@@ -309,18 +335,12 @@ class SectorWatch:
                 self._request_refresh(page, generation, reason, now, allow_action, stop_event)
             elif reason == "partial":
                 self.partial_since = self.partial_since or now
-                retry_at = self.partial_since + ROAD_EVENT_INCOMPLETE_GRACE_SECONDS
-                if self.adapter.independent_views:
-                    # Keep receiving vectors and inspecting complete neighbourhoods
-                    # until we can actually replace this page. A late full frame
-                    # cancels the retry, without an extra navigation.
-                    retry_at = max(retry_at, self.navigated_at + self.retry_seconds)
-                    last_action = self.adapter.last_window_action(self.slot)
-                    if last_action is not None:
-                        # Closing a card may have just consumed this view's turn.
-                        retry_at = max(retry_at, last_action + self.profile.min_interval_ms / 1000)
+                retry_at = self._partial_retry_at()
+                # Keep the partial page readable until it owns a navigation
+                # turn. Recheck the missing tiles just before replacing it.
+                if self.adapter.independent_views and now < retry_at:
                     self.next_at = min(self.next_at, retry_at)
-                if now >= retry_at:
+                if now >= retry_at and not self.adapter.independent_views:
                     self._retry(reason, waited=now - self.navigated_at)
                 elif self.name in ("west", "east") or self.source.tile_priority_pending(self.name):
                     # Incomplete frames never establish absence or full coverage.
@@ -335,6 +355,8 @@ class SectorWatch:
             return None
         self.unavailable_since = None
         self.version = batch[0]
+        if self.current_generation is None or generation > self.current_generation:
+            self.layer_updated_at = now
         self.current_generation = generation
         if self.refresh_version is not None and generation > self.refresh_version:
             self.refresh_version = None
@@ -357,11 +379,17 @@ class SectorWatch:
 
     def _refresh_reason(self, generation, now):
         clock = self.source.layer_clock
-        if clock is not None:
-            if (self.adapter.independent_views and self.refresh_version is None
-                    and clock.wait_for_sector(self.name, generation, self.latest_city_generation,
-                                              self.latest_city_at, now, ROAD_EVENT_REFRESH_SECONDS)):
+        if self.adapter.independent_views and self.refresh_version is None:
+            if clock is not None:
+                if clock.wait_for_sector(self.name, generation, self.latest_city_generation,
+                                         self.latest_city_at, now, PEER_GRACE_SECONDS,
+                                         full_frame=self.last_full_batch is not None):
+                    return None
+            elif (self.latest_city_generation is not None and self.latest_city_at is not None
+                  and 0 < (self.latest_city_generation - generation).total_seconds() <= 60
+                  and now - self.latest_city_at < PEER_GRACE_SECONDS):
                 return None
+        if clock is not None:
             peer_at = clock.catching_up(self.name, generation, now)
             if peer_at is not None:
                 return "newer_peer"
@@ -370,7 +398,12 @@ class SectorWatch:
         if (self.latest_city_generation is not None and generation < self.latest_city_generation
                 and (clock is None or not clock.followed(self.name, self.latest_city_generation))):
             return "behind_city"
-        if (now - self.navigated_at >= LAYER_RECHECK_SECONDS and
+        # A late but advancing layer is not stationary. Repeated frames
+        # of the same version cannot postpone the fallback indefinitely.
+        since = self.navigated_at
+        if self.adapter.independent_views and self.layer_updated_at is not None:
+            since = max(since, self.layer_updated_at)
+        if (now - since >= LAYER_RECHECK_SECONDS and
                 (datetime.now(timezone.utc) - generation).total_seconds() >= LAYER_RECHECK_SECONDS):
             return "stationary_layer"
         return None
@@ -601,6 +634,7 @@ class SectorGroup:
                       for name, profile in profiles.items()}
         self.source = source
         self.next_navigation = 0.0
+        self.last_turn = {}
         self.first_center_attempt = None
         self.boundary_view = None
         self.boundary_until = 0.0
@@ -652,17 +686,23 @@ class SectorGroup:
                 continue
             since = view.navigation_wait_since(now)
             if since is not None:
+                # Recovery keeps its original diagnostic timestamp. For
+                # fairness, a failed window rejoins behind waiting peers.
+                since = max(since, self.last_turn.get(view.name, since))
                 pending.append((since, view))
         if now < self.next_navigation or not pending:
             return None
         oldest, target = min(pending, key=lambda item: item[0])
+        if self.source.controller.adapter.independent_views and now - oldest >= DISTRICT_PRIORITY_SECONDS:
+            return target
         if (now < self.boundary_until and now - oldest < 2 * NO_FRAME_SECONDS
                 and any(view is self.boundary_view for _, view in pending)):
             return self.boundary_view
         # Once the per-view backoff expires, restore missing coverage before
         # refreshing a working map. Bound the preference if failures persist.
         if now - oldest < 2 * NO_FRAME_SECONDS:
-            missing = [(since, view) for since, view in pending if view.background.page is None]
+            missing = [(since, view) for since, view in pending if view.background.page is None
+                       or (view.adapter.independent_views and view.partial_since is not None)]
             if missing:
                 return min(missing, key=lambda item: item[0])[1]
         clock = self.source.layer_clock
@@ -702,7 +742,11 @@ class SectorGroup:
     def _navigation_used(self, at, target):
         if target is self.boundary_view:
             self.boundary_view = None
-        if len(self.views) > 1 and not self.source.controller.adapter.independent_views:
+        if self.source.controller.adapter.independent_views:
+            self.last_turn[target.name] = at
+            self.next_navigation = at + max(DISTRICT_LOAD_SPACING_SECONDS,
+                                            self.source.profile.min_interval_ms / 1000)
+        elif len(self.views) > 1:
             # Leave one shared turn for city work between sector loads.
             self.next_navigation = at + 2 * self.source.profile.min_interval_ms / 1000
 
