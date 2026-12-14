@@ -711,28 +711,32 @@ class ParserState(SQLiteState):
     def record_presence(self, area_id, observed_at, observed_ids, bounds, removal_observations, *,
                         generation=None, absence_visible=None, confirm_removal=None, queue_removal=None):
         """Track absence only across fresh, complete observations of the same verified area."""
-        if bounds is None or not isinstance(observed_at, str):
+        def reset_series():
             self.absent.clear()
+            self.before_generation.clear()
+
+        if bounds is None or not isinstance(observed_at, str):
+            reset_series()
             return []
         try:
             captured_at = datetime.fromisoformat(observed_at)
         except ValueError:
-            self.absent.clear()
+            reset_series()
             return []
         previous = self.last_complete_observation
         if captured_at.tzinfo is None or (previous and captured_at <= previous[1]):
-            self.absent.clear()
+            reset_series()
             return []
         if previous and previous[0] != area_id:
-            self.absent.clear()
+            reset_series()
         elif previous and generation is not None and previous[2] is not None:
             if generation == previous[2] and queue_removal is None:
                 return []
             if generation < previous[2]:
-                self.absent.clear()
+                reset_series()
                 return []
             if generation - previous[2] > MAX_ABSENCE_OBSERVATION_GAP:
-                self.absent.clear()
+                reset_series()
         # A nearby control may be read later on the same layer. Recompute
         # from the series *before* this version, never increment it twice.
         if queue_removal is not None and (not previous or (area_id, generation) != (previous[0], previous[2])):
