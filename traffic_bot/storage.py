@@ -19,6 +19,9 @@ from .ui import local_place_hint, message_place_key
 MAX_PUBLICATION_SEND_ATTEMPTS = 8
 PRE_SEND_PAUSE_SECONDS = 5
 LIVE_CONNECT_RETRY_SECONDS = 1
+# Only for failures known to precede transmission. Five failed handshakes
+# used to incur another 31 s of sleeping before the sixth attempt.
+LIVE_CONNECT_RETRY_DELAYS = (1, 1, 1, 2, 2, 4, 8, 16, 32, 60, 120)
 MAX_EDIT_RETRY_SECONDS = 30
 
 
@@ -713,7 +716,12 @@ class TelegramStore:
             if manual_only:
                 status, delay = "failed", 0
             else:
-                delay = retry_after if retry_after is not None else min(120, base_delay * 2 ** min(attempts - 1, 7))
+                if retry_after is not None:
+                    delay = retry_after
+                elif live_connect_failure:
+                    delay = LIVE_CONNECT_RETRY_DELAYS[min(attempts, len(LIVE_CONNECT_RETRY_DELAYS)) - 1]
+                else:
+                    delay = min(120, base_delay * 2 ** min(attempts - 1, 7))
                 status = "pending" if event_key.startswith("live:") or attempts < MAX_PUBLICATION_SEND_ATTEMPTS else "failed"
             if previous_status == "cancelled":
                 status = "cancelled"

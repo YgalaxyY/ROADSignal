@@ -243,7 +243,7 @@ async def send_notification(bot, chat_id, event, *, map_preview: bytes | None = 
     return await bot.send_message(
         chat_id=chat_id, text=text, reply_markup=keyboard, parse_mode=ParseMode.HTML,
         link_preview_options=LinkPreviewOptions(is_disabled=True), protect_content=True,
-        connect_timeout=3, pool_timeout=2,
+        connect_timeout=2, pool_timeout=2,
     )
 
 

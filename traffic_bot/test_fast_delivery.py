@@ -2,12 +2,13 @@
 
 import asyncio
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 from telegram.error import NetworkError, RetryAfter
@@ -21,6 +22,27 @@ from .health import MonitorHealth
 from .live import LiveDeliveryQueue
 from .monitor_status import diagnostics
 from .storage import TelegramStore
+from .telegram_transport import configure_telegram
+
+
+class TelegramRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_host_local_opt_in_is_limited_to_telegram_clients(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"LOCALAPPDATA": folder}):
+            marker = Path(folder, "ROADSignal", "telegram-direct.enabled")
+            for direct in (False, True):
+                if direct:
+                    marker.parent.mkdir()
+                    marker.touch()
+                before = dict(os.environ)
+                builder = Mock()
+                configure_telegram(builder)
+                outgoing = builder.request.call_args.args[0]
+                polling = builder.get_updates_request.call_args.args[0]
+                self.assertIsNot(outgoing, polling)
+                for request in (outgoing, polling):
+                    self.addAsyncCleanup(request.shutdown)
+                    self.assertEqual(request._client.trust_env, not direct)
+                self.assertEqual(dict(os.environ), before)
 
 
 class FirstTextTests(unittest.IsolatedAsyncioTestCase):
@@ -150,6 +172,41 @@ class FirstTextTests(unittest.IsolatedAsyncioTestCase):
             now.return_value = 101
             self.assertEqual(await self.delivery.send(bot, early=True), (1, 0))
             self.assertEqual(sorted(calls), [1, 1, 2, 3])
+
+    async def test_five_connect_timeouts_retry_only_unsent_text_in_seven_seconds_of_backoff(self):
+        self.add_event("first")
+        self.delivery.recipient_id = 1
+        calls = []
+
+        async def send_message(chat_id, **kwargs):
+            calls.append(chat_id)
+            self.assertEqual(kwargs["connect_timeout"], 2)
+            if len(calls) <= 5:
+                raise NetworkError("offline") from httpx.ConnectTimeout("offline")
+            return SimpleNamespace(message_id=7)
+
+        bot = SimpleNamespace(send_message=send_message)
+        with patch("traffic_bot.storage.time.time", return_value=100) as now:
+            for deadline in (101, 102, 103, 105, 107):
+                self.assertEqual(await self.delivery.send(bot, early=True), (0, 1))
+                self.assertEqual(self.store.next_live_retry_at(0, 1), deadline)
+                self.assertEqual(await self.delivery.send(bot, early=True), (0, 0))
+                now.return_value = deadline
+            self.assertEqual(await self.delivery.send(bot, early=True), (1, 0))
+            self.assertEqual(await self.delivery.send(bot, early=True), (0, 0))
+        self.assertEqual(calls, [1] * 6)
+
+    async def test_read_timeout_does_not_repeat_a_possibly_delivered_text(self):
+        self.add_event("first")
+        self.delivery.recipient_id = 1
+
+        async def send_message(**kwargs):
+            raise NetworkError("no response") from httpx.ReadTimeout("no response")
+
+        bot = SimpleNamespace(send_message=send_message)
+        self.assertEqual(await self.delivery.send(bot, early=True), (0, 1))
+        self.assertIsNone(self.store.next_live_retry_at(0, 1))
+        self.assertEqual(await self.delivery.send(bot, early=True), (0, 0))
 
     async def test_retrying_one_photo_never_holds_other_edits_or_new_text(self):
         self.add_event("first")

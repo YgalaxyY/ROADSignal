@@ -26,6 +26,7 @@ from traffic_parser.sector_plan import SECTOR_MODES, sector_profiles
 from .bot import TelegramHandlers, log_update_error, show_id, telegram_id
 from .live import PHOTO_PILOT_CYCLES, LiveBrowserStartupError, LiveMonitor, ManagedLiveExit
 from .managed_runtime import run_managed
+from .telegram_transport import configure_telegram, direct_enabled
 from .publication_monitor import PublicationMonitor
 from .publications import load_sources
 from .storage import TelegramStore
@@ -239,6 +240,8 @@ def main():
         except sqlite3.Error:
             parser.error("Не удалось прочитать существующую базу получателей LIVE.")
     if args.check_config:
+        if managed_live:
+            print("Telegram · " + ("напрямую" if direct_enabled() else "системный маршрут"))
         if args.sectors:
             for name, view in sector_profile.items():
                 print(f"{name} · z{view.camera.zoom} · {view.overview} · {view.overview_viewport}")
@@ -266,6 +269,8 @@ def main():
                 cleanup.callback(log.close)
                 cleanup.callback(logging.getLogger().removeHandler, log)
             builder = Application.builder().token(token).concurrent_updates(False)
+            if managed_live:
+                configure_telegram(builder)
             if not args.identify:
                 db_path.parent.mkdir(parents=True, exist_ok=True)
                 create_publication_owner = publications is not None and not db_path.exists()
