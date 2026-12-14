@@ -82,7 +82,9 @@ class LiveMapAdapter(YandexMapAdapter):
                 super().check_halted()
 
     def halt(self, reason, *, access_restriction=None):
-        if self.progress is not None:
+        # Only a source restriction pauses the supervisor's map deadlines.
+        # An aborted route still closes the entire browser context.
+        if self.progress is not None and access_restriction is not None:
             self.progress.pause()
         super().halt(reason, access_restriction=access_restriction)
         if not self.reading_http:
@@ -930,7 +932,14 @@ class LiveMonitor:
                 stop_reason = "остановка" if self.stop_event.is_set() else "лимит циклов"
         except (SourceHalted, OSError, PlaywrightError, ValueError, sqlite3.Error) as error:
             loop.call_soon_threadsafe(self.handlers.set_monitor_status, "failed")
-            if ((isinstance(error, SourceHalted) and not adapter.guard_unreadable)
+            if (self.independent_telegram and adapter.route_aborted and resuming is None
+                    and not self.stop_event.is_set()):
+                # Never follow the rejected destination. The watcher checks
+                # SQLite again before starting a new context at the profile URL.
+                self.managed_exit = ManagedLiveExit.RETRY
+                stop_reason = "outside_map_scope"
+                LOG.warning("local_scan_closed reason=%s recovery=profile", stop_reason)
+            elif ((isinstance(error, SourceHalted) and not adapter.guard_unreadable)
                     or adapter.access_restriction is not None):
                 if self.progress is not None:
                     self.progress.pause()

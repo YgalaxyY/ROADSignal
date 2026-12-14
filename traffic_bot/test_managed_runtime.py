@@ -109,6 +109,41 @@ class ManagedStartupTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.monitor.stop_event.is_set())
         self.monitor.scan.assert_not_called()
 
+    async def test_aborted_navigation_schedules_clean_scan_without_pausing_watchdog(self):
+        monitor = self.monitor
+        monitor.independent_telegram = monitor.managed = True
+        monitor.handlers.delivery.live_boundary = None
+        monitor.profile = Mock(overview_viewport=None)
+        monitor.progress = Mock()
+
+        def closed_context(*args, adapter, **kwargs):
+            adapter.guard_navigation("https://example.invalid/elsewhere", True)
+            self.assertTrue(adapter.blocked)
+            adapter.check_halted()
+
+        with patch("traffic_bot.live.open_controller", side_effect=closed_context):
+            LiveMonitor.scan(monitor, self.app.bot, asyncio.get_running_loop())
+        self.assertEqual(monitor.managed_exit, ManagedLiveExit.RETRY)
+        monitor.progress.pause.assert_not_called()
+        self.assertIsNone(monitor.handlers.store.live_restriction())
+        self.assertTrue(monitor.schedule_scan_retry())
+        self.assertIsNone(monitor.diagnostic)
+
+    async def test_late_access_restriction_overrides_aborted_route(self):
+        store = self.monitor.handlers.store
+        for reason in ("CAPTCHA", "HTTP 429"):
+            adapter = LiveMapAdapter(Mock(), Mock(), store)
+            adapter.guard_navigation("https://example.invalid/elsewhere", True)
+            self.assertTrue(adapter.route_aborted)
+            if reason == "CAPTCHA":
+                adapter.guard_navigation("https://yandex.ru/showcaptcha", False)
+            else:
+                adapter.observe_response(Mock(status=429, url="https://yandex.ru/maps/",
+                                              headers={"retry-after": "120"}))
+            self.assertFalse(adapter.route_aborted)
+            self.assertEqual(store.live_restriction()["reason"], reason)
+            adapter.progress.pause.assert_called()
+
     async def test_local_repair_leaves_telegram_alive_and_reuses_delivery_queue(self):
         monitor = self.monitor
         monitor.independent_telegram = True
