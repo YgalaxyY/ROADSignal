@@ -10,20 +10,22 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
-from telegram.error import NetworkError, RetryAfter
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
 
 from experiments.traffic_canvas.coverage import Bounds
 from experiments.traffic_canvas.state import event_store
 from traffic_parser.city_boundary import CityBoundary
 from traffic_parser.geo import vector_margin_m
 from traffic_parser.history import ParserState
+from traffic_parser.live_profile import CITY_MAP_PATH
 from traffic_parser.road_event_tiles import RoadEventTile
 from traffic_parser.road_event_vector import VectorAccident
 from traffic_parser.vector_alerts import tile_point
 
+from .bot import TelegramHandlers
 from .delivery import Delivery
 from .health import MonitorHealth
 from .live import LiveDeliveryQueue
@@ -72,16 +74,50 @@ class FirstTextTests(unittest.IsolatedAsyncioTestCase):
         self.delivery = Delivery(self.store, Bounds(38.9, 45, 39.1, 45.1),
                                  attach_map_preview=True, require_complete_live_alerts=True)
 
-    def add_event(self, identifier):
+    def add_event(self, identifier, **fields):
         event = {
             "trfev": identifier, "source": "yandex_live", "origin": "live", "confirmed": True,
             "observation_valid": True, "location": {"coordinates": {"latitude": 45.03, "longitude": 38.98}},
-            "event_url": f"https://yandex.com/maps/35/krasnodar/traffic/?ll=39.01,45.04&trfev={identifier}",
+            "event_url": f"https://yandex.com{CITY_MAP_PATH}/traffic/?ll=39.01,45.04&trfev={identifier}",
+            **fields,
         }
         with event_store(self.store.live_parser_path) as db, db:
             ParserState(db, None, "yandex_live")
             db.execute("INSERT INTO parser_events (trfev, payload) VALUES (?, ?)", (identifier, json.dumps(event)))
         self.assertTrue(self.store.enqueue("live:" + identifier, event, initial_text=True))
+
+    @patch("traffic_bot.bot.CITY_SLUG", "novorossiysk")
+    @patch("traffic_bot.delivery.CITY_SLUG", "novorossiysk")
+    async def test_owner_start_recovers_only_fresh_explicit_chat_not_found(self):
+        handlers = TelegramHandlers(1, self.store, self.delivery.live_bounds)
+        handlers.delivery.wake_retry_queue = Mock()
+        now = datetime.now(timezone.utc)
+        for key in ("fresh", "old", "gone", "blocked", "unknown", "bad"):
+            version = now - timedelta(minutes=11 if key == "old" else 1)
+            self.add_event(key, data_freshness="confirmed", road_event_generation=version.isoformat())
+
+        async def reject(chat_id, reply_markup, **kwargs):
+            url = reply_markup.inline_keyboard[0][0].url
+            if "trfev=blocked" in url:
+                raise Forbidden("Forbidden: bot was blocked by the user")
+            if "trfev=unknown" in url:
+                raise NetworkError("read timeout")
+            if "trfev=bad" in url:
+                raise BadRequest("Bad Request: wrong file")
+            raise BadRequest("Bad Request: chat not found")
+
+        bot = SimpleNamespace(send_message=reject)
+        self.assertEqual(await handlers.delivery.send(bot, early=True), (0, 18))
+        with event_store(self.store.live_parser_path) as db, db:
+            db.execute("UPDATE parser_events SET status='REMOVED' WHERE trfev='gone'")
+        bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=7))
+        update = SimpleNamespace(effective_chat=SimpleNamespace(type="private", id=1), effective_user=SimpleNamespace(id=1))
+        for _ in range(2):
+            await handlers.start(update, SimpleNamespace(bot=bot))
+        handlers.delivery.wake_retry_queue.assert_called_once()
+        self.assertEqual([(key, chat) for key, chat, *_ in self.store.outstanding(False)], [("live:fresh", 1)])
+        self.assertEqual(await handlers.delivery.send(bot, early=True), (1, 0))
+        self.assertEqual(await handlers.delivery.send(bot, early=True), (0, 0))
 
     async def test_verified_vector_promotes_pending_boundary_text_only_once(self):
         tile = RoadEventTile(2491, 1474, 12)

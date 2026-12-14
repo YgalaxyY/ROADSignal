@@ -47,6 +47,7 @@ jobs:
             traffic_bot.test_view_report \
             traffic_bot.test_managed_runtime \
             traffic_parser.test_detail_photo \
+            traffic_parser.test_city_profile \
             traffic_parser.test_initial_coverage \
             traffic_parser.test_six_profiles \
             traffic_parser.test_window_schedule \
@@ -67,3 +68,6 @@ jobs:
               --live-profile "traffic_parser/yandex-live.$profile.toml" \
               --live-boundary captures/krasnodar-city-boundary.geojson
           done
+          mkdir -p "$RUNNER_TEMP/ROADSignal"
+          echo 'TELEGRAM_BOT_TOKEN=2:offline-config-only' > "$RUNNER_TEMP/ROADSignal/novorossiysk.env"
+          LOCALAPPDATA="$RUNNER_TEMP" ROADSIGNAL_CITY=novorossiysk python -m traffic_bot.city_live --check-config

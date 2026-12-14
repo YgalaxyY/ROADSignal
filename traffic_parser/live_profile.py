@@ -9,23 +9,26 @@ from urllib.parse import SplitResult, urlsplit
 from experiments.traffic_canvas.core import DetectorConfig
 from experiments.traffic_canvas.coverage import Bounds, MAX_LATITUDE
 
+from .city import CITY_ID, CITY_NAME, CITY_SLUG
 from .geo import Calibration
 
 
-ROUTES = {"/maps/35/krasnodar/probki", "/maps/35/krasnodar/traffic"}
+CITY_MAP_PATH = f"/maps/{CITY_ID}/{CITY_SLUG}"
+PROBKI_ROUTE = f"{CITY_MAP_PATH}/probki"
+ROUTES = {PROBKI_ROUTE, f"{CITY_MAP_PATH}/traffic"}
 HOST = "yandex.ru"
 PUBLIC_MAP_HOSTS = {HOST, "yandex.com"}
 REGIONAL_MAP_HOST = "yandex.com.tr"
-REGIONAL_TRAFFIC_ROUTE = "/maps/35/krasnodar/trafik"
+REGIONAL_TRAFFIC_ROUTE = f"{CITY_MAP_PATH}/trafik"
 # Local pacing for a one-page browser check. It is not a service limit.
 VIEW_MIN_INTERVAL_MS = 15_000
 
 
-def is_krasnodar_traffic_page(parts: SplitResult) -> bool:
+def is_city_traffic_page(parts: SplitResult) -> bool:
     path = parts.path.rstrip("/")
     return parts.scheme == "https" and (
         (parts.netloc in PUBLIC_MAP_HOSTS and path in ROUTES)
-        or (parts.netloc == REGIONAL_MAP_HOST and path in (REGIONAL_TRAFFIC_ROUTE, "/maps/35/krasnodar/probki"))
+        or (parts.netloc == REGIONAL_MAP_HOST and path in (REGIONAL_TRAFFIC_ROUTE, PROBKI_ROUTE))
     )
 
 
@@ -117,8 +120,8 @@ class LiveProfile:
             raw = tomllib.load(file)
         url = raw["url"]
         parts = urlsplit(url)
-        if not is_krasnodar_traffic_page(parts) or parts.query or parts.fragment:
-            raise ValueError("Укажите поддерживаемый базовый HTTPS URL дорожного слоя Краснодара без параметров.")
+        if not is_city_traffic_page(parts) or parts.query or parts.fragment:
+            raise ValueError(f"Укажите базовый HTTPS URL дорожного слоя для города {CITY_NAME} без параметров.")
         selectors = raw["selectors"]
         if not isinstance(selectors, dict):
             raise ValueError("Селекторы должны быть таблицей TOML.")

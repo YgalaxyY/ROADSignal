@@ -3,21 +3,36 @@
 import unittest
 from unittest.mock import Mock
 
-from .delivery import notification, photo_caption
-from .ui import local_place_hint
+from traffic_parser.city import CITY_CENTER, CITY_NAME, CITY_SLUG
+from traffic_parser.live_profile import CITY_MAP_PATH
+
+from .delivery import live_event_url, notification, photo_caption
+from .map_pause import recovery_prompt
+from .ui import local_place_hint, recipient_view
 
 
 class AlertTests(unittest.TestCase):
     def setUp(self):
         self.event = {
             "source": "yandex_live", "trfev": "test-alert",
-            "event_url": "https://yandex.ru/maps/35/krasnodar/traffic/?trfev=test-alert",
+            "event_url": f"https://yandex.ru{CITY_MAP_PATH}/traffic/?trfev=test-alert",
             "location": {
-                "coordinates": {"latitude": 45.03, "longitude": 39.03},
+                "coordinates": {"latitude": CITY_CENTER[0], "longitude": CITY_CENTER[1]},
                 "accuracy": "approximate", "accuracy_m": 264,
             },
             "card": {"shown_time": "12 декабря, 16:10", "description": "Left lane, middle lane."},
         }
+
+    def test_current_city_in_alerts_links_subscription_and_pause(self):
+        other = "35/krasnodar" if CITY_SLUG == "novorossiysk" else "970/novorossiysk"
+        text, links = notification(self.event)
+        self.assertIn(f"🚨 ДТП · {CITY_NAME}", text)
+        self.assertIn(CITY_MAP_PATH, links.inline_keyboard[0][0].url)
+        self.assertIn(CITY_NAME, recipient_view("active", True, True)[0])
+        self.assertIn(CITY_NAME, recovery_prompt({"reason": "CAPTCHA"}, "test")[0])
+        self.event["event_url"] = f"https://yandex.ru/maps/{other}/traffic/?trfev=test-alert"
+        self.assertIsNone(live_event_url(self.event))
+        self.assertNotIn(other, notification(self.event)[1].inline_keyboard[0][0].url)
 
     def test_initial_landmark_is_approximate_and_same_for_current_delivery(self):
         roads = Mock()
@@ -63,7 +78,7 @@ class AlertTests(unittest.TestCase):
         self.event.update(card={"address": "45.030000, 39.030000"}, estimated_near_boundary=True)
         text, _ = notification(self.event)
         self.assertIn("📍 Место указано на карте", text)
-        self.assertIn("у границы Краснодара указано приблизительно", text)
+        self.assertIn(f"у границы {CITY_NAME}а указано приблизительно", text)
         self.assertNotIn("45.03", text)
         self.assertNotIn("🚗", text)
         text, keyboard = notification({"source": "yandex_live", "status": "REMOVED"})

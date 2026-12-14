@@ -14,6 +14,7 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import ApplicationHandlerStop, CallbackQueryHandler, CommandHandler, MessageHandler, TypeHandler, filters
 
 from experiments.traffic_canvas.coverage import Bounds
+from traffic_parser.city import CITY_CENTER, CITY_NAME, CITY_SLUG
 from traffic_parser.city_boundary import CityBoundary
 
 from .delivery import Delivery, engineering_replay_available, run_engineering_replay, send_notification
@@ -31,8 +32,8 @@ DENIED = "Доступ только для администратора."
 LEGACY_DIAGNOSTIC_ACTIONS = {"tools", "demo", "demo_confirm", "test", "replay"}
 TEST_NOTIFICATION = {
     "origin": "delivery_test",
-    "location": {"address": "Контрольная точка в Краснодаре",
-                 "coordinates": {"latitude": 45.03547, "longitude": 38.975313}},
+    "location": {"address": f"Контрольная точка · {CITY_NAME}",
+                 "coordinates": {"latitude": CITY_CENTER[0], "longitude": CITY_CENTER[1]}},
 }
 STALE = "Эта кнопка устарела. Откройте актуальную карточку подписчика."
 PROTECTED = "Владелец управляет ботом. Его нельзя удалить или отключить."
@@ -180,6 +181,12 @@ class TelegramHandlers:
         if user_id == self.admin_id:
             self.pending_action = None
             await show(bot, user_id, *self.view("home"))
+            if self.live_configured and CITY_SLUG == "novorossiysk":
+                async with self.delivery.lock:
+                    queued = self.store.requeue_owner_chat(user_id)
+                if queued and self.delivery.wake_retry_queue is not None:
+                    self.delivery.wake_retry_queue()
+                    LOG.info("telegram_owner_chat_ready queued=%d", queued)
             return
         name = short_text(" ".join(update.effective_user.full_name.split()), 100) or None
         record = self.store.register_start(user_id, name)

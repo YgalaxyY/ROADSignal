@@ -2,6 +2,7 @@
 setlocal
 cd /d "%~dp0" || exit /b 1
 set "PYTHONUTF8=1"
+set "ROADSIGNAL_CITY=krasnodar"
 if not exist ".venv\Scripts\python.exe" (
     echo Missing .venv\Scripts\python.exe. See README.md.
     exit /b 1

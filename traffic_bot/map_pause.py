@@ -4,6 +4,8 @@ from datetime import datetime
 from hashlib import sha256
 from time import time
 
+from traffic_parser.city import CITY_NAME
+
 from .ui import KRASNODAR_TIME, back, button, field, keyboard, parse_time
 
 
@@ -36,7 +38,7 @@ def pause_summary(record):
 
 
 def pause_notice(record):
-    text = f"<b>Сбор ДТП приостановлен</b>\n{pause_summary(record)}\n\n"
+    text = f"<b>Сбор ДТП приостановлен</b> · {CITY_NAME}\n{pause_summary(record)}\n\n"
     if record.get("reason") == "CAPTCHA":
         text += ("Парсер прервал переход к проверке и закрыл свои окна. "
                  "В обычном Chrome карта может оставаться открытой.\n\n")
@@ -53,7 +55,7 @@ def recovery_prompt(record, token):
                      "После этого откройте /admin заново.")
         return "\n".join(lines), keyboard([back()])
     lines.extend(["Проверьте в обычном Chrome на ПК с парсером, что после этой остановки "
-                  "карта Краснодара загрузилась с включёнными дорожными событиями без ограничения.",
+                  f"карта {CITY_NAME}а загрузилась с включёнными дорожными событиями без ограничения.",
                   "", "Если проверка всё ещё видна, оставьте карту на паузе. "
                   "После подтверждения парсер сделает одну попытку запуска. "
                   "Сбор возобновится после полного свежего кадра города."])

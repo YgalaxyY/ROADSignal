@@ -19,7 +19,7 @@ from experiments.traffic_canvas.coverage import Bounds, project, unproject
 from experiments.traffic_canvas.probe import ACCIDENT_TITLES, BALLOON, FIELD, Coordinates, Location, decode_image, trfev_from_url
 
 from .geo import distance_m, verified_overview_location
-from .live_profile import REGIONAL_MAP_HOST, Camera, is_krasnodar_traffic_page
+from .live_profile import REGIONAL_MAP_HOST, Camera, is_city_traffic_page
 from .road_event_tiles import tiles_covering
 from .road_event_vector import decode_events
 from .vector_alerts import tile_point
@@ -112,7 +112,7 @@ def _target(event, *, recenter=False, retry_z16=False):
     if not identifier or not isinstance(source_url, str):
         return None
     parts = urlsplit(source_url)
-    if not is_krasnodar_traffic_page(parts) or trfev_from_url(source_url) != identifier:
+    if not is_city_traffic_page(parts) or trfev_from_url(source_url) != identifier:
         return None
     card = event.get("card") or {}
     stored = event.get("location") or {}
@@ -234,7 +234,7 @@ def matches_dpr(actual, expected):
 def read_card_geometry(adapter, page, camera, identifier, deadline, *, poll=True, probe=None):
     adapter.check_access(page)
     location = urlsplit(page.url)
-    if not is_krasnodar_traffic_page(location):
+    if not is_city_traffic_page(location):
         if probe is not None:
             probe["issue"] = "public_map_route"
         return None
@@ -276,7 +276,7 @@ def read_card_geometry(adapter, page, camera, identifier, deadline, *, poll=True
         probe.update({key: geometry.get(key) for key in ("issue", "visibility", "viewportWidth", "viewportHeight", "dpr")})
     if geometry.get("issue"):
         return None
-    if (not is_krasnodar_traffic_page(urlsplit(geometry["href"]))
+    if (not is_city_traffic_page(urlsplit(geometry["href"]))
             or not matches_camera(camera_from_url(geometry["href"]), camera)):
         return None
     return geometry
@@ -424,7 +424,7 @@ class DetailPreviewStepper(BackgroundMapPage):
             url = self.page.url
             # A recenter keeps the same verified public card in the same registered tab.
             return (self.viewport_prepared if url == "about:blank" else
-                    is_krasnodar_traffic_page(urlsplit(url)) and trfev_from_url(url) == self.target.identifier)
+                    is_city_traffic_page(urlsplit(url)) and trfev_from_url(url) == self.target.identifier)
         return (self.viewport_prepared and self.page is not None and not self.page.is_closed()
                 and self.page.url == "about:blank" and self.navigated_at is None and not self._expired())
 

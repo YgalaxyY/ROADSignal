@@ -17,7 +17,7 @@ from experiments.traffic_canvas.probe import decode_image, trfev_from_url
 
 from .browser import ViewSnapshot
 from .detail_preview import ANCHOR_MATCH_CSS, BackgroundMapPage, matches_css_box, matches_dpr
-from .live_profile import REGIONAL_MAP_HOST, is_krasnodar_traffic_page
+from .live_profile import REGIONAL_MAP_HOST, is_city_traffic_page
 from .overview_archive import CityOverviewArchive
 from .road_event_tiles import RoadEventTile, tiles_covering
 from .sector_plan import LOCAL_VIEWPORT, SIDEBAR_WIDTH_CSS
@@ -469,7 +469,7 @@ class SectorWatch:
             return None
         self.adapter.check_access(page)
         parts = urlsplit(page.url)
-        if parts.hostname != REGIONAL_MAP_HOST or not is_krasnodar_traffic_page(parts):
+        if parts.hostname != REGIONAL_MAP_HOST or not is_city_traffic_page(parts):
             self.window_issue = "map_route"
             return None
         actual = camera_from_url(page.url)

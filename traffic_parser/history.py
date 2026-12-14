@@ -13,7 +13,7 @@ from experiments.traffic_canvas.probe import trfev_from_url
 from experiments.traffic_canvas.state import SQLiteState
 
 from .geo import verified_overview_location
-from .live_profile import is_krasnodar_traffic_page
+from .live_profile import is_city_traffic_page
 
 
 MAX_DETAIL_ATTEMPTS = 3
@@ -373,7 +373,7 @@ class ParserState(SQLiteState):
             parts = urlsplit(event["event_url"])
         except ValueError:
             return None
-        if is_krasnodar_traffic_page(parts) and trfev_from_url(parts.geturl()) == identifier:
+        if is_city_traffic_page(parts) and trfev_from_url(parts.geturl()) == identifier:
             return event
         return None
 

@@ -19,11 +19,13 @@ from experiments.traffic_canvas.core import CycleConfig
 from experiments.traffic_canvas.coverage import Bounds
 from experiments.traffic_canvas.probe import decode_image
 from traffic_parser.city_boundary import CityBoundary
+from traffic_parser.city import CITY_NAME
 from traffic_parser.live_profile import LiveProfile
 from traffic_parser.osm_roads import OsmRoads
 from traffic_parser.sector_plan import SECTOR_MODES, sector_profiles
 
 from .bot import TelegramHandlers, log_update_error, show_id, telegram_id
+from .city_config import BOUNDARY, NOVOROSSIYSK, NOVOROSSIYSK_DATABASE, STOP_FILE, share_map_pause
 from .live import PHOTO_PILOT_CYCLES, LiveBrowserStartupError, LiveMonitor, ManagedLiveExit
 from .managed_runtime import run_managed
 from .telegram_transport import configure_telegram, direct_enabled
@@ -69,7 +71,7 @@ def polling_lock(bot_id: str):
         yield
 
 
-def settings(path: Path) -> dict[str, str]:
+def settings(path: Path, *, inherit=True) -> dict[str, str]:
     values = {}
     if path.is_file():
         for line in path.read_text(encoding="utf-8-sig").splitlines():
@@ -79,7 +81,19 @@ def settings(path: Path) -> dict[str, str]:
                 if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
                     value = value[1:-1]
                 values[key] = value
-    return {key: os.environ.get(key, values.get(key, "")).strip() for key in SETTING_NAMES}
+    environment = os.environ if inherit else {}
+    return {key: environment.get(key, values.get(key, "")).strip() for key in SETTING_NAMES}
+
+
+def novorossiysk_settings(config, local_app_data):
+    if not local_app_data or not Path(local_app_data).is_absolute():
+        raise ValueError("Не задан каталог LOCALAPPDATA.")
+    path = Path(local_app_data) / "ROADSignal" / "novorossiysk.env"
+    token = settings(path, inherit=False)["TELEGRAM_BOT_TOKEN"]
+    if not token or token.partition(":")[0] == config["TELEGRAM_BOT_TOKEN"].partition(":")[0]:
+        raise ValueError("В novorossiysk.env нужен токен отдельного бота Новороссийска.")
+    return dict(config, TELEGRAM_BOT_TOKEN=token, TELEGRAM_DB_PATH=str(NOVOROSSIYSK_DATABASE),
+                TELEGRAM_LIVE_BOUNDS="")
 
 
 async def scan_publications(token, monitor, *, once):
@@ -149,8 +163,15 @@ def main():
         args.owner_only = True
     try:
         config = settings(Path(".env"))
+        if NOVOROSSIYSK:
+            if (args.managed_stop_file != STOP_FILE or args.live_boundary != BOUNDARY
+                    or args.north_sector or args.sectors or not args.require_complete_live_alerts):
+                parser.error("Используйте start_novorossiysk_live.cmd для отдельного запуска города.")
+            config = novorossiysk_settings(config, os.environ.get("LOCALAPPDATA"))
     except (OSError, UnicodeError):
-        parser.error("Не удалось прочитать .env в UTF-8.")
+        parser.error("Не удалось прочитать файл настроек бота в UTF-8.")
+    except ValueError as error:
+        parser.error(str(error))
     token = config["TELEGRAM_BOT_TOKEN"]
     if not token:
         parser.error("Укажите TELEGRAM_BOT_TOKEN в .env или переменной окружения.")
@@ -169,6 +190,9 @@ def main():
         except (TypeError, ValueError):
             parser.error("TELEGRAM_LIVE_BOUNDS принимает границы west,south,east,north через запятую.")
     db_path = Path(config["TELEGRAM_DB_PATH"] or "telegram-demo.db")
+    if not NOVOROSSIYSK and db_path.resolve() == NOVOROSSIYSK_DATABASE.resolve():
+        parser.error("База Новороссийска зарезервирована для отдельного бота.")
+    first_city_start = NOVOROSSIYSK and not db_path.exists()
     publications = None
     if args.publication_config is not None:
         db_path = PUBLICATION_DB_PATH
@@ -193,8 +217,11 @@ def main():
             if args.owner_only or managed_live:
                 if not config["TELEGRAM_DB_PATH"]:
                     raise ValueError("Укажите подготовленную базу LIVE в TELEGRAM_DB_PATH.")
-                check_owner_database(db_path, admin_id, allow_other_recipients=managed_live)
+                if not first_city_start:
+                    check_owner_database(db_path, admin_id, allow_other_recipients=managed_live)
             profile = LiveProfile.load(args.live_profile)
+            if NOVOROSSIYSK:
+                live_bounds = profile.overview
             if args.sectors:
                 sector_profile = sector_profiles(profile, args.sectors)
             if args.north_sector:
@@ -241,6 +268,7 @@ def main():
             parser.error("Не удалось прочитать существующую базу получателей LIVE.")
     if args.check_config:
         if managed_live:
+            print(f"Город · {CITY_NAME} · {db_path}")
             print("Telegram · " + ("напрямую" if direct_enabled() else "системный маршрут"))
         if args.sectors:
             for name, view in sector_profile.items():
@@ -275,8 +303,10 @@ def main():
                 db_path.parent.mkdir(parents=True, exist_ok=True)
                 create_publication_owner = publications is not None and not db_path.exists()
                 store = TelegramStore(db_path, roads=roads)
-                if create_publication_owner:
-                    store.add(admin_id)
+                if create_publication_owner or first_city_start:
+                    store.add(admin_id, only_new=True)
+                if NOVOROSSIYSK:
+                    share_map_pause()
                 handlers = TelegramHandlers(admin_id, store, live_bounds, live_enabled=live_args is not None,
                                             owner_only=args.owner_only, publications_enabled=publications is not None,
                                             attach_map_preview=live_args is not None and live_args[0].attach_map_preview,

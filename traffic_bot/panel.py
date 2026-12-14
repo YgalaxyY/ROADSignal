@@ -3,6 +3,8 @@
 import logging
 import sqlite3
 
+from traffic_parser.city import CITY_NAME
+
 from .delivery import engineering_replay_available, event_place
 from .map_pause import pause_button, pause_summary
 from .monitor_status import diagnostics, window_status
@@ -112,7 +114,7 @@ def system_view(view, store, mode, phase, cycle, *, owner_id, owner_only, note=N
         audience = "только владелец" if owner_only else "владелец и активные подписчики"
         lines = [
             "<b>ROADSignal Control</b> · Панель администратора" if view == "home" else "<b>Состояние системы</b>", "",
-            f"Приложение · {app}", f"Режим · <b>{mode}</b>", f"Яндекс Карты · {source}",
+            f"Город · <b>{CITY_NAME}</b>", f"Приложение · {app}", f"Режим · <b>{mode}</b>", f"Яндекс Карты · {source}",
             f"Последний успешный цикл · {success}", "",
             f"<b>Рассылка · {sending_text}</b>", f"Аудитория · {audience}",
             f"Владелец · {owner}", f"Активных получателей · {recipients.get('active', 0)} без владельца",

@@ -11,7 +11,7 @@ from experiments.traffic_canvas.probe import Location, trfev_from_url
 from .detail_preview import DetailPreviewStepper
 from .geo import verified_overview_location
 from .history import MAX_DETAIL_ATTEMPTS, MAX_REFINEMENT_ATTEMPTS, same_covered_area
-from .live_profile import Camera, is_krasnodar_traffic_page
+from .live_profile import Camera, is_city_traffic_page
 from .yandex import (
     ROAD_EVENT_MAX_AGE, ROAD_EVENT_REFRESH_SECONDS, SECTOR_ZOOMS,
     camera_from_url, matches_camera,
@@ -156,7 +156,7 @@ class SectorRefinement:
                 or not verified_overview_location(event) or not isinstance(url, str)):
             return False
         try:
-            if not is_krasnodar_traffic_page(urlsplit(url)) or trfev_from_url(url) != identifier:
+            if not is_city_traffic_page(urlsplit(url)) or trfev_from_url(url) != identifier:
                 return False
             observed = datetime.fromisoformat(event.get("observed_at") or "")
             version = datetime.fromisoformat(event.get("road_event_generation") or "")

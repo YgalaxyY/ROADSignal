@@ -19,16 +19,14 @@ from time import monotonic, sleep
 from traffic_parser.sector_plan import SECTOR_MODES
 
 from .__main__ import PollingInUse, check_owner_database, polling_lock, settings
+from .city_config import (BOUNDARY, CAPTURES, CITY_PROFILES, DATABASE, NOVOROSSIYSK, NOVOROSSIYSK_DATABASE,
+                          STOP_FILE, share_map_pause)
 from .live import ManagedLiveExit
 from .watchdog import GRACE_SECONDS, terminate_worker_tree, worker_watchdog
 
 
 LOG = logging.getLogger(__name__)
-CAPTURES = Path("captures")
-DATABASE = CAPTURES / "telegram-live-owner-test.db"
-STOP_FILE = CAPTURES / "city-live.stop"
-INSTANCE = "city-live-supervisor"
-CITY_PROFILES = {11: "traffic_parser/yandex-live.krasnodar.toml", 12: "traffic_parser/yandex-live.krasnodar-z12.toml"}
+INSTANCE = f"{STOP_FILE.stem}-supervisor"
 START_DELAY = 5
 MAX_DELAY = 120
 STABLE_RUN_SECONDS = 600
@@ -111,7 +109,7 @@ def worker_command(*, owner_only=False, overview_zoom=11, north_sector=False, se
     command = [
         sys.executable, "-m", "traffic_bot", "--quiet-first-pass",
         "--require-complete-live-alerts", "--live-profile", CITY_PROFILES[overview_zoom],
-        "--live-boundary", str(CAPTURES / "krasnodar-city-boundary.geojson"), "--channel", "chrome", "--headed",
+        "--live-boundary", str(BOUNDARY), "--channel", "chrome", "--headed",
         "--managed-stop-file", str(stop_file),
     ]
     if owner_only:
@@ -140,6 +138,11 @@ def run_worker(command, stop_file=STOP_FILE, *, require_pause=False):
                 try:
                     result = worker.wait(timeout=1)
                 except subprocess.TimeoutExpired:
+                    if NOVOROSSIYSK:
+                        try:
+                            share_map_pause()
+                        except (OSError, sqlite3.Error, ValueError) as error:
+                            LOG.warning("map_pause_sync_failed error=%s", type(error).__name__)
                     now = monotonic()
                     manual = manual or stop_file.exists()
                     if not manual and not watchdog.restart_requested:
@@ -245,7 +248,11 @@ def main():
         parser.error("Для остановки используйте --stop, а для отдельного пилота добавьте --owner-pilot-db PATH.")
     supervisor = CITY
     owner_only = args.owner_only or args.owner_pilot_db is not None
-    if args.overview_zoom is None:
+    if NOVOROSSIYSK:
+        if args.north_sector or args.sectors or args.owner_pilot_db:
+            parser.error("Новороссийск использует отдельную городскую базу и обзор z12 без участков Краснодара.")
+        args.overview_zoom = 12
+    elif args.overview_zoom is None:
         if not owner_only and not args.north_sector and not args.stop:
             args.sectors = args.sectors or "districts"
         args.overview_zoom = 12 if args.sectors else 11
@@ -253,10 +260,12 @@ def main():
         parser.error("Для --sectors укажите --overview-zoom 12.")
     if args.owner_pilot_db is not None:
         database = args.owner_pilot_db.resolve()
-        if database == DATABASE.resolve():
+        if database in (DATABASE.resolve(), NOVOROSSIYSK_DATABASE.resolve()):
             parser.error("Для --owner-pilot-db укажите отдельную базу пилота.")
         supervisor = pilot_supervisor(database)
-    os.environ.update(TELEGRAM_DB_PATH=str(supervisor.database), TELEGRAM_LIVE_BOUNDS="38.76,44.96,39.16,45.19")
+    os.environ["TELEGRAM_DB_PATH"] = str(supervisor.database)
+    if not NOVOROSSIYSK:
+        os.environ["TELEGRAM_LIVE_BOUNDS"] = "38.76,44.96,39.16,45.19"
     if args.owner_pilot_db is not None and not args.stop:
         try:
             check_owner_database(supervisor.database, int(settings(Path(".env"))["TELEGRAM_ADMIN_ID"]))

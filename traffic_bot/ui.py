@@ -8,6 +8,7 @@ from html import escape
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from experiments.traffic_canvas.probe import Coordinates
+from traffic_parser.city import CITY_NAME
 from traffic_parser.geo import verified_overview_location
 from traffic_parser.osm_roads import OsmRoads
 
@@ -223,4 +224,4 @@ def recipient_view(status, monitor_available, sending, *, monitor_starting=False
             "disabled": ("Подписка отключена", "Возобновить её может администратор."),
             "declined": ("Заявка отклонена", "Уточнить решение можно у администратора."),
         }.get(status, ("Подключение к ROADSignal", "Отправьте /start, чтобы подать заявку."))
-    return f"<b>{title}</b>\n\n{detail}\n\n{OSM_DATA_CREDIT}", None
+    return f"<b>{title}</b> · {CITY_NAME}\n\n{detail}\n\n{OSM_DATA_CREDIT}", None

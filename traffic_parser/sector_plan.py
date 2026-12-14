@@ -6,7 +6,8 @@ from urllib.parse import urlsplit
 
 from experiments.traffic_canvas.coverage import Bounds, project, unproject
 
-from .live_profile import Camera, LiveProfile, REGIONAL_MAP_HOST, is_krasnodar_traffic_page
+from .city import CITY_SLUG
+from .live_profile import Camera, LiveProfile, REGIONAL_MAP_HOST, is_city_traffic_page
 from .yandex import GRID_EDGE_X_CSS, GRID_EDGE_Y_CSS, SECTOR_ZOOMS, YandexMapAdapter
 
 
@@ -55,8 +56,10 @@ def _north() -> LiveProfile:
 
 def sector_profiles(city: LiveProfile, mode: str) -> dict[str, LiveProfile]:
     """Return secondary views only. The six-view mode includes the main city camera."""
+    if CITY_SLUG != "krasnodar":
+        raise ValueError("Дополнительные участки настроены только для Краснодара.")
     parts = urlsplit(city.url)
-    if (parts.hostname != REGIONAL_MAP_HOST or not is_krasnodar_traffic_page(parts)
+    if (parts.hostname != REGIONAL_MAP_HOST or not is_city_traffic_page(parts)
             or parts.query or parts.fragment or city.min_interval_ms <= 0):
         raise ValueError("Нужен городской профиль дорожных событий Краснодара с допустимым интервалом.")
     if mode == "north":

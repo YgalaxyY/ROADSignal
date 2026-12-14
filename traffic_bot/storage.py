@@ -5,7 +5,7 @@ import sqlite3
 import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -13,7 +13,7 @@ from experiments.traffic_canvas.core import MAX_MAP_PREVIEW_BYTES
 from traffic_parser.history import utc_now
 from traffic_parser.osm_roads import OsmRoads
 
-from .ui import local_place_hint, message_place_key
+from .ui import local_place_hint, message_place_key, parse_time
 
 
 MAX_PUBLICATION_SEND_ATTEMPTS = 8
@@ -73,6 +73,15 @@ def is_live_alert(event_key: str, event: dict) -> bool:
     return (isinstance(identifier, str) and bool(identifier.strip()) and event_key == f"live:{identifier}"
             and event.get("source") == "yandex_live" and event.get("origin") == "live"
             and event.get("confirmed") is True)
+
+
+def _fresh_owner_alert(event: dict | None) -> bool:
+    if not event or event.get("event_status") != "ACTIVE" or event.get("removed_at"):
+        return False
+    generation = parse_time(event.get("road_event_generation"), require_offset=True)
+    return (generation is not None and event.get("data_freshness") == "confirmed"
+            and event.get("observation_valid") is True
+            and timedelta() <= datetime.now(timezone.utc) - generation <= timedelta(minutes=10))
 
 
 def is_publication_alert(event_key: str, event: dict) -> bool:
@@ -592,12 +601,28 @@ class TelegramStore:
                     AND (? IS NULL OR chat_id <> ?)
             """, (_observation_cutoff(observed_at), exclude_recipient_id, exclude_recipient_id))
 
+    def requeue_owner_chat(self, owner_id: int) -> int:
+        """A successful private /start resolves only a previous explicit chat-not-found error."""
+        with self.connection() as db:
+            keys = [row[0] for row in db.execute("""
+                SELECT event_key FROM telegram_deliveries
+                WHERE chat_id = ? AND event_key GLOB 'live:?*'
+                    AND status = 'failed' AND last_error = 'ChatNotFound'
+            """, (owner_id,))]
+            events = self._live_events(keys)
+            return db.executemany("""
+                UPDATE telegram_deliveries SET status = 'pending', retry_not_before = ?, initial_text = 1
+                WHERE event_key = ? AND chat_id = ? AND status = 'failed' AND last_error = 'ChatNotFound'
+                    AND message_id IS NULL AND sent_at IS NULL AND telegram_message_at IS NULL
+                    AND observed_only = 0 AND chat_id IN (SELECT chat_id FROM telegram_recipients WHERE active = 1)
+            """, ((time.time(), key, owner_id) for key, event in events.items() if _fresh_owner_alert(event))).rowcount
+
     def outstanding(self, include_failed: bool, *, observed_ids=(), only_event_key: str | None = None,
                     initial_text_only=False, allow_observed_initial=False):
         observed_keys = {f"live:{identifier}" for identifier in observed_ids}
         with self.connection() as db:
             rows = db.execute("""
-                SELECT d.event_key, d.chat_id, e.payload, d.observed_only, d.initial_text, d.retry_not_before
+                SELECT d.event_key, d.chat_id, e.payload, d.observed_only, d.initial_text, d.retry_not_before, d.last_error
                 FROM telegram_deliveries AS d JOIN telegram_events AS e USING (event_key)
                 WHERE (d.status = 'pending' OR (? AND d.status = 'failed' AND d.last_error IS NOT 'delivery_unconfirmed'))
                     AND coalesce(d.retry_not_before, 0) <= ?
@@ -611,11 +636,13 @@ class TelegramStore:
         if initial_text_only:
             rows = [row for row in rows
                     if (row[4] and not row[3]) or (allow_observed_initial and row[0] in observed_keys)]
-        queued = {key: json.loads(payload) for key, _, payload, _, _, _ in rows}
+        queued = {key: json.loads(payload) for key, _, payload, *_ in rows}
         latest = self._live_events(key for key, event in queued.items() if is_live_alert(key, event))
         result = []
-        for key, chat_id, payload, observed_only, initial_text, retry_at in rows:
+        for key, chat_id, payload, observed_only, initial_text, retry_at, last_error in rows:
             event = latest.get(key)
+            if last_error == "ChatNotFound" and not _fresh_owner_alert(event):
+                continue
             if (initial_text_only or (retry_at is not None and key.startswith("live:"))) and event is None:
                 continue
             if observed_only:

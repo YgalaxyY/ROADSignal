@@ -28,8 +28,8 @@ from experiments.traffic_canvas.probe import (
 from .browser import Measurements, NavigationHTTPError, ViewSnapshot, click_point, network_error_code
 from .geo import OVERVIEW_CITY_MARGIN_M, distance_m, verified_overview_location
 from .live_profile import (
-    PUBLIC_MAP_HOSTS, REGIONAL_MAP_HOST, REGIONAL_TRAFFIC_ROUTE, ROUTES, Camera, LivePermit,
-    is_krasnodar_traffic_page,
+    CITY_MAP_PATH, PUBLIC_MAP_HOSTS, REGIONAL_MAP_HOST, REGIONAL_TRAFFIC_ROUTE, ROUTES, Camera, LivePermit,
+    is_city_traffic_page,
 )
 from .osm_roads import OsmRoads
 from .road_event_tiles import RoadEventTiles, fractional_row, tiles_covering
@@ -202,7 +202,7 @@ class FreshCardReader:
         identifier = trfev_from_url(url)
         if card is None:
             return {"status": "not_accident", "trfev": None, "card": None}
-        if identifier and identifier != previous and is_krasnodar_traffic_page(urlsplit(url)):
+        if identifier and identifier != previous and is_city_traffic_page(urlsplit(url)):
             return {"status": "ok", "trfev": identifier, "card": asdict(card), "event_url": url}
         return CARD_ERROR
 
@@ -305,7 +305,7 @@ class YandexMapAdapter:
             return None
         parts = urlsplit(url)
         if (parts.scheme != "https" or parts.netloc != self.marker_lookup_host
-                or parts.path.rstrip("/") != "/maps/35/krasnodar"):
+                or parts.path.rstrip("/") != CITY_MAP_PATH):
             return None
         query = parse_qs(parts.query, keep_blank_values=True)
         if query.get("mode") != ["whatshere"] or "trfev" in query:
@@ -321,7 +321,7 @@ class YandexMapAdapter:
 
     def allowed_page(self, url):
         parts = urlsplit(url)
-        if is_krasnodar_traffic_page(parts) or self.marker_place_point(url) is not None:
+        if is_city_traffic_page(parts) or self.marker_place_point(url) is not None:
             return True
         # The service first redirects to the regional host, then localizes the same map's path.
         return (self.permit is not None and parts.scheme == "https"
@@ -655,7 +655,7 @@ class YandexMapAdapter:
             parts = urlsplit(page.url)
             base = (parts._replace(query="", fragment="").geturl()
                     if (self.profile.grid is not None or self.profile.overview is not None)
-                    and is_krasnodar_traffic_page(parts) else self.profile.url)
+                    and is_city_traffic_page(parts) else self.profile.url)
             response = self.navigate(page, page.goto, f"{base}?{query}")
         self.check_access(page)
         return response
@@ -1258,7 +1258,7 @@ class YandexMapsSource:
                 controller.page, controller.region, x, y, self.card_timeout_ms,
                 camera_matches=lambda: controller.camera_matches(snapshot),
             )
-            if (not is_krasnodar_traffic_page(urlsplit(controller.page.url))
+            if (not is_city_traffic_page(urlsplit(controller.page.url))
                     or not controller.camera_matches(snapshot)):
                 controller.reload_required = True
         except LocationLookupHalted:
@@ -1336,7 +1336,7 @@ class YandexMapsSource:
         """Capture a close view with the exact public incident card if the icon is missing."""
         parts = urlsplit(event.get("event_url") or "")
         identifier = event["trfev"]
-        if not is_krasnodar_traffic_page(parts) or trfev_from_url(parts.geturl()) != identifier:
+        if not is_city_traffic_page(parts) or trfev_from_url(parts.geturl()) != identifier:
             return None
         controller = self.controller
         adapter, page = controller.adapter, controller.page
@@ -1515,7 +1515,7 @@ class YandexMapsSource:
             return
         identifier = reply["trfev"]
         parts = urlsplit(reply.get("event_url") or "")
-        if not identifier or not is_krasnodar_traffic_page(parts) or trfev_from_url(parts.geturl()) != identifier:
+        if not identifier or not is_city_traffic_page(parts) or trfev_from_url(parts.geturl()) != identifier:
             return
         camera = detail.view
         center = Coordinates(camera.latitude, camera.longitude)
@@ -1565,7 +1565,7 @@ class YandexMapsSource:
                 or not snapshot.camera.get("overview_projection_verified")):
             return None
         url = reply.get("event_url") or ""
-        if not is_krasnodar_traffic_page(urlsplit(url)) or trfev_from_url(url) != reply["trfev"]:
+        if not is_city_traffic_page(urlsplit(url)) or trfev_from_url(url) != reply["trfev"]:
             return None
         point = self.overview_focus_hint(snapshot, hit.x, hit.y)
         bounds = Bounds(**snapshot.camera["sector_bounds"])
@@ -1769,7 +1769,7 @@ class YandexMapsSource:
         def verify():
             adapter.check_access(page)
             url = page.url
-            if trfev_from_url(url) != card["trfev"] or not is_krasnodar_traffic_page(urlsplit(url)):
+            if trfev_from_url(url) != card["trfev"] or not is_city_traffic_page(urlsplit(url)):
                 return None
             if (camera_from_url(url) != reference.view or not adapter.ready(page)
                     or page.viewport_size != viewport
@@ -1870,8 +1870,8 @@ class YandexMapsSource:
         try:
             current_url = page.url
             current = urlsplit(current_url)
-            if (not is_krasnodar_traffic_page(target) or trfev_from_url(overview_url)
-                    or not is_krasnodar_traffic_page(current) or not card["trfev"]
+            if (not is_city_traffic_page(target) or trfev_from_url(overview_url)
+                    or not is_city_traffic_page(current) or not card["trfev"]
                     or trfev_from_url(current_url) != card["trfev"] or current_url != self.snapshot.camera["url"]
                     or (target.netloc, target.path) != (current.netloc, current.path)
                     or camera_from_url(overview_url) != self.snapshot.view
@@ -1920,7 +1920,7 @@ class YandexMapsSource:
                 current = controller.capture(previous.view, self.timings, current_view=True)
                 if (current.available and current.view == previous.view
                         and current.camera.get("capture_box_css") == previous.camera.get("capture_box_css")
-                        and is_krasnodar_traffic_page(urlsplit(current.camera["url"]))
+                        and is_city_traffic_page(urlsplit(current.camera["url"]))
                         and not trfev_from_url(current.camera["url"])
                         and controller.camera_matches(previous)):
                     return current
@@ -1928,7 +1928,7 @@ class YandexMapsSource:
 
     def overview_is_current(self):
         url = self.controller.page.url
-        return is_krasnodar_traffic_page(urlsplit(url)) and not trfev_from_url(url)
+        return is_city_traffic_page(urlsplit(url)) and not trfev_from_url(url)
 
     def overview_recheck_at(self):
         if self.incomplete_recheck_at is not None:
@@ -2385,7 +2385,7 @@ class YandexMapsSource:
         """Corroborate visual absence through the same public link the recipient gets."""
         identifier = event["trfev"]
         parts = urlsplit(event.get("event_url") or "")
-        if not is_krasnodar_traffic_page(parts) or trfev_from_url(parts.geturl()) != identifier:
+        if not is_city_traffic_page(parts) or trfev_from_url(parts.geturl()) != identifier:
             return False
         location = event.get("location")
         detail_zoom = self.profile.detail_zoom if self.profile.overview is not None and location else None
@@ -2441,7 +2441,7 @@ class YandexMapsSource:
                     break
                 coverage = adapter.road_event_tiles.inspect(required)
                 view = None
-                if current_id or card_visible or not is_krasnodar_traffic_page(current):
+                if current_id or card_visible or not is_city_traffic_page(current):
                     reason = "card_link_not_cleared"
                 elif current.hostname != parts.hostname or not matches_camera(camera_from_url(page.url), camera):
                     reason = "view_changed"
@@ -3050,7 +3050,7 @@ class YandexMapsSource:
 
         def visible_identifier(surface):
             href = surface["href"]
-            return trfev_from_url(href) if href and is_krasnodar_traffic_page(urlsplit(href)) else None
+            return trfev_from_url(href) if href and is_city_traffic_page(urlsplit(href)) else None
 
         adapter.check_access(page)
         if trfev_from_url(page.url) or not controller.camera_matches(overview):

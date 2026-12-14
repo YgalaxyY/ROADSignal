@@ -18,9 +18,10 @@ from telegram.error import BadRequest, ChatMigrated, Conflict, Forbidden, Invali
 from experiments.traffic_canvas.coverage import Bounds
 from experiments.traffic_canvas.probe import trfev_from_url
 from traffic_parser.card_text import MONTHS_RU, russian_time_label
+from traffic_parser.city import CITY_SLUG
 from traffic_parser.city_boundary import CityBoundary
 from traffic_parser.geo import verified_overview_location
-from traffic_parser.live_profile import is_krasnodar_traffic_page
+from traffic_parser.live_profile import is_city_traffic_page
 from traffic_parser.sources import DEFAULT_REPLAY_MANIFEST
 
 from .alerts import live_notification
@@ -77,7 +78,7 @@ def live_event_url(event: dict) -> str | None:
     if not identifier or not isinstance(url, str) or any(char.isspace() for char in url):
         return None
     try:
-        if is_krasnodar_traffic_page(urlsplit(url)) and trfev_from_url(url) == identifier:
+        if is_city_traffic_page(urlsplit(url)) and trfev_from_url(url) == identifier:
             return url
     except ValueError:
         return None
@@ -503,6 +504,9 @@ class Delivery:
                         failed += 1
                         return
                     if isinstance(error, (Forbidden, BadRequest, InvalidToken, ChatMigrated, Conflict)):
+                        if (CITY_SLUG == "novorossiysk" and live_alert and isinstance(error, BadRequest)
+                                and str(error).casefold().removeprefix("bad request: ").strip() == "chat not found"):
+                            kind = "ChatNotFound"
                         if single_attempt:
                             self.store.defer_delivery(kind, event_key=event_key, chat_id=chat_id, manual_only=True)
                         else:

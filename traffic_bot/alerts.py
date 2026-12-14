@@ -3,6 +3,7 @@
 import re
 
 from traffic_parser.card_text import card_lane_note, russian_card_text
+from traffic_parser.city import CITY_NAME
 
 from .ui import display_observed_duration, display_time, event_place, field
 
@@ -39,13 +40,13 @@ def _place_line(event: dict, has_map: bool) -> str:
 
 def live_notification(event: dict, *, has_map: bool, description_limit: int) -> str:
     removed = (event.get("event_status") or event.get("status")) == "REMOVED"
-    title = "✅ ДТП снято с карты" if removed else "🚨 ДТП · Краснодар"
+    title = f"✅ ДТП снято с карты · {CITY_NAME}" if removed else f"🚨 ДТП · {CITY_NAME}"
     sections = [f"<b>{title}</b>"]
     details = []
     if place := _place_line(event, has_map):
         details.append(place)
     if event.get("estimated_near_boundary"):
-        details.append("Место у границы Краснодара указано приблизительно.")
+        details.append(f"Место у границы {CITY_NAME}а указано приблизительно.")
     description = russian_card_text(event.get("card") or {}).get("description")
     if lane := card_lane_note(description):
         details.append(f"🚗 {lane}")
