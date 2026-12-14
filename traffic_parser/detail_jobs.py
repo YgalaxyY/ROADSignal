@@ -82,6 +82,11 @@ class CityDetailJobs:
         self.photo_wait_logged_at = None
         self.stepper.close()
 
+    def checking_map(self):
+        # A recovery check needs only the primary view. Do not start sector
+        # or photo navigation before the bot has accepted a fresh city frame.
+        return isinstance(getattr(self.source.controller.adapter, "resuming", None), dict)
+
     def sector_click_ready(self, now):
         return bool(self.reader is not None and self.reader.awaiting_click
                     and (self.reader.unread or now < self.sector_priority_until))
@@ -156,7 +161,7 @@ class CityDetailJobs:
         return serviced
 
     def service_before_capture(self, *, first_read_waiting=False, known_startup=False):
-        if self.windows is not None:
+        if self.windows is not None or self.checking_map():
             return
         source = self.source
         sector = self.sector
@@ -479,7 +484,7 @@ class CityDetailJobs:
         return None
 
     def background_before_city(self, now, *, overdue_background_only=False, overdue_sector_only=False):
-        if self.windows is not None:
+        if self.windows is not None or self.checking_map():
             return None
         if overdue_sector_only:
             return self.overdue_sector_refresh(now, recovery=True)
@@ -562,7 +567,7 @@ class CityDetailJobs:
                  "shared_cooldown_s=%.2f", identifier, full, identifier in confirmed, reused, max(0, next_action - now))
 
     def tick(self, *, full, observed_ids, removed_ids):
-        if self.stop_event is not None and self.stop_event.is_set():
+        if (self.stop_event is not None and self.stop_event.is_set()) or self.checking_map():
             return False
         try:
             self.source.controller.adapter.check_halted()

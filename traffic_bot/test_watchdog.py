@@ -11,11 +11,110 @@ from contextlib import closing, nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from . import city_live
-from .city_config import share_map_pause
+from . import city_config, city_live
+from .city_config import can_probe_map, share_map_pause
 from .storage import TelegramStore
 from .live import LiveMonitor
 from .watchdog import BOT, FULL, GENERATION, RESTART, Watchdog, WorkerProgress, worker_watchdog
+
+
+class PairedMapResumeTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.first, self.second = [TelegramStore(Path(directory.name, name)) for name in ("first.db", "second.db")]
+        self.paths = self.first.path, self.second.path
+        self.enterContext(patch.multiple(city_config, KRASNODAR_DATABASE=self.first.path,
+                                         NOVOROSSIYSK_DATABASE=self.second.path))
+
+    def write(self, store, **fields):
+        record = {**(store.live_restriction() or {}), **fields}
+        with store.connection() as db:
+            db.execute("UPDATE telegram_settings SET live_restriction=? WHERE slot=1", (json.dumps(record),))
+        return record
+
+    def test_leader_resumes_first_and_a_repeat_replaces_old_copy(self):
+        source, follower = self.second, self.first
+        source.set_live_restriction("CAPTCHA")
+        original = self.write(source, recovery_attempt=2, auto_retry_at=211)
+        share_map_pause(*self.paths)
+        self.assertNotIn("recovery_attempt", follower.live_restriction())
+        self.assertNotIn("auto_retry_at", follower.live_restriction())
+        copy = self.write(follower, recovery_attempt=1, auto_retry_at=125)
+        share_map_pause(*self.paths)
+        self.assertEqual(follower.live_restriction(), copy)
+        self.assertTrue(can_probe_map(source.path, original))
+        self.assertFalse(can_probe_map(follower.path, copy))
+        source.set_live_restriction("HTTP 429", retry_after="120")
+        self.assertFalse(can_probe_map(source.path, original))
+        self.assertFalse(can_probe_map(follower.path, copy))
+        share_map_pause(*self.paths)
+        latest = source.live_restriction()
+        self.assertEqual(follower.live_restriction(), dict(latest, other_city=True))
+        self.assertFalse(follower.clear_live_restriction(copy))
+        self.assertFalse(can_probe_map(source.path, latest))
+        with patch.object(city_config, "time", return_value=latest["retry_not_before"] + 1):
+            self.assertTrue(can_probe_map(source.path, latest))
+            self.assertFalse(can_probe_map(follower.path, follower.live_restriction()))
+            self.assertTrue(source.clear_live_restriction(latest))
+            share_map_pause(*self.paths)
+            self.assertIsNone(source.live_restriction())
+            self.assertFalse(can_probe_map(follower.path, copy))
+            self.assertTrue(can_probe_map(follower.path, follower.live_restriction()))
+
+    def test_simultaneous_stops_preserve_later_deadline_and_choose_one_leader(self):
+        a = self.write(self.first, observed_at="2026-12-14T11:00:00+03:00", reason="HTTP 429",
+                       retry_not_before=300, recovery_attempt=2)
+        b = self.write(self.second, observed_at="2026-12-14T08:00:01Z", reason="CAPTCHA", recovery_attempt=3)
+        with patch.object(city_config, "time", return_value=299):
+            self.assertFalse(can_probe_map(self.first.path, a))
+            self.assertFalse(can_probe_map(self.second.path, b))
+            share_map_pause(*self.paths)
+            for store in (self.first, self.second):
+                pause = store.live_restriction()
+                self.assertEqual(pause["reason"], "CAPTCHA")
+                self.assertEqual(pause["retry_not_before"], 300)
+                self.assertFalse(can_probe_map(store.path, pause))
+        self.assertEqual(self.second.live_restriction()["recovery_attempt"], 3)
+        self.assertFalse(can_probe_map(self.first.path, self.first.live_restriction()))
+        self.assertTrue(can_probe_map(self.second.path, self.second.live_restriction()))
+        self.second.clear_live_restriction(self.second.live_restriction())
+        self.assertTrue(can_probe_map(self.first.path, self.first.live_restriction()))
+
+    def test_explicit_denial_cannot_be_replaced_by_automatic_retry(self):
+        self.first.set_live_restriction("HTTP 403")
+        self.second.set_live_restriction("CAPTCHA")
+        self.assertFalse(can_probe_map(self.second.path, self.second.live_restriction()))
+        share_map_pause(*self.paths)
+        self.assertEqual(self.first.live_restriction()["reason"], "HTTP 403")
+        self.assertEqual(self.second.live_restriction()["reason"], "HTTP 403")
+
+    def test_same_timestamp_tie_and_repeated_captcha_renewal(self):
+        for store in (self.first, self.second):
+            self.write(store, observed_at="2026-12-14T09:00:00Z", reason="CAPTCHA")
+        self.assertTrue(can_probe_map(self.first.path, self.first.live_restriction()))
+        self.assertFalse(can_probe_map(self.second.path, self.second.live_restriction()))
+        share_map_pause(*self.paths)
+        old = self.second.live_restriction()
+        latest = self.write(self.first, observed_at="2026-12-14T09:01:00Z")
+        share_map_pause(*self.paths)
+        self.assertFalse(self.second.clear_live_restriction(old))
+        self.assertEqual(self.second.live_restriction(), dict(latest, other_city=True))
+        self.assertTrue(self.first.clear_live_restriction(latest))
+        self.assertTrue(can_probe_map(self.second.path, self.second.live_restriction()))
+
+    def test_unrelated_pilot_does_not_create_peer_and_bad_peer_blocks(self):
+        self.first.set_live_restriction("CAPTCHA")
+        record = self.first.live_restriction()
+        unrelated = self.first.path.with_name("pilot.db")
+        self.assertTrue(can_probe_map(unrelated, record))
+        self.assertFalse(unrelated.exists())
+        self.second.path.unlink()
+        self.assertTrue(can_probe_map(self.first.path, record))
+        share_map_pause(*self.paths)
+        self.assertFalse(self.second.path.exists())
+        self.second.path.write_bytes(b"not sqlite")
+        self.assertFalse(can_probe_map(self.first.path, record))
 
 
 class WatchdogResumeTests(unittest.TestCase):

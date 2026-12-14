@@ -33,7 +33,11 @@ class AlertTests(unittest.TestCase):
         self.assertIn(f"🚨 ДТП · {CITY_NAME}", text)
         self.assertIn(CITY_MAP_PATH, links.inline_keyboard[0][0].url)
         self.assertIn(CITY_NAME, recipient_view("active", True, True)[0])
-        self.assertIn(CITY_NAME, recovery_prompt({"reason": "CAPTCHA"}, "test")[0])
+        record = {"reason": "CAPTCHA", "observed_at": "2026-12-14T20:59:30+00:00"}
+        notice, markup = recovery_prompt(record, "test")
+        self.assertIn(CITY_NAME, notice)
+        self.assertIn("не раньше 15.12 00:01:30 МСК", notice)
+        self.assertIsNone(markup)
         self.event["event_url"] = f"https://yandex.ru/maps/{other}/traffic/?trfev=test-alert"
         self.assertIsNone(live_event_url(self.event))
         self.assertNotIn(other, notification(self.event)[1].inline_keyboard[0][0].url)

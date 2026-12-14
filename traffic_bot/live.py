@@ -23,9 +23,11 @@ from traffic_parser.geo import OVERVIEW_CITY_MARGIN_M
 from traffic_parser.history import utc_now
 from traffic_parser.yandex import YandexMapAdapter, YandexMapsSource
 
+from .city_config import can_probe_map
 from .delivery import alert_overview_location
 from .health import MonitorHealth
 from .map_pause import pause_notice
+from .map_recovery import PROBE_TIMEOUT_SECONDS, auto_recovery_at
 from .monitor_notice import MonitorNotice, RECOVERED
 from .panel import last_success
 from .watchdog import BOT, WorkerProgress
@@ -58,6 +60,7 @@ class LiveMapAdapter(YandexMapAdapter):
         self.reading_http = False
         self.restriction_saved = False
         self.resuming = None
+        self.probe_deadline = None
         self.next_guard_check = 0.0
         self.guard_unreadable = False
 
@@ -66,6 +69,9 @@ class LiveMapAdapter(YandexMapAdapter):
         # A concurrent read-only browser review can encounter a protection
         # page before this window does. Honour the shared pause in both.
         now = monotonic()
+        if self.resuming is not None and self.probe_deadline is not None and now >= self.probe_deadline:
+            self.halt("Контрольное чтение карты не получило полный свежий обзор за отведённое время.")
+            super().check_halted()
         if now >= self.next_guard_check:
             self.next_guard_check = now + .5
             try:
@@ -77,7 +83,7 @@ class LiveMapAdapter(YandexMapAdapter):
                 super().halt("Не удалось проверить сохранённую паузу доступа.")
                 super().check_halted()
                 return
-            if restriction is not None and restriction != self.resuming:
+            if restriction != self.resuming:
                 self.halt("Доступ приостановлен в другом окне мониторинга.")
                 super().check_halted()
 
@@ -89,6 +95,26 @@ class LiveMapAdapter(YandexMapAdapter):
         super().halt(reason, access_restriction=access_restriction)
         if not self.reading_http:
             self.persist_restriction()
+
+    def finish_resume(self, record, *, require_overview):
+        """Only a live, complete primary view may end an automatic check."""
+        camera = record.get("camera") or {}
+        if (self.resuming is None or self.blocked or record["application_ready"] is not True
+                or record["invalidated_reads"] or record["status"] not in ("events", "empty")):
+            return False
+        if require_overview and not (record.get("full_overview") and record.get("data_freshness") == "confirmed"
+                                     and camera.get("overview_projection_verified")):
+            return False
+        if self.probe_deadline is not None and camera.get("layer_enabled") is not True:
+            return False
+        self.check_halted()
+        if self.probe_deadline is not None and not can_probe_map(self.store.path, self.resuming):
+            raise SourceHalted("Проверка карты отложена из-за другой паузы.")
+        if not self.store.clear_live_restriction(self.resuming):
+            raise SourceHalted("Сохранённое состояние паузы изменилось во время возобновления.")
+        self.resuming = None
+        self.probe_deadline = None
+        return True
 
     def observe_restriction(self, status, host, resource_type, main_document, retry_after):
         # The adapter calls halt() first, then finishes parsing Retry-After.
@@ -277,6 +303,8 @@ class LiveMonitor:
         self.telegram_ready = True
         self.deferred_notice = None
         self.next_scan_at = None
+        self.next_pause_check = 0.0
+        self.announced_pause = None
         self.local_failures = 0
         self.last_warning = None
 
@@ -298,9 +326,15 @@ class LiveMonitor:
             self.deferred_notice = None
 
     def resume_from_admin(self, application, stop_file, expected):
+        if auto_recovery_at(expected) is not None:
+            return False
+        return self._resume_map(application, stop_file, expected, automatic=False)
+
+    def _resume_map(self, application, stop_file, expected, *, automatic):
         # Called on the Telegram loop. Reserve the worker before yielding so
         # neither a repeated callback nor another /admin screen can start two.
-        if (not self.managed or self.task is not None or not application.running
+        if (not self.managed or self.task is not None
+                or not (application.running or (automatic and self.independent_telegram))
                 or self.managed_exit != ManagedLiveExit.RESTRICTED
                 or self.stop_event.is_set() or stop_file.exists()
                 or not expected or expected.get("retry_not_before", 0) > time()
@@ -315,8 +349,33 @@ class LiveMonitor:
         self.recovery_pending = True
         self.task = asyncio.create_task(asyncio.to_thread(
             self.scan, application.bot, asyncio.get_running_loop(), resuming=expected, stop_file=stop_file))
-        LOG.info("map_resume_requested by=owner incident_at=%s", expected["observed_at"])
+        LOG.info("map_resume_requested by=%s incident_at=%s attempt=%s",
+                 "automatic" if automatic else "owner", expected["observed_at"], expected.get("recovery_attempt", 0))
         return True
+
+    async def check_map_recovery(self, application, stop_file):
+        """Only the live watcher can claim a check. A timer never clears a pause."""
+        if (not self.managed or not self.independent_telegram or not self.complete_alerts
+                or self.profile.overview is None or self.task is not None
+                or self.managed_exit != ManagedLiveExit.RESTRICTED or self.stop_event.is_set()
+                or stop_file.exists() or monotonic() < self.next_pause_check):
+            return
+        self.next_pause_check = monotonic() + 4
+        store = self.handlers.store
+        try:
+            record = store.live_restriction()
+            due = auto_recovery_at(record)
+            if due is None:
+                return
+            if record != self.announced_pause:
+                self.announce_pause(application.bot, record)
+            if time() < due or not can_probe_map(store.path, record):
+                return
+            claimed = await asyncio.to_thread(store.reserve_map_probe, record)
+            if claimed is not None and can_probe_map(store.path, claimed):
+                self._resume_map(application, stop_file, claimed, automatic=True)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            LOG.warning("map_recovery_wait_for_db error=%s", type(error).__name__)
 
     async def start(self, application, *, stop_file=None):
         restriction = self.handlers.store.live_restriction()
@@ -327,11 +386,16 @@ class LiveMonitor:
             return
         if restriction is not None:
             remaining = restriction.get("retry_not_before", 0) - time()
-            if not self.resume_live or remaining > 0:
+            auto = self.managed and self.independent_telegram and auto_recovery_at(restriction) is not None
+            if auto or not self.resume_live or remaining > 0:
                 if self.progress is not None:
                     self.progress.pause()
                 self.managed_exit = ManagedLiveExit.RESTRICTED
                 self.handlers.set_monitor_status("failed")
+                if auto:
+                    LOG.info("map_recovery_wait reason=%s not_before=%s",
+                             restriction["reason"], auto_recovery_at(restriction))
+                    return
                 if remaining > 0:
                     LOG.warning("LIVE · Retry-After · осталось %.1f с · автоматического возобновления нет", remaining)
                 LOG.info("LIVE · сохранённая пауза · %s · время исходного отказа %s. "
@@ -457,6 +521,11 @@ class LiveMonitor:
         self.next_scan_at = None
         self.recovery_pending = False
         LOG.info("Telegram работает, источник LIVE на паузе")
+        self.next_pause_check = 0.0
+        self.announce_pause(bot, restriction)
+
+    def announce_pause(self, bot, restriction):
+        self.announced_pause = restriction
         if restriction and self.handlers.request_map_resume:
             self.send_diagnostic(bot, *pause_notice(restriction))
         else:
@@ -531,6 +600,8 @@ class LiveMonitor:
                         else:
                             application.stop_running()
                         return
+                elif self.task is None and self.managed_exit == ManagedLiveExit.RESTRICTED:
+                    await self.check_map_recovery(application, stop_file)
                 elif self.task is not None and self.managed_exit != ManagedLiveExit.RESTRICTED:
                     self.check_health(application.bot)
             await asyncio.sleep(0.5)
@@ -709,15 +780,9 @@ class LiveMonitor:
                 coverage = record.get("coverage")
                 if self.managed and self.quiet_first_pass and self.profile.overview is not None:
                     can_publish = can_publish and bool(coverage and coverage[0] == coverage[1] and coverage[1])
-                verified = (not self.managed or self.profile.overview is None or (
-                    record.get("full_overview") and record.get("data_freshness") == "confirmed"
-                    and (record.get("camera") or {}).get("overview_projection_verified")))
-                if (resuming is not None and can_publish and verified and record["application_ready"] is True
-                        and not record["invalidated_reads"]):
-                    if not store.clear_live_restriction(resuming):
-                        raise SourceHalted("Сохранённое состояние паузы изменилось во время возобновления.")
+                if resuming is not None and can_publish and adapter.finish_resume(
+                        record, require_overview=self.managed and self.profile.overview is not None):
                     resuming = None
-                    adapter.resuming = None
                     LOG.info("LIVE · успешный цикл %s · сохранённая пауза снята", record["cycle"])
                 if resuming is None:
                     loop.call_soon_threadsafe(self.handlers.set_monitor_status, "running", record)
@@ -873,10 +938,13 @@ class LiveMonitor:
 
         adapter = LiveMapAdapter(self.profile, self.progress, store)
         adapter.resuming = resuming
+        if resuming and resuming.get("recovery_attempt"):
+            adapter.probe_deadline = started + PROBE_TIMEOUT_SECONDS
         if self.delivery_queue is not None:
             self.delivery_queue.access_allowed = lambda: queue_ready and resuming is None and not adapter.blocked
         try:
             if resuming is not None and (store.live_restriction() != resuming
+                                         or (adapter.probe_deadline is not None and not can_probe_map(store.path, resuming))
                                          or resuming.get("retry_not_before", 0) > time()):
                 raise SourceHalted("Пауза изменилась до запуска карты.")
             width, height = self.profile.overview_viewport or (1280, 720)

@@ -37,6 +37,7 @@ from .__main__ import main
 from .bot import TelegramHandlers, log_update_error
 from .delivery import notification
 from .live import LiveMapAdapter, LiveMonitor, ManagedLiveExit
+from .map_pause import incident_id, pause_notice
 from .storage import TelegramStore
 from .ui import today_utc
 
@@ -313,7 +314,7 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.store.is_active(RECIPIENT))
         self.assertEqual(self.store.recipient_counts(ADMIN), {"active": 7})
 
-    async def test_map_recovery_requires_owner_confirmation_for_current_pause(self):
+    async def test_auto_map_recovery_has_no_manual_restart_even_on_old_buttons(self):
         adapter = LiveMapAdapter(Mock(), None, self.store)
         adapter.east_page = object()
         adapter.guard_navigation("https://yandex.ru/showcaptcha?secret=hidden", False, adapter.east_page)
@@ -324,18 +325,43 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("восток", screen["text"])
         self.assertIn("вложенном", screen["text"])
         self.assertNotIn("secret", screen["text"])
+        self.assertIn("Проверю карту автоматически не раньше", screen["text"])
+        self.assertNotIn("map_help:", str(screen))
+        record = self.store.live_restriction()
+        notice, markup = pause_notice({**record, "other_city": True})
+        self.assertIn("Жду восстановления карты другого города", notice)
+        self.assertIsNone(markup)
+        self.assertNotIn("Chrome", notice)
+        await self.callback(ADMIN, f"map_help:{incident_id(record)}")
+        self.assertIsNone(self.handlers.pending_action)
+        self.assertIn("Проверю карту автоматически", self.api.edits[-1]["text"])
+        self.store.set_live_restriction("HTTP 429", retry_after="120")
+        await self.callback(ADMIN, "map_confirm:old")
+        resume.assert_not_called()
+        self.assertIn("HTTP 429", self.api.edits[-1]["text"])
+        self.assertIn("Проверю карту автоматически", self.api.edits[-1]["text"])
+        self.assertNotIn("map_confirm:", str(self.api.edits[-1]))
+        await self.callback(ADMIN, "status")
+        self.assertNotIn("map_help:", str(self.api.edits[-1]))
+
+    async def test_manual_map_recovery_requires_owner_confirmation_for_current_pause(self):
+        self.store.set_live_restriction("HTTP 403")
+        self.handlers.set_monitor_status("failed")
+        resume = self.handlers.request_map_resume = Mock(return_value=True)
+        await self.command(ADMIN, "/admin")
+        screen = self.api.messages[-1]
         help_action = admin_button(screen, "map_help:")
         await self.callback(ADMIN, help_action)
         confirm = admin_button(self.api.edits[-1], "map_confirm:")
         await self.callback(RECIPIENT, confirm)
         await self.callback(ADMIN, confirm, group=True)
         resume.assert_not_called()
-        self.store.set_live_restriction("HTTP 429", retry_after="120")
+        self.store.set_live_restriction("HTTP 403", retry_after="120")
         await self.callback(ADMIN, confirm)
         resume.assert_not_called()
         await self.callback(ADMIN, admin_button(self.api.edits[-1], "map_help:"))
         self.assertNotIn("map_confirm:", str(self.api.edits[-1]))
-        self.store.set_live_restriction("CAPTCHA")
+        self.store.set_live_restriction("HTTP 403")
         await self.callback(ADMIN, help_action)
         self.assertNotIn("map_confirm:", str(self.api.edits[-1]))
         await self.callback(ADMIN, admin_button(self.api.edits[-1], "map_help:"))
@@ -357,6 +383,8 @@ class TelegramBotTests(unittest.IsolatedAsyncioTestCase):
         old = self.store.live_restriction()
         self.assertFalse(monitor.resume_from_admin(app, stop, old))
         self.store.set_live_restriction("CAPTCHA")
+        self.assertFalse(monitor.resume_from_admin(app, stop, self.store.live_restriction()))
+        self.store.set_live_restriction("HTTP 403")
         record = self.store.live_restriction()
         self.assertFalse(monitor.resume_from_admin(app, stop, old))
         monitor.scan = Mock()

@@ -18,7 +18,8 @@ from traffic_parser.city import CITY_CENTER, CITY_NAME, CITY_SLUG
 from traffic_parser.city_boundary import CityBoundary
 
 from .delivery import Delivery, engineering_replay_available, run_engineering_replay, send_notification
-from .map_pause import incident_id, recovery_prompt
+from .map_pause import incident_id, pause_notice, recovery_prompt
+from .map_recovery import auto_recovery_at
 from .panel import (
     RECIPIENT_GROUPS, SYSTEM_VIEWS, add_recipient_view, confirm_add_view, history_view, recipient_view,
     recipients_view, source_can_read, source_is_ready, system_view,
@@ -264,6 +265,10 @@ class TelegramHandlers:
             await respond(*screen)
         elif action in ("map_help", "map_confirm") and not command:
             record = self.store.live_restriction()
+            if record and auto_recovery_at(record) is not None:
+                # Buttons sent by earlier versions cannot start a second scan.
+                await respond(*pause_notice(record))
+                return
             if record and self.request_map_resume and self.monitor_phase == "failed":
                 revision = incident_id(record)
                 if action == "map_help" and args == [revision]:

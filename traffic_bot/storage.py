@@ -13,6 +13,7 @@ from experiments.traffic_canvas.core import MAX_MAP_PREVIEW_BYTES
 from traffic_parser.history import utc_now
 from traffic_parser.osm_roads import OsmRoads
 
+from .map_recovery import STABLE_SECONDS, auto_recovery_at, retry_delay
 from .ui import local_place_hint, message_place_key, parse_time, retained_message_location
 
 
@@ -162,7 +163,8 @@ class TelegramStore:
                     ("message_place_key", "TEXT"),
                     ("retry_not_before", "REAL"),
                 )),
-                ("telegram_settings", (("live_restriction", "TEXT"), ("flood_not_before", "REAL"))),
+                ("telegram_settings", (("live_restriction", "TEXT"), ("flood_not_before", "REAL"),
+                                       ("last_map_probe", "REAL"), ("map_probe_attempts", "INTEGER DEFAULT 0"))),
             ):
                 columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
                 if table == "telegram_recipients":
@@ -422,17 +424,53 @@ class TelegramStore:
                 if date.tzinfo is None:
                     date = date.replace(tzinfo=timezone.utc)
                 record["retry_not_before"] = date.timestamp()
-        value = json.dumps(record, ensure_ascii=False) if reason else None
         with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if auto_recovery_at(record) is not None:
+                # If only the city frame recovered and a sector immediately
+                # hits the limit again, do not go back to the shortest delay.
+                last, attempts, prior = db.execute("""
+                    SELECT last_map_probe, map_probe_attempts, live_restriction FROM telegram_settings WHERE slot=1
+                """).fetchone()
+                now = time.time()
+                if last is not None and now - last < STABLE_SECONDS:
+                    record["recovery_attempt"] = attempts
+                    record["auto_retry_at"] = now + retry_delay(reason, attempts)
+                if prior:
+                    deadline = json.loads(prior).get("retry_not_before", 0)
+                    if deadline > record.get("retry_not_before", 0):
+                        record["retry_not_before"] = deadline
+            value = json.dumps(record, ensure_ascii=False) if reason else None
             db.execute("UPDATE telegram_settings SET live_restriction = ? WHERE slot = 1", (value,))
+
+    def reserve_map_probe(self, expected: dict) -> dict | None:
+        """Claim just this outage. Persist backoff before any browser work."""
+        due = auto_recovery_at(expected)
+        if due is None or time.time() < due:
+            return None
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            raw, = db.execute("SELECT live_restriction FROM telegram_settings WHERE slot=1").fetchone()
+            now = time.time()
+            if not raw or json.loads(raw) != expected or now < due:
+                return None
+            attempt = expected.get("recovery_attempt", 0) + 1
+            claimed = dict(expected, recovery_attempt=attempt,
+                           auto_retry_at=now + retry_delay(expected["reason"], attempt))
+            db.execute("""
+                UPDATE telegram_settings SET live_restriction=?, last_map_probe=?, map_probe_attempts=?
+                WHERE slot=1
+            """, (json.dumps(claimed, ensure_ascii=False), now, attempt))
+            return claimed
 
     def clear_live_restriction(self, restriction: dict) -> bool:
         with self.connection() as db:
-            return db.execute("""
-                UPDATE telegram_settings SET live_restriction = NULL WHERE slot = 1
-                    AND json_extract(live_restriction, '$.reason') = ?
-                    AND json_extract(live_restriction, '$.observed_at') = ?
-            """, (restriction["reason"], restriction["observed_at"])).rowcount == 1
+            db.execute("BEGIN IMMEDIATE")
+            raw, = db.execute("SELECT live_restriction FROM telegram_settings WHERE slot=1").fetchone()
+            if not raw or json.loads(raw) != restriction:
+                return False
+            db.execute("UPDATE telegram_settings SET live_restriction=NULL WHERE slot=1")
+            return True
 
     def save_replay_summary(self, summary: dict):
         with self.connection() as db:

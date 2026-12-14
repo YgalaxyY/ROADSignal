@@ -68,7 +68,7 @@ class WorkerProgress:
         return bool(self.shared[REQUIRE_PAUSE])
 
     def resume(self):
-        """Start a new watch period after the owner confirmed map access."""
+        """Start a new watch period for the controlled map check."""
         if not self.shared[PAUSED]:
             return
         self.version = None

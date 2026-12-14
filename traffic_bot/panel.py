@@ -86,10 +86,10 @@ def system_view(view, store, mode, phase, cycle, *, owner_id, owner_only, note=N
     source = source_status(phase, cycle)
     restriction = store.live_restriction() if view in ("home", "status", "sources", "diagnostics") else None
     if restriction:
-        source = pause_summary(restriction)
+        source = pause_summary(restriction, checking=phase == "starting")
         if phase == "starting":
             source += "\n🟡 Жду полный свежий кадр города."
-    resume = bool(restriction and can_resume_map and phase == "failed")
+    resume = pause_button(restriction) if restriction and can_resume_map and phase == "failed" else None
     if view in ("home", "status", "stats", "diagnostics"):
         counts = store.counts(separate_unconfirmed=True)
         errors = f"Подтверждённых ошибок доставки · {counts.get('failed', 0)}"
@@ -134,7 +134,7 @@ def system_view(view, store, mode, phase, cycle, *, owner_id, owner_only, note=N
                 lines.extend(("", note))
             menu = admin_menu(sending, pending=pending, owner_only=owner_only)
             if resume:
-                menu = keyboard([pause_button(restriction)], *menu.inline_keyboard)
+                menu = keyboard([resume], *menu.inline_keyboard)
             return "\n".join(lines), menu
         lines.extend(("", f"Свежесть дорожных данных · {freshness(phase, cycle)}",
                       f"Доставлено всего · {counts.get('sent', 0)}",
@@ -189,7 +189,7 @@ def system_view(view, store, mode, phase, cycle, *, owner_id, owner_only, note=N
             rows.insert(0, [button("Инженерный Replay", "diagnostic_replay")])
         rows.insert(0, [button("🧪 Проверить доставку в моём чате", "diagnostic_test")])
     if resume:
-        rows.insert(0, [pause_button(restriction)])
+        rows.insert(0, [resume])
     if note:
         lines.extend(("", note))
     return "\n".join(lines), keyboard(*rows)
