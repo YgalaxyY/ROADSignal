@@ -12,6 +12,7 @@ from experiments.traffic_canvas.probe import BALLOON, decode_image, parse_card_f
 
 from .browser import click_point
 from .detail_preview import ANCHOR_MATCH_CSS, _remaining_ms, read_card_geometry
+from .sector_watch import NO_FRAME_SECONDS
 from .yandex import OVERVIEW_MARKER_RECHECK_SECONDS
 
 
@@ -162,6 +163,15 @@ class SectorCardReader:
     def _select(self, previous=None):
         now = time.monotonic()
         interval = self.source.profile.min_interval_ms / 1000
+        if previous is not None and self.adapter.independent_views:
+            # Another card costs a click and a close, each paced per window.
+            # Leave one further action interval for a clean sector frame.
+            # Unread positions remain eligible on the next verified frame.
+            captured = self.frame.snapshot.captured_monotonic
+            if captured is not None and now - captured >= NO_FRAME_SECONDS - 3 * interval:
+                LOG.info("sector_card_yield_for_frame view=%s age_s=%.1f",
+                         self.frame.snapshot.camera["sector_name"], now - captured)
+                return False
         candidates = []
         for hit in self.frame.hits:
             sighting = self.sightings.get((hit.x, hit.y))

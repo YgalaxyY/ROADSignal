@@ -66,6 +66,20 @@ class WindowTests(unittest.TestCase):
             self.adapter.perform_action(self.attach("south"), operation)
         operation.assert_not_called()
 
+    def test_long_card_chain_releases_sector_for_a_full_frame_without_losing_unread_hit(self):
+        reader = self.schedule.readers["west"]
+        snapshot = SimpleNamespace(camera={"sector_name": "west"}, captured_monotonic=100)
+        hit = SimpleNamespace(x=220, y=1207, score=1, width=17, height=18)
+        reader.frame = SimpleNamespace(snapshot=snapshot, hits=[hit])
+        reader.sightings = {(hit.x, hit.y): SimpleNamespace(checked=False, attempted_at=float("-inf"))}
+        previous = dict(cardLeft=10, cardTop=5, cardWidth=130, cardHeight=90)
+        with patch("traffic_parser.sector_card.time.monotonic", return_value=146):
+            self.assertFalse(reader._select(previous))
+            self.assertFalse(reader.busy)
+            snapshot.captured_monotonic = 146
+            self.assertTrue(reader._select())
+            self.assertTrue(reader.unread)
+
     def test_slow_center_does_not_block_initial_loads(self):
         self.assertEqual(self.group._target(100).name, "center")
         self.adapter._window_actions["center"] = 100
