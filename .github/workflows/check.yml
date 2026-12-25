@@ -38,6 +38,29 @@ jobs:
                       "experiments.traffic_canvas.monitor", "traffic_parser.canvas"}
           if loaded := optional.intersection(sys.modules):
               sys.exit(f"Engineering modules loaded during LIVE startup: {sorted(loaded)}")
+      - name: Check public artifacts for secrets
+        run: |
+          python - <<'PY'
+          import subprocess
+          import sys
+
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          forbidden = []
+          for name in files:
+              lower = name.lower()
+              base = lower.rsplit("/", 1)[-1]
+              if (base == ".env" or (base.startswith(".env.") and base != ".env.example")
+                      or base.endswith((".db", ".sqlite", ".sqlite3", ".session", ".pem", ".key", ".pfx", ".p12"))
+                      or lower == "captures/windows-transfer.zip.enc"):
+                  forbidden.append(name)
+          if forbidden:
+              print("Forbidden sensitive files are tracked:", *forbidden, sep="\n")
+              sys.exit(1)
+          PY
+          if git grep -n -I -E '[0-9]{6,12}:[A-Za-z0-9_-]{25,}' -- .; then
+            echo 'Possible Telegram bot token or similar secret is tracked' >&2
+            exit 1
+          fi
       - name: Check delivery, window recovery, timing and map pause without network
         run: |
           python -m unittest \
@@ -47,6 +70,7 @@ jobs:
             traffic_bot.test_fast_delivery \
             traffic_bot.test_view_report \
             traffic_bot.test_managed_runtime \
+            deploy.test_windows_transfer \
             traffic_parser.test_detail_photo \
             traffic_parser.test_city_profile \
             traffic_parser.test_initial_coverage \
@@ -58,7 +82,8 @@ jobs:
             traffic_bot.test_bot.TelegramBotTests.test_manual_map_recovery_requires_owner_confirmation_for_current_pause \
             traffic_bot.test_bot.TelegramBotTests.test_map_resume_reserves_one_worker_and_keeps_restriction \
             traffic_bot.test_bot.TelegramBotTests.test_map_pause_read_error_keeps_stop_watcher_and_does_not_restart_map \
-            traffic_bot.test_bot.TelegramBotTests.test_admin_start_status_and_callback
+            traffic_bot.test_bot.TelegramBotTests.test_admin_start_status_and_callback \
+            traffic_bot.test_bot.NotificationTests.test_first_managed_city_launch_accepts_missing_database_for_check_config
       - name: Validate the shipped map profiles and Telegram configuration
         env:
           TELEGRAM_ADMIN_ID: "1"

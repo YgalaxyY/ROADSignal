@@ -15,7 +15,7 @@ MODULES = {"traffic_bot", "traffic_parser", "experiments/traffic_canvas"}
 RUNTIME_NAME = "roadsignal_runtime.cpython-312-x86_64-linux-gnu.so"
 SERVICE = "deploy/roadsignal.service"
 FILES = {
-    "README.md", "requirements.txt", "requirements-parser.txt", PROFILE,
+    "README.md", "OPERATIONS.md", "requirements.txt", "requirements-parser.txt", PROFILE,
     SERVICE, "deploy/roadsignal.env.example",
 }
 

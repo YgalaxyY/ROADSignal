@@ -1128,6 +1128,21 @@ class NotificationTests(unittest.TestCase):
             self.assertIn("TELEGRAM_LIVE_BOUNDS", stderr.getvalue())
             builder.assert_not_called()
 
+    def test_first_managed_city_launch_accepts_missing_database_for_check_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, _ = pilot_fixture(Path(directory))
+            missing = Path(directory) / "first-run.db"
+            argv = ["traffic_bot", "--check-config", "--live-profile", str(config),
+                    "--managed-stop-file", str(Path(directory) / "city-live.stop")]
+            with (patch.object(sys, "argv", argv), patch("traffic_bot.__main__.Application.builder") as builder,
+                  patch("traffic_bot.__main__.settings", return_value={
+                      "TELEGRAM_BOT_TOKEN": "12345:offline-mock", "TELEGRAM_ADMIN_ID": str(ADMIN),
+                      "TELEGRAM_DB_PATH": str(missing), "TELEGRAM_LIVE_BOUNDS": "38.9,45,39.1,45.1",
+                  }), patch("builtins.print")):
+                self.assertEqual(main(), 0)
+            self.assertFalse(missing.exists())
+            builder.assert_not_called()
+
     def test_owner_pilot_checks_database_before_polling(self):
         with tempfile.TemporaryDirectory() as directory:
             config, _ = pilot_fixture(Path(directory))

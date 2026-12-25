@@ -1,23 +1,29 @@
 # Перенос ROADSignal на другой Windows-ПК
 
-Нужны Git, Python 3.12 x64, установленный Google Chrome и доступ к приватному репозиторию. Git переносит код, три файла карты и зашифрованный снимок настроек и двух баз. Ключ передаётся отдельно, например через личное хранилище паролей. Его путь на исходном компьютере — `%USERPROFILE%\.roadsignal\windows-transfer.key`.
+Нужны Git, Python 3.12 x64, установленный Google Chrome и доступ к репозиторию. Git переносит только код и публичные файлы карты. Настройки и две базы переносятся зашифрованным снимком, который по умолчанию создаётся **вне репозитория**:
+
+- снимок — `%USERPROFILE%\.roadsignal\windows-transfer.zip.enc`;
+- ключ — `%USERPROFILE%\.roadsignal\windows-transfer.key`.
+
+Ключ передавайте отдельно от снимка, например через личное хранилище паролей. Не добавляйте снимок и ключ в Git, issues, pull request, CI artifacts или публичные файловые хранилища. Для совместимости `restore` может прочитать прежний файл `captures/windows-transfer.zip.enc`, если нового файла нет.
 
 ## На новом ПК
 
 1. Если на исходном компьютере работает этот бот, остановите его командой `.\start_city_live.cmd --stop` и дождитесь завершения монитора. Если после снимка появились новые доставки или изменения подписок, обновите снимок по шагам ниже.
-2. Скопируйте ключ в `%USERPROFILE%\.roadsignal\windows-transfer.key` на новом компьютере.
-3. Откройте PowerShell и выполните команды. Если проект уже скачан, обновите `main` через `git pull --ff-only` из его папки. Восстановление рассчитано на папку без существующего `.env` и рабочих баз.
+2. Скопируйте зашифрованный снимок в `%USERPROFILE%\.roadsignal\windows-transfer.zip.enc` на новом компьютере.
+3. Отдельным защищённым каналом скопируйте ключ в `%USERPROFILE%\.roadsignal\windows-transfer.key`.
+4. Откройте PowerShell и выполните команды. Если проект уже скачан, обновите `main` через `git pull --ff-only` из его папки. Восстановление рассчитано на папку без существующего `.env` и рабочих баз.
 
 ```powershell
 git clone https://github.com/YgalaxyY/ROADSignal.git
 Set-Location ROADSignal
 py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt cryptography
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe deploy\windows_transfer.py restore
 .\start_city_live.cmd --check-config
 ```
 
-4. При подтверждённых условиях доступа запустите монитор из корня проекта в PowerShell.
+5. При подтверждённых условиях доступа запустите монитор из корня проекта в PowerShell.
 
 ```powershell
 .\start_city_live.cmd
@@ -31,7 +37,6 @@ py -3.12 -m venv .venv
 
 ```powershell
 .\.venv\Scripts\python.exe deploy\windows_transfer.py export
-git add -- captures/windows-transfer.zip.enc
-git commit -m "Обновить зашифрованный снимок ROADSignal"
-git push origin main
 ```
+
+После завершения переноса удалите лишние копии снимка с промежуточных носителей. Ключ храните только в личном защищённом хранилище. Если ключ или снимок могли стать публичными, считайте токен и базы скомпрометированными: отзовите токен Telegram и выполните перенос заново с новым ключом.

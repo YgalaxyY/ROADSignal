@@ -1,0 +1,63 @@
+name: Сообщить об ошибке
+description: Ошибка мониторинга, Telegram-доставки, запуска или оффлайн-проверок
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Не включайте токены, cookie, реальные базы, Telegram ID, переписку и другие секреты. Перед отправкой замените их на `<redacted>`.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Что произошло
+      description: Кратко опишите ошибку и где она проявилась.
+      placeholder: Например, монитор остановился после перезапуска и не создал новую доставку.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги воспроизведения
+      description: Команды, профиль, режим запуска и последовательность действий.
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Ожидаемое поведение
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Журналы и доказательства
+      description: Приложите только очищенные фрагменты журналов, коды выхода, версию commit SHA и результат оффлайн-тестов.
+      render: text
+  - type: dropdown
+    id: area
+    attributes:
+      label: Область
+      options:
+        - Парсер карты
+        - Telegram-бот
+        - Доставка уведомлений
+        - Городской супервизор
+        - Установка или деплой
+        - Документация
+        - Другое
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Проверка перед отправкой
+      options:
+        - label: Я удалил секреты и персональные данные из описания и вложений.
+          required: true
+        - label: Я проверил, что ошибка воспроизводится на актуальной ветке `main`.
+          required: false

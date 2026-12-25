@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Сообщение об уязвимости
+    url: https://github.com/YgalaxyY/ROADSignal/security/advisories/new
+    about: Используйте приватный канал для уязвимостей, секретов и персональных данных.

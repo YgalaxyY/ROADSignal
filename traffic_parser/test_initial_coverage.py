@@ -30,7 +30,8 @@ class InitialCoverageTests(unittest.TestCase):
     def observe(self, *ids, freshness="confirmed", projection=True, deferred=0, partial=False,
                 invalid=False, ready=True, error=False, stale_cache=False, buffered_vector=False,
                 lookup=None, **options):
-        source = YandexMapsSource(Mock(), SimpleNamespace(overview=True, osm_roads=None, camera=SimpleNamespace(zoom=12)), 1000)
+        source = YandexMapsSource(Mock(), SimpleNamespace(overview=True, osm_roads=None, removal_observations=3,
+                                                          camera=SimpleNamespace(zoom=12)), 1000)
         source.area_id = AREA
         source.coverage_ids = {AREA}
         source.timings.reset()

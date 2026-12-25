@@ -192,7 +192,7 @@ def main():
     db_path = Path(config["TELEGRAM_DB_PATH"] or "telegram-demo.db")
     if not NOVOROSSIYSK and db_path.resolve() == NOVOROSSIYSK_DATABASE.resolve():
         parser.error("База Новороссийска зарезервирована для отдельного бота.")
-    first_city_start = NOVOROSSIYSK and not db_path.exists()
+    first_city_start = not db_path.exists()
     publications = None
     if args.publication_config is not None:
         db_path = PUBLICATION_DB_PATH

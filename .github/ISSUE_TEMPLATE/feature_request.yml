@@ -1,0 +1,39 @@
+name: Предложить улучшение
+description: Новая возможность, изменение архитектуры, документации или эксплуатации
+title: "[Feature]: "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую проблему нужно решить
+      description: Опишите пользовательский или инженерный сценарий, а не только желаемую реализацию.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Предлагаемое решение
+      description: Что должно измениться в поведении системы, интерфейсе или документации.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Рассмотренные альтернативы
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Критерии приёмки
+      description: Как проверить результат без внешних секретов и чужих данных.
+      value: |
+        - [ ] Оффлайн-проверка или тест
+        - [ ] Ограничения источника соблюдены
+        - [ ] Документация обновлена
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Ограничения
+      options:
+        - label: Предложение не требует обхода CAPTCHA, HTTP 429, Retry-After или условий источника.
+          required: true

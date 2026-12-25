@@ -33,7 +33,6 @@ test-results/
 !/captures/krasnodar-live-20261204T135405192Z.accident.png
 !/captures/osm-roads-krasnodar.json
 !/captures/krasnodar-city-boundary.geojson
-!/captures/windows-transfer.zip.enc
 /baseline-files.txt
 /project_handover*.zip
 /ROADSignal_FULL_AUDIT.zip

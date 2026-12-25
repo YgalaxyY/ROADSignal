@@ -14,7 +14,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 ROOT = Path(__file__).resolve().parents[1]
 CAPTURES = ROOT / "captures"
-ARCHIVE = CAPTURES / "windows-transfer.zip.enc"
+LEGACY_ARCHIVE = CAPTURES / "windows-transfer.zip.enc"
+ARCHIVE = Path.home() / ".roadsignal" / "windows-transfer.zip.enc"
 KEY = Path.home() / ".roadsignal" / "windows-transfer.key"
 FILES = (".env", "captures/telegram-live-owner-test.db", "captures/telegram-live-owner-test-live-parser.db")
 FORMAT = b"ROADSignal Windows transfer v1"
@@ -28,7 +29,7 @@ def snapshot(path):
             return copy.serialize()
 
 
-def export():
+def export(archive_path):
     packed = io.BytesIO()
     with zipfile.ZipFile(packed, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr(FILES[0], (ROOT / FILES[0]).read_bytes())
@@ -41,14 +42,16 @@ def export():
             file.write(AESGCM.generate_key(bit_length=256))
     nonce = secrets.token_bytes(12)
     encrypted = AESGCM(KEY.read_bytes()).encrypt(nonce, packed.getvalue(), FORMAT)
-    temporary = ARCHIVE.with_suffix(".tmp")
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = archive_path.with_suffix(".tmp")
     temporary.write_bytes(nonce + encrypted)
-    temporary.replace(ARCHIVE)
-    print(f"Encrypted snapshot: {ARCHIVE}\nTransfer the key separately: {KEY}")
+    temporary.replace(archive_path)
+    print(f"Encrypted snapshot: {archive_path}\nTransfer the key separately: {KEY}\n"
+          "Do not commit the snapshot or the key to Git.")
 
 
-def restore():
-    encrypted = ARCHIVE.read_bytes()
+def restore(archive_path):
+    encrypted = archive_path.read_bytes()
     packed = AESGCM(KEY.read_bytes()).decrypt(encrypted[:12], encrypted[12:], FORMAT)
     with zipfile.ZipFile(io.BytesIO(packed)) as archive:
         if sorted(archive.namelist()) != sorted(FILES):
@@ -73,12 +76,23 @@ def restore():
     print("Restored Telegram settings and both LIVE databases.")
 
 
+def default_archive(action, explicit):
+    if explicit is not None:
+        return explicit
+    if action == "restore" and not ARCHIVE.exists() and LEGACY_ARCHIVE.exists():
+        return LEGACY_ARCHIVE
+    return ARCHIVE
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("export", "restore"))
+    parser.add_argument("--archive", type=Path, help="Path to the encrypted snapshot. "
+                        "By default it is stored outside the repository in ~/.roadsignal.")
     args = parser.parse_args()
+    archive_path = default_archive(args.action, args.archive)
     try:
-        (export if args.action == "export" else restore)()
+        (export if args.action == "export" else restore)(archive_path)
     except InvalidTag:
         parser.exit(2, "Wrong transfer key or damaged archive.\n")
     except (OSError, sqlite3.Error, ValueError, zipfile.BadZipFile) as error:
