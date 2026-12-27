@@ -18,11 +18,11 @@
   <text x="199" y="72" class="font text" font-size="22" font-weight="700">ROADSignal</text>
   <text x="199" y="97" class="font muted" font-size="15">мониторинг дорожных событий</text>
   <circle cx="707" cy="77" r="5" fill="#657188"/><circle cx="727" cy="77" r="5" fill="#657188"/><circle cx="747" cy="77" r="5" fill="#657188"/>
-  <rect x="139" y="140" width="622" height="359" rx="23" fill="url(#card)"/>
+  <rect x="139" y="140" width="622" height="350" rx="23" fill="url(#card)"/>
   <rect x="163" y="162" width="132" height="31" rx="15.5" fill="url(#red)"/>
   <text x="179" y="183" class="font text label">НОВОЕ ДТП</text>
   <text x="163" y="225" class="font text title">Западный обход · примерная точка</text>
-  <text x="163" y="256" class="font soft body">Карточка источника: ДТП · средний ряд</text>
+  <text x="163" y="256" class="font soft body">ДТП в среднем ряду</text>
   <rect x="163" y="278" width="574" height="135" rx="18" fill="url(#map)"/>
   <path d="M183 386C246 331 288 362 335 317S423 286 472 329S589 339 720 292" fill="none" stroke="#394a63" stroke-width="18" stroke-linecap="round"/>
   <path d="M183 386C246 331 288 362 335 317S423 286 472 329S589 339 720 292" fill="none" stroke="#edf2f7" stroke-width="5" stroke-linecap="round" opacity=".88"/>

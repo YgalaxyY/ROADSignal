@@ -11,7 +11,7 @@
   <rect x="42" y="42" width="1116" height="58" rx="30" fill="#1a2434"/>
   <circle cx="78" cy="71" r="8" fill="#ff5f57"/><circle cx="104" cy="71" r="8" fill="#febc2e"/><circle cx="130" cy="71" r="8" fill="#28c840"/>
   <rect x="164" y="57" width="475" height="29" rx="14.5" fill="#0d1420"/>
-  <text x="183" y="77" class="font muted" font-size="14">картографический источник · synthetic view</text>
+  <text x="183" y="77" class="font muted" font-size="14">Дорожные события · демонстрационная карта</text>
   <rect x="72" y="125" width="760" height="543" rx="22" fill="url(#map)"/>
   <g opacity=".45" stroke="#202c3f"><path d="M102 180H810M102 250H810M102 320H810M102 390H810M102 460H810M102 530H810M102 600H810"/><path d="M150 145V650M250 145V650M350 145V650M450 145V650M550 145V650M650 145V650M750 145V650"/></g>
   <path d="M91 595C184 498 245 557 327 456S432 342 524 420S676 470 815 327" fill="none" stroke="#374961" stroke-width="28" stroke-linecap="round"/>
@@ -29,14 +29,14 @@
   <rect x="850" y="125" width="280" height="543" rx="22" fill="url(#card)"/>
   <text x="876" y="166" class="font muted label">КАРТОЧКА ИСТОЧНИКА</text>
   <text x="876" y="205" class="font text" font-size="27" font-weight="800">ДТП</text>
-  <text x="876" y="238" class="font soft" font-size="18">Средний ряд · примерная точка</text>
+  <text x="876" y="238" class="font soft" font-size="18">Средний ряд · ориентир</text>
   <rect x="876" y="268" width="228" height="1" fill="#344157"/>
   <text x="876" y="304" class="font muted" font-size="14">СТАБИЛЬНЫЙ ID</text><text x="876" y="330" class="font soft" font-size="17">demo-event-0001</text>
   <text x="876" y="371" class="font muted" font-size="14">СВЕЖЕСТЬ СЛОЯ</text><text x="876" y="397" class="font soft" font-size="17">подтверждена · 38 сек</text>
   <text x="876" y="438" class="font muted" font-size="14">ГЕОФИЛЬТР</text><text x="876" y="464" class="font soft" font-size="17">внутри контура города</text>
   <rect x="876" y="498" width="228" height="62" rx="18" fill="#101827"/>
-  <text x="897" y="525" class="font muted" font-size="14">СТАТУС ЖИЗНЕННОГО ЦИКЛА</text>
-  <text x="897" y="548" class="font text" font-size="18" font-weight="700">ACTIVE · ожидает повтор</text>
+  <text x="897" y="525" class="font muted" font-size="14">СТАТУС СОБЫТИЯ</text>
+  <text x="897" y="548" class="font text" font-size="18" font-weight="700">Отметка активна</text>
   <rect x="876" y="584" width="228" height="46" rx="23" fill="#2b6cb0"/>
   <text x="908" y="613" class="font text" font-size="16" font-weight="700">Подготовить фото</text>
   <rect x="72" y="681" width="742" height="24" rx="12" fill="#0c121d"/>

@@ -14,17 +14,17 @@
   <path d="M143 84C154 74 154 61 168 58C181 55 184 68 174 78C166 86 153 91 143 84Z" fill="#f3f6fa"/>
   <circle cx="169" cy="70" r="7" fill="#ff3434"/>
   <text x="199" y="72" class="font text" font-size="22" font-weight="700">ROADSignal</text>
-  <text x="199" y="97" class="font muted" font-size="15">обновление жизненного цикла</text>
+  <text x="199" y="97" class="font muted" font-size="15">мониторинг дорожных событий</text>
   <circle cx="707" cy="77" r="5" fill="#657188"/><circle cx="727" cy="77" r="5" fill="#657188"/><circle cx="747" cy="77" r="5" fill="#657188"/>
-  <rect x="139" y="140" width="622" height="359" rx="23" fill="url(#card)"/>
-  <rect x="163" y="162" width="158" height="31" rx="15.5" fill="#1d7e52"/>
+  <rect x="139" y="140" width="622" height="350" rx="23" fill="url(#card)"/>
+  <rect x="163" y="162" width="168" height="31" rx="15.5" fill="#1d7e52"/>
   <text x="179" y="183" class="font text label">ОТМЕТКА СНЯТА</text>
-  <text x="163" y="225" class="font text title">Западный обход · наблюдение завершено</text>
-  <text x="163" y="256" class="font soft body">Исходное сообщение обновлено, дубль не создан</text>
+  <text x="163" y="225" class="font text title">Западный обход · отметка снята</text>
+  <text x="163" y="256" class="font soft body">Бот обновил сообщение без повторной отправки</text>
   <rect x="163" y="280" width="574" height="88" rx="18" fill="#141f2f"/>
   <path d="M198 324L220 346L257 302" fill="none" stroke="#2fbf71" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
-  <text x="286" y="319" class="font text" font-size="21" font-weight="700">Снятие подтверждено тремя свежими обзорами</text>
-  <text x="286" y="347" class="font muted" font-size="17">первое наблюдение 14:33 · последнее 15:16 · длительность 43 мин</text>
+  <text x="286" y="319" class="font text" font-size="21" font-weight="700">Три проверки подтвердили снятие</text>
+  <text x="286" y="347" class="font muted" font-size="17">На карте с 14:33 до 15:16 · 43 минуты</text>
   <rect x="163" y="386" width="574" height="82" rx="18" fill="#101827"/>
   <text x="186" y="417" class="font muted" font-size="16">ИСХОДНОЕ УВЕДОМЛЕНИЕ</text>
   <text x="186" y="445" class="font soft" font-size="20">ДТП · Западный обход · фото добавлено</text>
