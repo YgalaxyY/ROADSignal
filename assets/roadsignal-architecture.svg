@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" role="img" aria-label="Упрощённая схема конвейера ROADSignal">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b101a"/><stop offset=".6" stop-color="#111827"/><stop offset="1" stop-color="#171221"/></linearGradient>
+    <linearGradient id="card" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#202a3a"/><stop offset="1" stop-color="#151d2b"/></linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ff3434"/><stop offset="1" stop-color="#5b7cfa"/></linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#8e9bad"/></marker>
+    <style>.font{font-family:'Segoe UI',Arial,sans-serif}.muted{fill:#8e9bad}.text{fill:#eef3f8}.soft{fill:#c5cfdd}.title{font-size:24px;font-weight:800}.card-title{font-size:21px;font-weight:800}.body{font-size:16px}.small{font-size:14px}</style>
+  </defs>
+  <rect width="1200" height="560" rx="28" fill="url(#bg)"/>
+  <circle cx="1080" cy="72" r="150" fill="#ff3434" opacity=".055"/>
+  <circle cx="78" cy="500" r="170" fill="#5b7cfa" opacity=".045"/>
+  <text x="60" y="66" class="font text title">Сквозной конвейер ROADSignal</text>
+  <text x="60" y="94" class="font muted body">карта → обнаружение → жизненный цикл → Telegram</text>
+  <rect x="60" y="112" width="1080" height="4" rx="2" fill="url(#accent)" opacity=".72"/>
+
+  <path d="M312 220H334" stroke="#8e9bad" stroke-width="3" marker-end="url(#arrow)"/>
+  <path d="M592 220H614" stroke="#8e9bad" stroke-width="3" marker-end="url(#arrow)"/>
+  <path d="M872 220H894" stroke="#8e9bad" stroke-width="3" marker-end="url(#arrow)"/>
+
+  <rect x="60" y="150" width="252" height="170" rx="22" fill="url(#card)" stroke="#33415c"/>
+  <circle cx="92" cy="182" r="15" fill="#263449"/><text x="86" y="188" class="font text small" font-weight="800">1</text>
+  <text class="font text card-title"><tspan x="82" y="204">Источник</tspan><tspan x="82" y="230">и браузер</tspan></text>
+  <text x="82" y="254" class="font soft body">Яндекс Карты</text>
+  <text x="82" y="278" class="font muted small">Playwright + Chrome</text>
+  <text x="82" y="300" class="font muted small">слой · CAPTCHA · HTTP 429</text>
+
+  <rect x="340" y="150" width="252" height="170" rx="22" fill="url(#card)" stroke="#33415c"/>
+  <circle cx="372" cy="182" r="15" fill="#263449"/><text x="366" y="188" class="font text small" font-weight="800">2</text>
+  <text class="font text card-title"><tspan x="362" y="204">Детекция</tspan><tspan x="362" y="230">и география</tspan></text>
+  <text x="362" y="254" class="font soft body">OpenCV · DOM · vector</text>
+  <text x="362" y="278" class="font muted small">trfev · время · описание</text>
+  <text x="362" y="300" class="font muted small">контур · OSM · свежесть</text>
+
+  <rect x="620" y="150" width="252" height="170" rx="22" fill="url(#card)" stroke="#33415c"/>
+  <circle cx="652" cy="182" r="15" fill="#263449"/><text x="646" y="188" class="font text small" font-weight="800">3</text>
+  <text class="font text card-title"><tspan x="642" y="204">Событийное</tspan><tspan x="642" y="230">состояние</tspan></text>
+  <text x="642" y="254" class="font soft body">SQLite</text>
+  <text x="642" y="278" class="font muted small">ACTIVE / REMOVED</text>
+  <text x="642" y="300" class="font muted small">задания · квитанции · история</text>
+
+  <rect x="900" y="150" width="252" height="170" rx="22" fill="url(#card)" stroke="#33415c"/>
+  <circle cx="932" cy="182" r="15" fill="#263449"/><text x="926" y="188" class="font text small" font-weight="800">4</text>
+  <text class="font text card-title"><tspan x="922" y="204">Telegram</tspan><tspan x="922" y="230">доставка</tspan></text>
+  <text x="922" y="254" class="font soft body">очередь · RetryAfter</text>
+  <text x="922" y="278" class="font muted small">текст + фото + правки</text>
+  <text x="922" y="300" class="font muted small">получатели и администратор</text>
+
+  <path d="M430 340C430 372 380 382 330 396" fill="none" stroke="#5b7cfa" stroke-width="3" stroke-dasharray="7 7" marker-end="url(#arrow)" opacity=".72"/>
+  <path d="M995 340C995 374 930 386 860 399" fill="none" stroke="#5b7cfa" stroke-width="3" stroke-dasharray="7 7" marker-end="url(#arrow)" opacity=".72"/>
+  <rect x="250" y="382" width="700" height="100" rx="22" fill="#101827" stroke="#33415c"/>
+  <text x="282" y="418" class="font text" font-size="20" font-weight="800">ROADSignal Control</text>
+  <text x="282" y="449" class="font muted body">пауза и возобновление · заявки получателей · диагностика окон · история · восстановление</text>
+  <rect x="60" y="510" width="760" height="24" rx="12" fill="#0c121d"/>
+  <text x="78" y="527" class="font muted" font-size="13">Упрощённая схема архитектуры; границы отказов и варианты размещения — в docs/ARCHITECTURE.md</text>
+</svg>
