@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" role="img" aria-label="Синтетический макет LIVE-карты и чтения карточки ДТП ROADSignal">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b101a"/><stop offset=".58" stop-color="#111827"/><stop offset="1" stop-color="#171221"/></linearGradient>
+    <linearGradient id="card" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#202a3a"/><stop offset="1" stop-color="#151d2b"/></linearGradient>
+    <linearGradient id="map" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#182335"/><stop offset="1" stop-color="#101827"/></linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="18" stdDeviation="18" flood-color="#000" flood-opacity=".36"/></filter>
+    <style>.font{font-family:'Segoe UI',Arial,sans-serif}.muted{fill:#8e9bad}.text{fill:#eef3f8}.soft{fill:#c5cfdd}.label{font-size:13px;letter-spacing:1.8px;font-weight:700}</style>
+  </defs>
+  <rect width="1200" height="760" fill="url(#bg)"/>
+  <rect x="42" y="42" width="1116" height="668" rx="30" fill="#111927" filter="url(#shadow)"/>
+  <rect x="42" y="42" width="1116" height="58" rx="30" fill="#1a2434"/>
+  <circle cx="78" cy="71" r="8" fill="#ff5f57"/><circle cx="104" cy="71" r="8" fill="#febc2e"/><circle cx="130" cy="71" r="8" fill="#28c840"/>
+  <rect x="164" y="57" width="475" height="29" rx="14.5" fill="#0d1420"/>
+  <text x="183" y="77" class="font muted" font-size="14">картографический источник · synthetic view</text>
+  <rect x="72" y="125" width="760" height="543" rx="22" fill="url(#map)"/>
+  <g opacity=".45" stroke="#202c3f"><path d="M102 180H810M102 250H810M102 320H810M102 390H810M102 460H810M102 530H810M102 600H810"/><path d="M150 145V650M250 145V650M350 145V650M450 145V650M550 145V650M650 145V650M750 145V650"/></g>
+  <path d="M91 595C184 498 245 557 327 456S432 342 524 420S676 470 815 327" fill="none" stroke="#374961" stroke-width="28" stroke-linecap="round"/>
+  <path d="M91 595C184 498 245 557 327 456S432 342 524 420S676 470 815 327" fill="none" stroke="#eef2f7" stroke-width="7" stroke-linecap="round" opacity=".9"/>
+  <path d="M112 292C246 345 318 270 431 342S592 478 800 501" fill="none" stroke="#334258" stroke-width="22" stroke-linecap="round"/>
+  <path d="M112 292C246 345 318 270 431 342S592 478 800 501" fill="none" stroke="#7e8ca0" stroke-width="5" stroke-linecap="round" opacity=".65"/>
+  <path d="M214 642C287 516 373 548 454 476S576 356 728 194" fill="none" stroke="#2d3a50" stroke-width="18" stroke-linecap="round"/>
+  <path d="M214 642C287 516 373 548 454 476S576 356 728 194" fill="none" stroke="#68778c" stroke-width="4" stroke-linecap="round" opacity=".52"/>
+  <circle cx="526" cy="420" r="72" fill="#ff3434" opacity=".08"/>
+  <circle cx="526" cy="420" r="43" fill="#ff3434" opacity=".16"/>
+  <circle cx="526" cy="420" r="22" fill="#ff3434"/>
+  <circle cx="526" cy="420" r="9" fill="#fff5f5"/>
+  <rect x="548" y="374" width="170" height="38" rx="19" fill="#0c1320" opacity=".95"/>
+  <text x="570" y="399" class="font text" font-size="17" font-weight="700">кандидат ДТП</text>
+  <rect x="850" y="125" width="280" height="543" rx="22" fill="url(#card)"/>
+  <text x="876" y="166" class="font muted label">КАРТОЧКА ИСТОЧНИКА</text>
+  <text x="876" y="205" class="font text" font-size="27" font-weight="800">ДТП</text>
+  <text x="876" y="238" class="font soft" font-size="18">Средний ряд · примерная точка</text>
+  <rect x="876" y="268" width="228" height="1" fill="#344157"/>
+  <text x="876" y="304" class="font muted" font-size="14">СТАБИЛЬНЫЙ ID</text><text x="876" y="330" class="font soft" font-size="17">demo-event-0001</text>
+  <text x="876" y="371" class="font muted" font-size="14">СВЕЖЕСТЬ СЛОЯ</text><text x="876" y="397" class="font soft" font-size="17">подтверждена · 38 сек</text>
+  <text x="876" y="438" class="font muted" font-size="14">ГЕОФИЛЬТР</text><text x="876" y="464" class="font soft" font-size="17">внутри контура города</text>
+  <rect x="876" y="498" width="228" height="62" rx="18" fill="#101827"/>
+  <text x="897" y="525" class="font muted" font-size="14">СТАТУС ЖИЗНЕННОГО ЦИКЛА</text>
+  <text x="897" y="548" class="font text" font-size="18" font-weight="700">ACTIVE · ожидает повтор</text>
+  <rect x="876" y="584" width="228" height="46" rx="23" fill="#2b6cb0"/>
+  <text x="908" y="613" class="font text" font-size="16" font-weight="700">Подготовить фото</text>
+  <rect x="72" y="681" width="742" height="24" rx="12" fill="#0c121d"/>
+  <text x="91" y="698" class="font muted" font-size="13">СИНТЕТИЧЕСКИЙ МАКЕТ · не скриншот реальной карты, дорожная сеть вымышленная</text>
+</svg>
